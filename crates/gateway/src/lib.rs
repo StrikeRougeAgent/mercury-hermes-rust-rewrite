@@ -13,6 +13,8 @@ mod profile_memory;
 mod python_history;
 mod python_memory;
 mod slash_commands;
+mod native_commands;
+mod native_command_runner;
 mod cpa_status;
 mod ego_commands;
 mod methods;
@@ -596,7 +598,7 @@ struct LiveSession {
     dir: PathBuf,
     settings: StdMutex<Settings>,
     config: StdMutex<Config>,
-    engine: Mutex<Session>,
+    engine: Arc<Mutex<Session>>,
     processes: hermes_engine::ProcessControls,
     member_engines: Mutex<HashMap<String, Session>>,
     member_controls: StdMutex<HashMap<String, hermes_engine::ProcessControls>>,
@@ -900,7 +902,7 @@ impl Shared {
             settings: StdMutex::new(settings.clone()),
             config: StdMutex::new(config),
             writer,
-            engine: Mutex::new(engine),
+            engine: Arc::new(Mutex::new(engine)),
             processes,
             member_engines: Mutex::new(HashMap::new()),
             member_controls: StdMutex::new(HashMap::new()),

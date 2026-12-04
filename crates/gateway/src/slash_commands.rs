@@ -1,140 +1,24 @@
-//! Stock-compatible discovery and dispatch for registered Python slash commands.
+//! Discovery and admission for native and registered plugin commands.
 
-use super::{Peer, RpcError, RpcResult, Shared, lock, required_string};
-use hermes_engine::plugins::{PluginCommand, PluginStatus, PythonPlugin};
+use super::native_commands::{
+    Access, Action, Arguments, Busy, DEFINITIONS, Definition, Gate, Parsed, RETIRED_HINT, Scope,
+    canonical_word, is_reserved, parse,
+};
+use super::{
+    LiveSession, Peer, RpcError, RpcResult, Shared, lock, optional_string, required_string,
+};
+use hermes_engine::{
+    plugins::{PluginCommand, PluginStatus, PythonPlugin},
+    settings::ProfileSettings,
+};
+use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
-/// Native command names and aliases stay reserved even where behavior is unported.
-const STOCK: &[&str] = &[
-    "agents",
-    "tasks",
-    "approvals",
-    "archive",
-    "archive-tree",
-    "battery",
-    "bg",
-    "background",
-    "blueprint",
-    "bp",
-    "branch",
-    "fork",
-    "browser",
-    "btw",
-    "bundles",
-    "codex-runtime",
-    "codex_runtime",
-    "compress",
-    "compact",
-    "config",
-    "context",
-    "ctx",
-    "cpa",
-    "debug",
-    "diff",
-    "egress",
-    "export",
-    "focus",
-    "goal",
-    "handoff",
-    "hatch",
-    "generate-pet",
-    "heartbeat",
-    "hb",
-    "help",
-    "commands",
-    "import",
-    "init",
-    "journey",
-    "learning",
-    "memory-graph",
-    "learn",
-    "loop",
-    "memory",
-    "moa",
-    "new",
-    "reset",
-    "palette",
-    "pause",
-    "personality",
-    "pet",
-    "plan",
-    "platform",
-    "profile",
-    "prompt",
-    "queue",
-    "q",
-    "reasoning",
-    "refine",
-    "resume",
-    "sessions",
-    "switch",
-    "retry",
-    "review",
-    "rollback",
-    "save",
-    "skills",
-    "skin",
-    "start",
-    "status",
-    "steer",
-    "s",
-    "stop",
-    "subgoal",
-    "subscription",
-    "suggestions",
-    "timestamps",
-    "ts",
-    "title",
-    "tools",
-    "topic",
-    "topup",
-    "undo",
-    "usage",
-    "version",
-    "v",
-    "wake",
-    "whoami",
-    "model",
-    "busy",
-    "copy",
-    "cron",
-    "footer",
-    "gateway",
-    "image",
-    "identity",
-    "indicator",
-    "paste",
-    "platforms",
-    "plugins",
-    "redraw",
-    "reload",
-    "restart",
-    "rewind",
-    "sb",
-    "set-home",
-    "sethome",
-    "snap",
-    "snapshot",
-    "statusbar",
-    "toolsets",
-    "verbose",
-    "worktree",
-    "yolo",
-    "quit",
-    "exit",
-    "clear",
-    "theme",
-    "doctor",
-    "update",
-];
-
-fn canonical(name: &str) -> String {
-    name.trim()
-        .trim_start_matches('/')
-        .to_ascii_lowercase()
-        .replace('_', "-")
-}
+const PLUGIN_CATEGORY: &str = "Plugin commands";
 
 fn plugin_claims<'a>(
     inventory: &'a [PluginStatus],
@@ -148,8 +32,8 @@ fn plugin_claims<'a>(
             continue;
         }
         for command in &status.commands {
-            let name = canonical(&command.name);
-            if name.is_empty() || STOCK.contains(&name.as_str()) {
+            let name = canonical_word(&command.name);
+            if name.is_empty() || is_reserved(&name) {
                 continue;
             }
             claims.entry(name).or_default().push((status, command));
@@ -170,120 +54,454 @@ fn plugin_claims<'a>(
     (unique, conflicts)
 }
 
-impl Shared {
-    /// Profile-level discovery works before a chat has been created.
-    pub(crate) async fn commands_catalog(&self, _params: &Value, _peer: &Peer) -> RpcResult {
-        let inventory = self.plugins.inventory().await;
-        let (commands, conflicts) = plugin_claims(&inventory);
-        let mut pairs = Vec::new();
-        let mut canon = BTreeMap::new();
-        let mut metadata = BTreeMap::new();
-        let mut plugin_commands = BTreeMap::new();
-        for (name, (_, command)) in &commands {
-            let path = format!("/{name}");
-            pairs.push(json!([path, command.description]));
-            canon.insert(path.clone(), path.clone());
-            metadata.insert(path.clone(), json!({"description":command.description,"argument_mode":command.argument_mode,"args_hint":command.args_hint,"desktop":null}));
-            plugin_commands.insert(name.clone(), json!(command.description));
+#[derive(Serialize)]
+struct CommandDescription {
+    description: String,
+    category: &'static str,
+    argument_mode: Option<String>,
+    args_hint: String,
+    desktop: Option<String>,
+    scope: &'static str,
+    busy_policy: &'static str,
+}
+
+impl CommandDescription {
+    fn builtin(definition: &Definition) -> Self {
+        Self {
+            description: definition.description.into(),
+            category: definition.category,
+            argument_mode: Some(
+                match definition.arguments {
+                    Arguments::None => "none",
+                    Arguments::Optional => "optional",
+                    Arguments::Required => "required",
+                }
+                .into(),
+            ),
+            args_hint: definition.hint.into(),
+            desktop: None,
+            scope: match definition.scope {
+                Scope::Profile => "profile",
+                Scope::Chat => "chat",
+                Scope::LocalChat => "local_chat",
+            },
+            busy_policy: match definition.busy {
+                Busy::Allow => "allow",
+                Busy::Idle => "idle",
+                Busy::Handler => "handler",
+            },
         }
-        if self.cpa_command_enabled() {
-            pairs.push(json!(["/cpa", super::cpa_status::DESCRIPTION]));
-            canon.insert("/cpa".into(), "/cpa".into());
-            metadata.insert("/cpa".into(), json!({"description":super::cpa_status::DESCRIPTION,"argument_mode":"optional","args_hint":super::cpa_status::USAGE,"desktop":null}));
-            plugin_commands.insert("cpa".into(), json!(super::cpa_status::DESCRIPTION));
-        }
-        if self.ego_available() {
-            let description = "Review and approve the active Reliquary Ego Identity";
-            pairs.push(json!(["/identity", description]));
-            canon.insert("/identity".into(), "/identity".into());
-            metadata.insert("/identity".into(), json!({"description":description,"argument_mode":"optional","args_hint":"exact text","desktop":null}));
-            plugin_commands.insert("identity".into(), json!(description));
-        }
-        let statuses: Vec<Value> = inventory.iter().map(|status| {
-            let conflict_names: Vec<_> = conflicts.iter()
-                .filter(|(name, owners)| owners.contains(&status.title) && status.commands.iter().any(|c| canonical(&c.name) == **name))
-                .map(|(name, _)| name.clone()).collect();
-            json!({"id":status.id,"title":status.title,"issue":status.issue,"unsupported":status.unsupported,"conflicts":conflict_names})
-        }).collect();
-        Ok(json!({"pairs":pairs,"canon":canon,"commands":metadata,
-            "categories":[{"name":"Plugin commands","pairs":pairs}],
-            "plugin_commands":plugin_commands,"plugin_status":statuses,"skills":[],"subscriptions":[]}))
     }
 
-    /// Execute a registered handler against an already attached live local session.
-    pub(crate) async fn slash_exec(
-        self: &std::sync::Arc<Self>,
+    fn plugin(command: &PluginCommand) -> Self {
+        Self {
+            description: command.description.clone(),
+            category: PLUGIN_CATEGORY,
+            argument_mode: command.argument_mode.clone(),
+            args_hint: command.args_hint.clone(),
+            desktop: None,
+            scope: "local_chat",
+            busy_policy: "handler",
+        }
+    }
+
+    fn help(&self, name: &str) -> String {
+        if self.args_hint.is_empty() {
+            format!("{name}  {}", self.description)
+        } else {
+            format!("{name} {}  {}", self.args_hint, self.description)
+        }
+    }
+}
+
+#[derive(Default)]
+struct CommandCatalog {
+    commands: BTreeMap<String, CommandDescription>,
+    canon: BTreeMap<String, String>,
+    plugin_commands: BTreeMap<String, String>,
+    plugin_status: Vec<Value>,
+}
+
+impl CommandCatalog {
+    fn insert(&mut self, name: &str, aliases: &[&str], description: CommandDescription) {
+        let path = format!("/{name}");
+        self.canon.insert(path.clone(), path.clone());
+        for alias in aliases {
+            self.canon.insert(format!("/{alias}"), path.clone());
+        }
+        self.commands.insert(path, description);
+    }
+
+    fn resolve(&self, raw: &str) -> RpcResult {
+        if let Parsed::Retired { name } = parse(raw) {
+            return Err(retired_command(&name));
+        }
+        let name = format!("/{}", normalized_path(raw));
+        let canonical = self
+            .canon
+            .get(&name)
+            .ok_or_else(|| unknown_command(&name))?;
+        let description = &self.commands[canonical];
+        let mut result = serde_json::to_value(description).map_err(RpcError::internal)?;
+        result["canonical"] = json!(canonical);
+        result["name"] = json!(name);
+        Ok(result)
+    }
+
+    fn manifest(self) -> Value {
+        let mut pairs = Vec::new();
+        let mut categories: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+        for (name, description) in &self.commands {
+            let pair = json!([name, description.description]);
+            pairs.push(pair.clone());
+            categories
+                .entry(description.category)
+                .or_default()
+                .push(pair);
+        }
+        let categories: Vec<_> = categories
+            .into_iter()
+            .map(|(name, pairs)| json!({"name":name,"pairs":pairs}))
+            .collect();
+        json!({"pairs":pairs,"canon":self.canon,"commands":self.commands,"categories":categories,
+            "plugin_commands":self.plugin_commands,"plugin_status":self.plugin_status,
+            "skills":[],"subscriptions":[]})
+    }
+}
+
+fn normalized_path(raw: &str) -> String {
+    raw.trim_start()
+        .trim_start_matches('/')
+        .split_whitespace()
+        .map(canonical_word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn retired_command(name: &str) -> RpcError {
+    RpcError::new(
+        4004,
+        "command_retired",
+        format!("/{name} was retired. {RETIRED_HINT}"),
+    )
+}
+
+fn unknown_command(path: &str) -> RpcError {
+    RpcError::new(
+        4004,
+        "unknown_command",
+        format!("{path} is unavailable for this client"),
+    )
+}
+
+fn private_command() -> RpcError {
+    RpcError::new(
+        4403,
+        "permission_denied",
+        "This command requires the private local profile client",
+    )
+}
+
+fn native_command(peer: &Peer) -> Result<(), RpcError> {
+    if peer.canonical {
+        Ok(())
+    } else {
+        Err(RpcError::new(
+            4403,
+            "permission_denied",
+            "A native session is required",
+        ))
+    }
+}
+
+fn local_chat(session: &LiveSession) -> Result<(), RpcError> {
+    if lock(&session.summary).archived {
+        return Err(RpcError::new(
+            4001,
+            "session_archived",
+            "This command requires an active session",
+        ));
+    }
+    if !matches!(
+        lock(&session.settings).source.as_str(),
+        "cli" | "tui" | "gui" | "desktop" | "rust"
+    ) {
+        return Err(RpcError::new(
+            4403,
+            "permission_denied",
+            "This command is unavailable for this session source",
+        ));
+    }
+    Ok(())
+}
+
+impl Shared {
+    async fn command_attachment(&self, id: &str, peer: &Peer) -> Option<Arc<LiveSession>> {
+        let session = self.sessions.lock().await.get(id).cloned()?;
+        let attached = lock(&session.peers).contains_key(&peer.id);
+        attached.then_some(session)
+    }
+
+    fn command_enabled(&self, gate: Gate) -> bool {
+        match gate {
+            Gate::Always => true,
+            Gate::Cpa => self.cpa_command_enabled(),
+            Gate::Ego => self.ego_available(),
+            Gate::Checkpoints => ProfileSettings::load(self.library.root())
+                .is_ok_and(|settings| settings.checkpoints_enabled),
+        }
+    }
+
+    async fn command_catalog(
+        &self,
+        params: &Value,
+        peer: &Peer,
+    ) -> Result<CommandCatalog, RpcError> {
+        let mut catalog = CommandCatalog::default();
+        if !peer.canonical {
+            return Ok(catalog);
+        }
+        let selected = optional_string(params, "session_id")?;
+        let attached = match selected {
+            Some(id) => self.command_attachment(id, peer).await,
+            None => None,
+        };
+        let chat = selected.is_none() || attached.is_some();
+        let local = peer.local_native
+            && (selected.is_none()
+                || attached
+                    .as_deref()
+                    .is_some_and(|session| local_chat(session).is_ok()));
+        let cpa = local && self.command_enabled(Gate::Cpa);
+        let ego = local && self.command_enabled(Gate::Ego);
+        let checkpoints = chat && self.command_enabled(Gate::Checkpoints);
+
+        for definition in DEFINITIONS {
+            let available = match definition.gate {
+                Gate::Always => true,
+                Gate::Cpa => cpa,
+                Gate::Ego => ego,
+                Gate::Checkpoints => checkpoints,
+            };
+            let scoped = match definition.scope {
+                Scope::Profile => true,
+                Scope::Chat => chat,
+                Scope::LocalChat => local,
+            };
+            if !available || !scoped || definition.access == Access::Private && !peer.local_native {
+                continue;
+            }
+            catalog.insert(
+                definition.path,
+                definition.aliases,
+                CommandDescription::builtin(definition),
+            );
+            if matches!(definition.action, Action::Cpa | Action::Identity) {
+                catalog
+                    .plugin_commands
+                    .insert(definition.path.into(), definition.description.into());
+            }
+        }
+        if local {
+            let inventory = self.plugins.inventory().await;
+            let (commands, conflicts) = plugin_claims(&inventory);
+            for (name, (_, command)) in commands {
+                catalog.insert(&name, &[], CommandDescription::plugin(command));
+                catalog
+                    .plugin_commands
+                    .insert(name, command.description.clone());
+            }
+            catalog.plugin_status = inventory
+                .iter()
+                .map(|status| {
+                    let mut names: Vec<_> = conflicts
+                        .iter()
+                        .filter(|(name, owners)| {
+                            owners.contains(&status.title)
+                                && status
+                                    .commands
+                                    .iter()
+                                    .any(|c| canonical_word(&c.name) == **name)
+                        })
+                        .map(|(name, _)| name)
+                        .collect();
+                    names.sort_unstable();
+                    json!({"id":status.id,"title":status.title,"issue":status.issue,
+                    "unsupported":status.unsupported,"conflicts":names})
+                })
+                .collect();
+        }
+        Ok(catalog)
+    }
+
+    /// Profile-level discovery works before a chat has been created.
+    pub(crate) async fn commands_catalog(&self, params: &Value, peer: &Peer) -> RpcResult {
+        Ok(self.command_catalog(params, peer).await?.manifest())
+    }
+
+    pub(super) async fn command_resolve(&self, params: &Value, peer: &Peer) -> RpcResult {
+        native_command(peer)?;
+        let name = required_string(params, "name")?;
+        self.command_catalog(params, peer).await?.resolve(name)
+    }
+
+    pub(super) async fn command_complete(&self, params: &Value, peer: &Peer) -> RpcResult {
+        native_command(peer)?;
+        let raw = optional_string(params, "prefix")?.unwrap_or_default();
+        let mut prefix = format!("/{}", normalized_path(raw));
+        if prefix.len() > 1 && raw.ends_with(char::is_whitespace) {
+            prefix.push(' ');
+        }
+        let catalog = self.command_catalog(params, peer).await?;
+        let items: Vec<_> = catalog
+            .canon
+            .iter()
+            .filter(|(path, _)| path.starts_with(&prefix))
+            .map(|(path, canonical)| {
+                json!({"text":path,"canonical":canonical,
+                "description":catalog.commands[canonical].description})
+            })
+            .collect();
+        Ok(json!({"items":items}))
+    }
+
+    async fn command_help(&self, args: &str, params: &Value, peer: &Peer) -> RpcResult {
+        let catalog = self.command_catalog(params, peer).await?;
+        if !args.trim().is_empty() {
+            let result = catalog.resolve(args)?;
+            let name = result["canonical"]
+                .as_str()
+                .expect("resolved command has a canonical name");
+            return Ok(
+                json!({"type":"exec","output":catalog.commands[name].help(name),"result":result}),
+            );
+        }
+        let output = catalog
+            .canon
+            .iter()
+            .map(|(name, canonical)| catalog.commands[canonical].help(name))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok(json!({"type":"exec","output":output,"result":catalog.manifest()}))
+    }
+
+    async fn command_chat(
+        &self,
+        params: &Value,
+        peer: &Peer,
+    ) -> Result<Arc<LiveSession>, RpcError> {
+        let id = required_string(params, "session_id")?;
+        self.command_attachment(id, peer).await.ok_or_else(|| {
+            RpcError::new(
+                4001,
+                "not_attached",
+                "Resume the session on this socket before controlling it",
+            )
+        })
+    }
+
+    pub(crate) async fn slash_exec(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+        native_command(peer)?;
+        match parse(required_string(params, "command")?) {
+            Parsed::Builtin { definition, args } => {
+                self.execute_native(definition, args, params, peer).await
+            }
+            Parsed::Retired { name } => Err(retired_command(&name)),
+            Parsed::Reserved { name } => Err(unknown_command(&format!("/{name}"))),
+            Parsed::Plugin { name, args } => {
+                if !peer.local_native {
+                    return Err(private_command());
+                }
+                let session = self.command_chat(params, peer).await?;
+                local_chat(&session)?;
+                self.execute_plugin(&name, args, session).await
+            }
+            Parsed::Invalid => Err(RpcError::invalid(
+                "command must contain a slash command name",
+            )),
+        }
+    }
+
+    async fn execute_native(
+        self: &Arc<Self>,
+        definition: &Definition,
+        args: &str,
         params: &Value,
         peer: &Peer,
     ) -> RpcResult {
-        if !peer.canonical || !peer.local_native {
-            return Err(RpcError::new(
-                4403,
-                "permission_denied",
-                "Plugin commands require the private local profile client",
-            ));
+        if definition.access == Access::Private && !peer.local_native {
+            return Err(private_command());
         }
-        let raw = required_string(params, "command")?;
-        let command = raw.trim().strip_prefix('/').unwrap_or(raw.trim());
-        let (word, arguments) = command
-            .split_once(char::is_whitespace)
-            .unwrap_or((command, ""));
-        let name = canonical(word);
-        if name.is_empty() {
-            return Err(RpcError::invalid("command must name a plugin command"));
+        if !self.command_enabled(definition.gate) {
+            return Err(match definition.gate {
+                Gate::Cpa => RpcError::new(4004, "unknown_command", super::cpa_status::UNAVAILABLE),
+                Gate::Ego => RpcError::new(
+                    4004,
+                    "ego_unavailable",
+                    "Enable Reliquary Ego for this profile.",
+                ),
+                _ => unknown_command(&format!("/{}", definition.path)),
+            });
         }
-        if !matches!(name.as_str(), "identity" | "cpa") && STOCK.contains(&name.as_str()) {
-            return Err(RpcError::new(
-                4004,
-                "unknown_command",
-                "This command is owned by the native client",
-            ));
+        let session = match definition.scope {
+            Scope::Profile => None,
+            Scope::Chat | Scope::LocalChat => {
+                let session = self.command_chat(params, peer).await?;
+                if definition.scope == Scope::LocalChat {
+                    local_chat(&session)?;
+                }
+                if definition.busy == Busy::Idle {
+                    let view = lock(&session.view);
+                    if view.running {
+                        let message = match definition.action {
+                            Action::Cpa | Action::CpaQuota => super::cpa_status::BUSY,
+                            _ => "Finish the active turn before retrying this command.",
+                        };
+                        return Err(RpcError::fenced("session_busy", message, &view));
+                    }
+                }
+                Some(session)
+            }
+        };
+        match definition.arguments {
+            Arguments::None if !args.trim().is_empty() => {
+                return Err(RpcError::invalid(format!(
+                    "/{} takes no arguments",
+                    definition.path
+                )));
+            }
+            Arguments::Required if args.trim().is_empty() => {
+                return Err(RpcError::invalid(format!(
+                    "Usage: /{} {}",
+                    definition.path, definition.hint
+                )));
+            }
+            _ => {}
         }
-        let session = self.attached(params, peer).await?;
-        let summary = lock(&session.summary).clone();
-        if summary.archived {
-            return Err(RpcError::new(
-                4001,
-                "session_archived",
-                "Plugin commands require an active session",
-            ));
+        if definition.action == Action::Help {
+            return self.command_help(args, params, peer).await;
         }
+        self.run_native_command(definition.action, args, params, peer, session)
+            .await
+    }
+
+    async fn execute_plugin(
+        &self,
+        name: &str,
+        arguments: &str,
+        session: Arc<LiveSession>,
+    ) -> RpcResult {
         let settings = lock(&session.settings).clone();
-        let source_kind = settings.source.clone();
-        if !matches!(
-            source_kind.as_str(),
-            "cli" | "tui" | "gui" | "desktop" | "rust"
-        ) {
-            return Err(RpcError::new(
-                4403,
-                "permission_denied",
-                "Plugin commands are unavailable for this session source",
-            ));
-        }
-        if name == "identity" {
-            return self.identity_command(session, peer, arguments).await;
-        }
-        if name == "cpa" {
-            if !self.cpa_command_enabled() {
-                return Err(RpcError::new(4004, "unknown_command", super::cpa_status::UNAVAILABLE));
-            }
-            if lock(&session.view).running {
-                return Err(RpcError::new(4001, "session_busy", super::cpa_status::BUSY));
-            }
-            let output = self.cpa_report(arguments.trim()).await
-                .map_err(|error| RpcError::invalid(error.to_string()))?;
-            return Ok(json!({"type":"exec","output":output}));
-        }
         let inventory = self.plugins.inventory().await;
         let (commands, conflicts) = plugin_claims(&inventory);
-        if conflicts.contains_key(&name) {
+        if conflicts.contains_key(name) {
             return Err(RpcError::new(
                 4004,
                 "ambiguous_command",
                 format!("/{name} is claimed by multiple plugins; disable one owner"),
             ));
         }
-        let (status, metadata) = commands.get(&name).ok_or_else(|| {
+        let (status, metadata) = commands.get(name).ok_or_else(|| {
             RpcError::new(
                 4004,
                 "unknown_command",
@@ -309,7 +527,7 @@ impl Shared {
             .as_ref()
             .and_then(|path| path.to_str())
             .unwrap_or("");
-        let session_id = summary.id;
+        let session_id = lock(&session.summary).id.clone();
         let session_key = local_session_key(&self.profile_name, &session_id);
         let chat = lock(&session.config).clone();
         let response = handle.request_for_chat(chat, "hermes/command", json!({"name":metadata.name,"arguments":arguments,
@@ -406,9 +624,9 @@ mod tests {
 
     #[test]
     fn names_are_normalized_and_native_names_reserved() {
-        assert_eq!(canonical("  /My_Command "), "my-command");
-        assert!(STOCK.contains(&canonical("/Codex_Runtime").as_str()));
-        assert!(!STOCK.contains(&canonical("/my_plugin").as_str()));
+        assert_eq!(canonical_word("  /My_Command "), "my-command");
+        assert!(is_reserved("/Codex_Runtime"));
+        assert!(!is_reserved("/my_plugin"));
     }
 
     #[test]

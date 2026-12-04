@@ -130,6 +130,30 @@ async fn model_options_lists_cliproxyapi_groups() {
     assert_eq!(saved["slug"], "cpa-secondary");
     let group = &saved["groups"][1]["provider"];
     assert_eq!(group, "cpa-secondary-codex");
+    let initial_session = created["session_id"].as_str().unwrap();
+    let model_edit = json!({
+        "session_id":initial_session,
+        "command":format!("/model codex-fixture --provider {}", group.as_str().unwrap()),
+        "request_id":"slash-model-group",
+        "expected_revision":created["revision"],
+        "expected_generation":created["execution_generation"]
+    });
+    let selected = dispatch(&gateway, "slash.exec", &model_edit, true).await.unwrap();
+    assert_eq!(selected["result"]["operation"], "model");
+    // The in-process dispatch fixture drops its event receiver after each call.
+    let resumed = dispatch(&gateway, "session.resume", &json!({"session_id":initial_session}), true)
+        .await
+        .unwrap();
+    assert_eq!(resumed["info"]["provider"], *group);
+    let retried = dispatch(&gateway, "slash.exec", &model_edit, true).await.unwrap();
+    assert_eq!(selected, retried);
+    let active = dispatch(
+        &gateway,
+        "slash.exec",
+        &json!({"session_id":initial_session,"command":"/model"}),
+        true,
+    ).await.unwrap();
+    assert_eq!(active["result"]["provider"], *group);
     let created = dispatch(&gateway, "session.create", &json!({"provider":group}), true)
         .await
         .unwrap();
@@ -348,6 +372,16 @@ async fn cpa_command_reads_devin_health_and_quota_from_an_attached_private_sessi
         .await
         .unwrap();
     assert_eq!(catalog["canon"]["/cpa"], "/cpa");
+    let resolved = dispatch(
+        &gateway,
+        "command.resolve",
+        &json!({"name":"/CPA QUOTA"}),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolved["canonical"], "/cpa quota");
+    assert!(catalog["plugin_commands"]["cpa"].is_string());
     let created = dispatch(&gateway, "session.create", &json!({"source":"gui"}), true)
         .await
         .unwrap();
