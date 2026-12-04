@@ -188,6 +188,20 @@ In Desktop, `/archive <query>` searches the current General or project Archive. 
 Archiving or restoring a chat keeps its accepted knowledge available. The private profile client's `session.mutate` rewind and `catalog.session.delete` report committed removals to Reliquary. A rewind retires the copied suffix and leaves the surviving prefix available for further capture. Delete retires the whole copy. The response's `memory_synced` indicates acknowledgment by Core. Pending work survives restart in the native chat authority or the catalog deletion journal. While a source is syncing, saved copy references for that source are fenced. A chat can be deleted at any time, including while memory is off or a copy was interrupted. Removing a chat or turns never sends their text to a model: an import that was not extracted yet is stopped, and the removal stays pending until Core can close that import. Core cannot cancel an import at the pinned revision, and until it can, that General or project REL takes no new copies. A rewind still waits for a copy that is being staged. During upgrade, the adapter clears a legacy archive fence after it verifies that the chat still exists and that Core's accepted copy remains live, or that no copy was ever accepted. Current delete notices have their own durable fence.
 
 
+## Search saved session history
+
+Use `session.search` on a native WebSocket to search the served profile's saved messages. It matches all text terms within a message and returns an excerpt with the session ID, title, role, project, archive state and zero-based turn and message positions. Message position `0` is the turn's initial prompt.
+
+```text
+session.search {"query":"amber checklist","limit":20}
+```
+
+- `project_id` limits search to one project in the current profile. `archive` takes `active` (default), `archived` or `all`.
+- The default roles are `user` and `assistant`. Pass `roles: ["tool"]` to search saved tool results.
+- Results follow session activity, then newest matching turn, with messages in transcript order within each turn. A response contains `hits` and `next_offset`. Use the latter as `offset` to request the next page with the same query and filters. Queries are capped at 512 bytes, pages at 100 results and offsets at 10,000.
+
+The index is derived from saved transcript text. Opening a profile adds a missing index and backfills it from the transcript, including for profiles created by the version 2 skill preview. The index follows saved writes, rewinds and deletions. A private owner client can send `session.search.rebuild {}` to rebuild it for the current profile. [Native storage](../engine/src/history_search.rs) · [Catalog visibility](../library/src/lifecycle.rs)
+
 ## Verification
 
 ```sh

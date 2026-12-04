@@ -33,6 +33,8 @@ pub(super) const METHODS: &[&str] = &[
     "session.context_breakdown",
     "session.delete",
     "session.most_recent",
+    "session.search",
+    "session.search.rebuild",
     "session.usage",
     "setup.runtime_check",
     "setup.status",
@@ -44,6 +46,7 @@ pub(super) const METHODS: &[&str] = &[
 
 /// Methods that change the profile or the computer's files.
 const PRIVATE: &[&str] = &[
+    "session.search.rebuild",
     "profiles.create", "projects.create", "projects.set_active", "projects.update", "rollback.restore",
     "session.archive", "session.delete", "llm.oneshot", "complete.path", "rollback.diff",
 ];
@@ -104,6 +107,64 @@ impl Shared {
         }
         let library = self.library.clone();
         match method {
+            "session.search" => {
+                use hermes_engine::history_search::{Query, Role};
+                let text = required_string(params, "query")?.to_owned();
+                let roles = match params.get("roles") {
+                    None => vec![Role::User, Role::Assistant],
+                    Some(Value::Array(values)) if !(1..=3).contains(&values.len()) => {
+                        return Err(RpcError::invalid("roles must contain one to three entries"));
+                    }
+                    Some(Value::Array(values)) => values.iter().map(|value| match value.as_str() {
+                        Some("user") => Ok(Role::User),
+                        Some("assistant") => Ok(Role::Assistant),
+                        Some("tool") => Ok(Role::Tool),
+                        _ => Err(RpcError::invalid("roles must contain user, assistant, or tool")),
+                    }).collect::<Result<Vec<_>, _>>()?,
+                    Some(_) => return Err(RpcError::invalid("roles must be an array")),
+                };
+                let number = |name: &str, default: usize| -> Result<usize, RpcError> {
+                    match params.get(name) {
+                        None => Ok(default),
+                        Some(value) => value.as_u64().and_then(|n| usize::try_from(n).ok())
+                            .ok_or_else(|| RpcError::invalid(format!("{name} must be a nonnegative integer"))),
+                    }
+                };
+                let query = Query { text, roles, limit: number("limit", 20)?, offset: number("offset", 0)? };
+                query.validate().map_err(|error| RpcError::invalid(error.to_string()))?;
+                let archive = match optional_string(params, "archive")? {
+                    None | Some("active") => hermes_library::ArchiveFilter::Active,
+                    Some("archived") => hermes_library::ArchiveFilter::Archived,
+                    Some("all") => hermes_library::ArchiveFilter::All,
+                    Some(_) => return Err(RpcError::invalid("archive must be active, archived, or all")),
+                };
+                let filter = hermes_library::SessionQuery {
+                    project_id: optional_string(params, "project_id")?.map(str::to_owned),
+                    archive,
+                    ..Default::default()
+                };
+                let page = tokio::task::spawn_blocking(move || library.search_history(&filter, &query))
+                    .await
+                    .map_err(|_| RpcError::internal("History search failed"))?
+                    .map_err(|error| {
+                        if error.is::<hermes_library::UnknownSearchProject>() {
+                            RpcError::invalid("Project is not in this profile")
+                        } else {
+                            RpcError::internal("History search failed")
+                        }
+                    })?;
+                Ok(json!(page))
+            }
+            "session.search.rebuild" => {
+                if params.as_object().is_none_or(|object| object.keys().any(|key| !matches!(key.as_str(), "profile" | "profile_id" | "ref"))) {
+                    return Err(RpcError::invalid("Rebuild accepts only profile scope"));
+                }
+                let indexed_messages = tokio::task::spawn_blocking(move || library.rebuild_history_search())
+                    .await
+                    .map_err(|_| RpcError::internal("History search rebuild failed"))?
+                    .map_err(|_| RpcError::internal("History search rebuild failed"))?;
+                Ok(json!({"indexed_messages":indexed_messages}))
+            }
             "session.archive" => {
                 let id = optional_string(params, "session_id")?.or(optional_string(params, "session_key")?).ok_or_else(|| RpcError::invalid("session_id is required"))?;
                 let archived = params["archived"].as_bool().unwrap_or(true);

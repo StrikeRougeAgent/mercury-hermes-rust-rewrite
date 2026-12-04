@@ -18,7 +18,7 @@ use std::{
 pub const FILE: &str = "mercury.db";
 /// Appended to a JSON file whose contents are now in the database.
 pub const MIGRATED: &str = "before-sqlite";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 3;
 const SCHEMA: &str = "
 CREATE TABLE conversations (
     id TEXT PRIMARY KEY NOT NULL,
@@ -118,7 +118,7 @@ fn connect(path: &Path) -> Result<Connection> {
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     // A database from a newer version is refused before anything is written to it.
     let found = version(&db)?;
-    ensure!(found <= SCHEMA_VERSION, "The chat database was made by a newer version of Hermes (format {found})");
+    ensure!((0..=SCHEMA_VERSION).contains(&found), "The chat database was made by a newer version of Hermes (format {found})");
     // A copy made with VACUUM INTO, such as a restored profile's, starts in the rollback journal.
     let journal: String = db.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
     if found != SCHEMA_VERSION || !journal.eq_ignore_ascii_case("wal") {
@@ -133,16 +133,41 @@ fn connect(path: &Path) -> Result<Connection> {
                 change.execute_batch(SCHEMA).context("Could not set up the chat database")?;
                 change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
+            1 | 2 => {
+                change.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            }
             SCHEMA_VERSION => {}
             newer => anyhow::bail!("The chat database was made by a newer version of Hermes (format {newer})"),
         }
         change.commit()?;
     }
+    crate::history_search::install(&mut db).context("Could not set up transcript search")?;
     Ok(db)
 }
 
 fn version(db: &Connection) -> Result<i64> {
     db.query_row("PRAGMA user_version", [], |row| row.get(0)).context("Could not read the chat database")
+}
+
+/// Install an additive schema once, independently of the profile format number.
+pub(crate) fn ensure_extension(db: &mut Connection, marker: &str, schema: &str) -> Result<()> {
+    let installed = |db: &Connection| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+            [marker],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    if installed(db)? {
+        return Ok(());
+    }
+
+    let change = writing(db)?;
+    if !installed(&change)? {
+        change.execute_batch(schema)?;
+    }
+    change.commit()?;
+    Ok(())
 }
 
 /// Remove what was deleted from the log too.

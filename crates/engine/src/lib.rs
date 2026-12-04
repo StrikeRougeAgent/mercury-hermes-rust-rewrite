@@ -6,6 +6,7 @@ mod channel_attachments;
 pub use channel_attachments::{ChannelAttachment, ChannelAttachments, MAX_CHANNEL_ATTACHMENT_READ};
 pub mod herdr;
 mod history;
+pub mod history_search;
 pub mod db;
 mod file_lock;
 mod mcp;

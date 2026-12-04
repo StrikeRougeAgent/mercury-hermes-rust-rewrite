@@ -13,7 +13,7 @@ mod native_backup;
 
 pub use import::{HermesArchive, HermesHistory, HermesMessage, HermesSession, ImportReport};
 pub use bots::{Bot, BotDeletion, Group, BOT_CHAT_TITLE};
-pub use lifecycle::{ArchiveFilter, SessionQuery};
+pub use lifecycle::{ArchiveFilter, HistorySearchHit, HistorySearchPage, SessionQuery, UnknownSearchProject};
 pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, inspect_native_backup};
 
 use anyhow::{Context, Result, bail, ensure};

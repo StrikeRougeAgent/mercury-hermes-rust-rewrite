@@ -2664,6 +2664,18 @@ async fn hermes_import_rewind_removes_superseded_copies_from_history_and_provide
         })
     }));
 
+    let visible = client
+        .ok("session.search", json!({"query":"Later surviving copy"}))
+        .await;
+    let hits = visible["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["session_id"], sid);
+    assert_eq!(hits[0]["turn_index"], 0);
+    let removed = client
+        .ok("session.search", json!({"query":"Rewound prompt"}))
+        .await;
+    assert!(removed["hits"].as_array().unwrap().is_empty());
+
     client
         .ok(
             "prompt.submit",
