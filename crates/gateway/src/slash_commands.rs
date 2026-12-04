@@ -459,16 +459,10 @@ def register(host):
 "#,
         )
         .unwrap();
-        fs::write(
-            home.path().join("plugins/installed.json"),
-            json!([{
-                "name":"fixture-command", "title":"Fixture Command", "version":"0.0.1",
-                "description":"", "sha":"fixture", "enabled":true,
-                "servers":["python"], "skills":[]
-            }])
-            .to_string(),
-        )
-        .unwrap();
+        crate::install_python_fixture(home.path(), hermes_engine::plugins::Installed {
+            name: "fixture-command".into(), title: "Fixture Command".into(), version: "0.0.1".into(),
+            enabled: true, servers: vec!["python".into()], ..Default::default()
+        });
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let model_address = listener.local_addr().unwrap();

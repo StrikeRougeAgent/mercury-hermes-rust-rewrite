@@ -7,7 +7,7 @@ use serde_json::{Value,json};
 use std::{collections::{BTreeMap,BTreeSet},fs,io::Write,path::Path,sync::LazyLock};
 
 static DOCUMENTS:LazyLock<BTreeMap<String,String>>=LazyLock::new(||serde_json::from_reader(GzDecoder::new(include_bytes!("../assets/catalog/documents.json.gz").as_slice())).expect("bundled Hermes skills"));
-#[derive(Default,Deserialize,Serialize)]
+#[derive(Clone,Default,Deserialize,Serialize,PartialEq)]
 #[serde(default)]
 struct Store{disabled:BTreeSet<String>,installed:BTreeMap<String,String>}
 #[derive(Clone,Default)]
@@ -60,7 +60,10 @@ fn raw_url(id:&str)->Option<String>{
 // Read the committed owner index before the skill store. An activation writes preferences
 // before publishing its index, so this ordering cannot pair a new owner with old flags.
 fn owners(root: &Path) -> Vec<crate::plugins::Installed> {
-    crate::plugins::installed(root).unwrap_or_default()
+    crate::plugins::installed(root).unwrap_or_default().into_iter()
+        .filter(|plugin| plugin.enabled && !plugin.skills.is_empty()
+            && crate::plugins::provenance_status(root, plugin).state == crate::plugins::ProvenanceState::Trusted)
+        .collect()
 }
 
 fn state(store: &Store, owners: &[crate::plugins::Installed]) -> Status {
@@ -129,14 +132,11 @@ pub(crate) fn commit_plugin_enable(
     for id in skill_ids {
         ensure!(current.installed.contains_key(id), "Install this skill first");
     }
-    let mut changed = false;
+    let previous = current.clone();
     for id in skill_ids {
-        changed |= current.disabled.remove(id);
+        current.disabled.remove(id);
     }
-    if changed {
-        write(root, &current)?;
-    }
-    commit()
+    write_with_rollback(root, &previous, &current, commit)
 }
 pub fn enable(root:&Path,id:&str,on:bool)->Result<Status>{modify(root,|s|{ensure!(is_builtin(id)||s.installed.contains_key(id),"Install this skill first");if on{s.disabled.remove(id);}else{s.disabled.insert(id.to_owned());}Ok(())})}
 pub fn remove(root:&Path,id:&str)->Result<Status>{modify(root,|s|{ensure!(!is_builtin(id),"Built-in skills can be switched off");s.installed.remove(id);s.disabled.remove(id);Ok(())})}
@@ -152,6 +152,34 @@ pub async fn install(root:&Path,id:&str)->Result<Status>{
 }
 /// Replace every installed document under `prefix` with `docs` (plugin skills).
 pub fn put_documents(root:&Path,prefix:&str,docs:Vec<(String,String)>)->Result<Status>{modify(root,|s|{s.installed.retain(|id,_|!id.starts_with(prefix));s.disabled.retain(|id|!id.starts_with(prefix));for (id,doc) in docs{s.installed.insert(id,doc);}Ok(())})}
+
+/// Hold the document store while the matching plugin record is published.
+pub(crate) fn publish_plugin_documents(
+    root: &Path,
+    prefix: &str,
+    docs: Vec<(String, String)>,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let _guard = lock_store(root)?;
+    let previous = read(root)?;
+    let mut next = previous.clone();
+    next.installed.retain(|id, _| !id.starts_with(prefix));
+    next.installed.extend(docs);
+    next.disabled.retain(|id| !id.starts_with(prefix) || next.installed.contains_key(id));
+    write_with_rollback(root, &previous, &next, publish)
+}
+
+fn write_with_rollback(root: &Path, previous: &Store, next: &Store, publish: impl FnOnce() -> Result<()>) -> Result<()> {
+    if next == previous {
+        return publish();
+    }
+    write(root, next)?;
+    if let Err(error) = publish() {
+        write(root, previous).with_context(|| format!("Could not restore plugin skills after: {error:#}"))?;
+        return Err(error);
+    }
+    Ok(())
+}
 pub fn document(root:&Path,id:&str)->Result<Option<String>>{
     let s=read(root)?;Ok(s.installed.get(id).or_else(||DOCUMENTS.get(id)).cloned())
 }
@@ -234,14 +262,16 @@ mod tests{
                 .collect(),
         )
         .unwrap();
-        fs::create_dir(root.join("plugins")).unwrap();
+        let checkout = root.join("plugins/kit");
+        fs::create_dir_all(&checkout).unwrap();
+        fs::write(checkout.join("plugin.json"), r#"{"name":"kit"}"#).unwrap();
         let index = root.join("plugins/installed.json");
-        let owner = |enabled| crate::plugins::Installed {
+        let owner = |enabled| crate::plugins::stamp_fixture(root, crate::plugins::Installed {
             name: "kit".into(),
             enabled,
             skills: vec!["first".into(), "second".into()],
             ..Default::default()
-        };
+        });
         let save = |enabled| {
             fs::write(&index, serde_json::to_vec(&vec![owner(enabled)]).unwrap()).unwrap()
         };
@@ -339,11 +369,9 @@ mod tests{
             .is_err()
         );
         let raw = read(root).unwrap();
-        assert!(!raw.disabled.contains(&first) && !raw.disabled.contains(&second));
+        assert!(raw.disabled.contains(&first) && raw.disabled.contains(&second));
         let effective = status(root).unwrap();
         assert!(effective.disabled.contains(&first) && effective.disabled.contains(&second));
-        enable(root, &first, false).unwrap();
-        enable(root, &second, false).unwrap();
         let mut calls = 0;
         commit_plugin_enable(root, &[first.clone(), second.clone()], || {
             calls += 1;

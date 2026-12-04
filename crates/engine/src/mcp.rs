@@ -1,7 +1,7 @@
 //! MCP client for an explicitly configured tool server: Streamable HTTP, or a
 //! local stdio process (Agent Plugins v1 `"type": "stdio"` servers).
 use anyhow::{Context, Result, bail, ensure};
-use crate::plugin_worker::Worker;
+use crate::{plugin_worker::Worker, plugins::PluginAdmission};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use reqwest::{Client, Url, header::ACCEPT};
@@ -26,6 +26,7 @@ pub(crate) struct Stdio { pub command: String, pub args: Vec<String>, pub env: V
 
 pub(crate) struct Mcp {
     transport: Transport,
+    admission: Option<PluginAdmission>,
     version: String,
     next_id: u32,
     /// Exposed name → (server-side tool name, definition).
@@ -48,23 +49,50 @@ fn server_reply(message: &Value) -> Option<Value> {
 impl Mcp {
     pub(crate) async fn connect(url:&str,token:Option<String>)->Result<Self>{ Self::connect_http(url, token, vec![], "mcp").await }
     pub(crate) async fn connect_http(url:&str,token:Option<String>,headers:Vec<(String,String)>,prefix:&str)->Result<Self>{
+        Self::open_http(url, token, headers, prefix, None).await
+    }
+
+    pub(crate) async fn connect_installed_http(
+        url: &str, token: Option<String>, headers: Vec<(String, String)>, prefix: &str,
+        admission: PluginAdmission,
+    ) -> Result<Self> {
+        Self::open_http(url, token, headers, prefix, Some(admission)).await
+    }
+
+    async fn open_http(
+        url: &str, token: Option<String>, headers: Vec<(String, String)>, prefix: &str,
+        admission: Option<PluginAdmission>,
+    ) -> Result<Self> {
         let url=crate::connector::validated(url)?;
         let client = Client::builder().connect_timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Self { transport: Transport::Http { client, url, token, headers, session: None }, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![] }.handshake().await
+        Self { transport: Transport::Http { client, url, token, headers, session: None }, admission, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![] }.handshake().await
     }
+
     pub(crate) async fn connect_stdio(spec: Stdio, prefix: &str) -> Result<Self> {
+        Self::open_stdio(spec, prefix, None).await
+    }
+
+    pub(crate) async fn connect_installed_stdio(spec: Stdio, prefix: &str, admission: PluginAdmission) -> Result<Self> {
+        Self::open_stdio(spec, prefix, Some(admission)).await
+    }
+
+    async fn open_stdio(spec: Stdio, prefix: &str, admission: Option<PluginAdmission>) -> Result<Self> {
         let mut command = tokio::process::Command::new(&spec.command);
         command.args(&spec.args).envs(spec.env.iter().map(|(k, v)| (k, v))).current_dir(&spec.cwd)
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+        if let Some(admission) = &admission {
+            admission.verify_for_dispatch().await?;
+        }
         let mut child = command.spawn().with_context(|| format!("Could not start {}", spec.command))?;
         let stdin = child.stdin.take().context("No stdin")?;
         let lines = BufReader::new(child.stdout.take().context("No stdout")?).lines();
-        Self { transport: Transport::Stdio { child, stdin, lines }, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![] }.handshake().await
+        Self { transport: Transport::Stdio { child, stdin, lines }, admission, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![] }.handshake().await
     }
 
     pub(crate) async fn connect_plugin(worker: Worker, prefix: &str) -> Result<Self> {
         Self {
             transport: Transport::Plugin(worker),
+            admission: None,
             version: VERSION.into(),
             next_id: 0,
             tools: BTreeMap::new(),
@@ -77,15 +105,19 @@ impl Mcp {
     /// `check_fn` can change between turns; a busy worker keeps its last known list.
     pub(crate) async fn plugin_view(&self) -> Option<Self> {
         let Transport::Plugin(worker) = &self.transport else { return None };
+        worker.check_admission().ok()?;
         let mut view = Self {
             transport: Transport::Plugin(worker.clone()),
+            admission: None,
             version: self.version.clone(),
             next_id: 0,
             tools: BTreeMap::new(),
             prefix: self.prefix.clone(),
             hooks: self.hooks.clone(),
         };
-        if !matches!(tokio::time::timeout(Duration::from_secs(5), view.list_tools()).await, Ok(Ok(()))) {
+        let listed = tokio::time::timeout(Duration::from_secs(5), view.list_tools()).await;
+        worker.check_admission().ok()?;
+        if !matches!(listed, Ok(Ok(()))) {
             view.tools = self.tools.clone();
         }
         Some(view)
@@ -143,11 +175,15 @@ impl Mcp {
     /// Bounded like a request: a server that accepts the connection and then stalls must not hold
     /// the turn before inference.
     async fn notify(&mut self, body: Value) -> Result<()> {
+        if let Some(admission) = &self.admission {
+            admission.verify_for_dispatch().await?;
+        }
         tokio::time::timeout(REQUEST_TIMEOUT, self.notify_unbounded(body)).await
             .map_err(|_| anyhow::anyhow!("MCP server did not accept its initialization notification in time"))?
     }
 
     async fn notify_unbounded(&mut self, body: Value) -> Result<()> {
+        self.check_admission()?;
         if matches!(self.transport, Transport::Plugin(_)) {
             return Ok(()); // The embedded worker is initialized by its request/reply handshake.
         }
@@ -173,6 +209,12 @@ impl Mcp {
     }
 
     async fn exchange(&mut self, method: &str, params: Value) -> Result<Value> {
+        if let Err(error) = self.verify_admission().await {
+            if let Transport::Stdio { child, .. } = &mut self.transport {
+                let _ = child.kill().await;
+            }
+            return Err(error);
+        }
         self.next_id += 1;
         let id = self.next_id;
         let body = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
@@ -183,6 +225,9 @@ impl Mcp {
                 ensure!(line.len() <= MAX_BYTES, "MCP response too large");
                 let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
                 if let Some(reply) = server_reply(&value) {
+                    if let Some(admission) = &self.admission {
+                        admission.check()?;
+                    }
                     stdin.write_all(format!("{reply}\n").as_bytes()).await?;
                     stdin.flush().await?;
                 }
@@ -219,6 +264,7 @@ impl Mcp {
                 serde_json::from_slice(&data).context("Invalid MCP JSON response")?
             }
         };
+        self.check_admission()?;
         ensure!(msg["jsonrpc"] == "2.0" && msg["id"] == id, "Mismatched MCP response");
         if let Some(error) = msg.get("error") { bail!("MCP {method} failed (code {})", error["code"]); }
         msg.get("result").cloned().context("Missing MCP result")
@@ -242,8 +288,10 @@ impl Mcp {
     }
 
     pub async fn close(&mut self) {
+        let admitted = !matches!(self.transport, Transport::Http { session: Some(_), .. })
+            || self.verify_admission().await.is_ok();
         match &mut self.transport {
-            Transport::Http { session: Some(_), .. } => {
+            Transport::Http { session: Some(_), .. } if admitted => {
                 if let Some(req) = self.http_request(reqwest::Method::DELETE, true) {
                     let _ = req.timeout(Duration::from_secs(2)).send().await;
                 }
@@ -252,12 +300,48 @@ impl Mcp {
             _ => {}
         }
     }
+
+    fn check_admission(&self) -> Result<()> {
+        if let Some(admission) = &self.admission {
+            admission.check()?;
+        }
+        if let Transport::Plugin(worker) = &self.transport {
+            worker.check_admission()?;
+        }
+        Ok(())
+    }
+
+    async fn verify_admission(&self) -> Result<()> {
+        if let Some(admission) = &self.admission {
+            return admission.verify_for_dispatch().await;
+        }
+        self.check_admission()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::{Json, Router, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}, routing::post};
+
+    #[tokio::test]
+    async fn uninstalled_stdio_is_denied_before_spawn() {
+        let home = tempfile::tempdir().unwrap();
+        let record = crate::plugins::Installed {
+            name: "missing".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let admission = PluginAdmission::new(home.path(), &record);
+        let expected = admission.check().unwrap_err().to_string();
+        let denied = Mcp::connect_installed_stdio(Stdio {
+            command: "missing-mcp-fixture".into(),
+            args: vec![],
+            env: vec![],
+            cwd: home.path().into(),
+        }, "fixture", admission).await.err().unwrap();
+        assert_eq!(denied.to_string(), expected);
+    }
 
     /// A stdio server that reads requests and never answers. Skipped where there is no `sh`.
     #[cfg(unix)]
@@ -267,7 +351,7 @@ mod tests {
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut server = Mcp { transport: Transport::Stdio { child, stdin, lines }, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: "t".into(), hooks: vec![] };
+        let mut server = Mcp { transport: Transport::Stdio { child, stdin, lines }, admission: None, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: "t".into(), hooks: vec![] };
         let error = server.request_within("tools/call", json!({}), Duration::from_millis(200)).await.unwrap_err();
         assert!(error.to_string().contains("did not answer"), "{error}");
     }
@@ -287,7 +371,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut server = Mcp { transport: Transport::Stdio { child, stdin, lines }, version: VERSION.into(),
+        let mut server = Mcp { transport: Transport::Stdio { child, stdin, lines }, admission: None, version: VERSION.into(),
             next_id: 0, tools: BTreeMap::new(), prefix: "test".into(), hooks: vec![] };
         let reply = server.request_within("tools/call", json!({}), Duration::from_secs(2)).await.unwrap();
         assert_eq!(reply["finished"], true);

@@ -1,4 +1,4 @@
-use hermes_engine::{plugins::{self, Installed}, skill_catalog};
+use hermes_engine::{plugins::{self, CatalogEntry, Installed, PluginProvenance, PluginSource}, skill_catalog};
 use std::{fs, path::Path};
 
 const FIRST: &str = "plugin/example/first";
@@ -6,8 +6,17 @@ const SECOND: &str = "plugin/example/second";
 const STANDALONE: &str = "standalone/kept";
 
 fn fixture(root: &Path, second: bool) {
-    fs::create_dir_all(root.join("plugins")).unwrap();
-    let record = Installed { name: "example".into(), enabled: true, skills: vec!["first".into(), "second".into()], ..Default::default() };
+    let checkout = root.join("plugins/example");
+    fs::create_dir_all(&checkout).unwrap();
+    fs::write(checkout.join("plugin.json"), r#"{"name":"example"}"#).unwrap();
+    let pin = PluginSource::from_catalog(&CatalogEntry {
+        repo: "https://example.test/fixtures/plugins".into(), sha: "f".repeat(40), ..Default::default()
+    }).unwrap();
+    let record = Installed {
+        name: "example".into(), sha: pin.commit.clone(), enabled: true, skills: vec!["first".into(), "second".into()],
+        provenance: Some(PluginProvenance::capture(pin, &checkout, &[], None).unwrap()),
+        ..Default::default()
+    };
     fs::write(root.join("plugins/installed.json"), serde_json::to_vec(&vec![record]).unwrap()).unwrap();
     let mut docs = vec![(FIRST.into(), "first document".into())];
     if second { docs.push((SECOND.into(), "second document".into())); }

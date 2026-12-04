@@ -2869,3 +2869,21 @@ async fn socket_reply(
 
 #[cfg(test)]
 mod socket_tests;
+
+#[cfg(test)]
+fn install_python_fixture(root: &Path, mut record: hermes_engine::plugins::Installed) {
+    use hermes_engine::plugins::{CatalogEntry, PluginProvenance, PluginSource};
+    let generation = "generation-0000000000000000";
+    let packages = root.join("plugin-data").join(&record.name)
+        .join("python-package-generations").join(generation);
+    fs::create_dir_all(&packages).unwrap();
+    let source = PluginSource::from_catalog(&CatalogEntry {
+        repo: "https://example.test/fixtures/plugins".into(), sha: "f".repeat(40), ..Default::default()
+    }).unwrap();
+    record.sha = source.commit.clone();
+    record.python_package_generation = Some(generation.into());
+    record.provenance = Some(PluginProvenance::capture(
+        source, &root.join("plugins").join(&record.name), &[], Some(&packages),
+    ).unwrap());
+    fs::write(root.join("plugins/installed.json"), serde_json::to_vec(&[record]).unwrap()).unwrap();
+}

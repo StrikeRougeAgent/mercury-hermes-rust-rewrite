@@ -8,6 +8,51 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
 };
 
+#[tokio::test]
+async fn plugin_inventory_reports_revocation_and_keeps_the_saved_enablement() {
+    use super::client::{ClientOptions, GatewayClient};
+    use hermes_engine::plugins::{CatalogEntry, Installed, PluginPolicy, PluginProvenance, PluginSource, Revocation, write_policy};
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    let checkout = root.join("plugins/portable-fixture");
+    fs::create_dir_all(&checkout).unwrap();
+    fs::write(checkout.join("plugin.json"), r#"{"name":"portable-fixture"}"#).unwrap();
+    fs::write(checkout.join("mcp.json"), r#"{"mcpServers":{"fixture":{"type":"streamable-http","url":"http://127.0.0.1:1/mcp"}}}"#).unwrap();
+    let source = PluginSource::from_catalog(&CatalogEntry {
+        repo: "https://example.test/fixtures/portable".into(),
+        sha: "f".repeat(40),
+        ..Default::default()
+    }).unwrap();
+    let record = Installed {
+        name: "portable-fixture".into(), sha: source.commit.clone(), enabled: true,
+        servers: vec!["fixture".into()],
+        provenance: Some(PluginProvenance::capture(source, &checkout, &[], None).unwrap()),
+        ..Default::default()
+    };
+    fs::write(root.join("plugins/installed.json"), serde_json::to_vec(&[record]).unwrap()).unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(root, Config::from_env())).await.unwrap();
+    let client = GatewayClient::new(ClientOptions::default());
+    let ticket = gateway.shared.issue_ticket().unwrap();
+    client.connect_local_grant(&gateway.http_url(), &ticket).await.unwrap();
+    let list = client.request("plugins.list", json!({})).await.unwrap();
+    assert_eq!(list["plugins"][0]["provenance"]["state"], "trusted");
+    assert_eq!(list["portable_mcp_servers"], json!(["fixture"]));
+
+    write_policy(root, &PluginPolicy {
+        revocations: vec![Revocation::Plugin { name: "portable-fixture".into() }],
+        ..Default::default()
+    }).unwrap();
+    let list = client.request("plugins.list", json!({})).await.unwrap();
+    assert_eq!(list["plugins"][0]["enabled"], true);
+    assert_eq!(list["plugins"][0]["provenance"]["state"], "revoked");
+    assert_eq!(list["portable_mcp_servers"], json!([]));
+    let mcp = client.request("mcp.servers.list", json!({})).await.unwrap();
+    let row = mcp["servers"].as_array().unwrap().iter()
+        .find(|row| row["plugin"] == "portable-fixture").unwrap();
+    assert_eq!(row["enabled"], false);
+    assert_eq!(row["provenance"]["state"], "revoked");
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn deleting_a_bot_releases_its_embedded_python_file_lock() {
@@ -44,18 +89,13 @@ def register(ctx):
 "#,
     )
     .unwrap();
-    let installed = Installed {
+    super::install_python_fixture(&home, Installed {
         name: "hold-file".into(),
         title: "Hold file".into(),
         enabled: true,
         servers: vec!["python".into()],
         ..Default::default()
-    };
-    fs::write(
-        plugins.join("installed.json"),
-        serde_json::to_vec(&[installed]).unwrap(),
-    )
-    .unwrap();
+    });
 
     let runtime = gateway.shared.plugin_runtime(&home).await;
     let statuses = runtime.inventory().await;

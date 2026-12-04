@@ -74,6 +74,8 @@ fn start() {
         std::env::remove_var("PYTHONPATH");
     }
     Python::initialize();
+    // Set the interpreter flag directly so imports keep the installed trees intact on every host.
+    let _ = Python::attach(|py| py.import("sys")?.setattr("dont_write_bytecode", true));
     // Child interpreters (multiprocessing's workers and resource tracker) start `sys.executable`.
     // An embedded runtime may report another Python there, which cannot start with this host's
     // PYTHONHOME; this executable runs their `-c` commands itself.

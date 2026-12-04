@@ -116,8 +116,37 @@ Hermes plugins written in Python (`plugin.yaml` + `__init__.py` with `register(c
 - Its tools run beside each other, so a slow one does not hold up other chats. Cancelling a reply stops an async tool at its next `await`; Python cannot interrupt one that blocks.
 - A desktop page (`desktop/plugin.js`) opens from **Capabilities › Plugins** in a web view without network, files or access to your chats. It gets React and the page part of the plugin SDK; panes docked into the app, themes and composer extensions are not supported.
 - These hooks run around every tool call: `pre_tool_call` (it can block the call), `transform_tool_result` and `post_tool_call`.
-- A plugin's `python_dependencies` are installed as wheels into the plugin's own data folder when you install it. Nothing runs at install time.
+- Approved Python dependency declarations are installed as wheels into a package generation in the plugin's data folder. Plugin entry points load when the harness uses the plugin.
 - A plugin that imports Hermes internals (`hermes_cli`, `tools`, ...) falls back to an installed Hermes Python agent, if there is one.
+
+### Catalog plugin provenance
+
+Mercury records each catalog plugin's HTTPS repository, pinned commit, package subdirectory, and checkout fingerprint. For Python plugins it also records the requirements and the selected wheel installation's fingerprint. The profile owns the admission policy at `plugins/policy.json`. A profile without this file has no dependency approvals or revocations.
+
+To approve Python dependencies, add a `dependency_approvals` entry for the reviewed plugin name, repository, commit, subdirectory, and exact requirement list from the package manifest. Use an empty `subdir` for a package at the repository root. A dependency approval covers the declared requirements at that pin. The wheel installer resolves them and Mercury fingerprints the resulting generation.
+
+```json
+{
+  "dependency_approvals": [
+    {
+      "name": "example",
+      "source": {
+        "repository": "https://github.com/example-org/example-plugin",
+        "commit": "0123456789abcdef0123456789abcdef01234567",
+        "subdir": ""
+      },
+      "requirements": ["example-lib==1.0"]
+    }
+  ],
+  "revocations": [
+    {"kind": "plugin", "name": "retired-plugin"}
+  ]
+}
+```
+
+A source revocation uses `{"kind":"source","repository":"https://github.com/example-org/example-plugin"}`. Add `commit` to restrict it to one revision across that repository's plugin packages. Write policy changes with an atomic file replacement or the engine's `plugins::write_policy` API. The gateway's `plugins.list` reports the policy and artifact status separately from the saved enabled preference.
+
+Reinstall a legacy plugin from a reviewed catalog pin to record its evidence. Back up any local source edits before reinstalling a drifted plugin. If a package moves to a new repository or subdirectory, review the new source and uninstall the old package before installing from the new pin.
 
 ## Build from source
 

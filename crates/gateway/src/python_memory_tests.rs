@@ -40,13 +40,10 @@ class Provider(MemoryProvider):
 def register(host):
     host.register_memory_provider(Provider())
 "#).unwrap();
-    fs::write(
-        root.join("plugins").join("installed.json"),
-        json!([{"name":FIXTURE_ID,"title":"Fixture memory","version":"0.0.1",
-            "description":"","sha":"fixture","enabled":true,"servers":["python"],"skills":[]}])
-        .to_string(),
-    )
-    .unwrap();
+    crate::install_python_fixture(root, hermes_engine::plugins::Installed {
+        name: FIXTURE_ID.into(), title: "Fixture memory".into(), version: "0.0.1".into(),
+        enabled: true, servers: vec!["python".into()], ..Default::default()
+    });
 }
 
 #[derive(Clone, Default)]

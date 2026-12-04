@@ -1,5 +1,5 @@
 //! Private stdio transport for an embedded Python plugin.
-use crate::{Config, mcp::Stdio, plugin_inference};
+use crate::{Config, mcp::Stdio, plugin_inference, plugins::PluginAdmission};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::PathBuf, process::Stdio as Pipe, time::Duration};
@@ -27,6 +27,27 @@ pub(crate) struct Worker {
     requests: mpsc::Sender<Request>,
     stop: CancellationToken,
     exited: watch::Receiver<Option<std::result::Result<(), String>>>,
+    admission: Option<WorkerAdmission>,
+}
+
+#[derive(Clone)]
+pub(crate) struct WorkerAdmission {
+    pub(crate) plugin: PluginAdmission,
+    pub(crate) retired: CancellationToken,
+}
+
+impl WorkerAdmission {
+    fn check(&self) -> Result<()> {
+        ensure!(!self.retired.is_cancelled(), "Plugin activation has ended");
+        self.plugin.check()
+    }
+
+    async fn verify(&self) -> Result<()> {
+        ensure!(!self.retired.is_cancelled(), "Plugin activation has ended");
+        self.plugin.verify_for_dispatch().await?;
+        ensure!(!self.retired.is_cancelled(), "Plugin activation has ended");
+        Ok(())
+    }
 }
 
 struct Request {
@@ -34,6 +55,7 @@ struct Request {
     chat: Option<Config>,
     params: Value,
     reply: oneshot::Sender<Result<Value>>,
+    unloading: bool,
 }
 
 struct Pending {
@@ -70,7 +92,10 @@ fn stuck(pending: &mut BTreeMap<u64, Pending>, now: Instant) -> bool {
 }
 
 impl Worker {
-    pub(crate) fn start(spec: Stdio, root: PathBuf, config: Option<Config>) -> Result<Self> {
+    pub(crate) fn start(spec: Stdio, root: PathBuf, config: Option<Config>, admission: Option<WorkerAdmission>) -> Result<Self> {
+        if let Some(admission) = &admission {
+            admission.check()?;
+        }
         let mut child = tokio::process::Command::new(&spec.command)
             .args(&spec.args)
             .envs(spec.env)
@@ -87,8 +112,9 @@ impl Worker {
         let stop = CancellationToken::new();
         let cancelled = stop.clone();
         let (exit, exited) = watch::channel(None);
+        let exchange_admission = admission.clone();
         tokio::spawn(async move {
-            let _ = exchange(input, output, inbox, root, config, &cancelled).await;
+            let _ = exchange(input, output, inbox, root, config, &cancelled, exchange_admission).await;
             let exit_result = match child.try_wait() {
                 Ok(Some(_)) => Ok(()),
                 Ok(None) => match child.kill().await {
@@ -105,7 +131,7 @@ impl Worker {
             let result = exit_result.map_err(|error| format!("{error:#}"));
             let _ = exit.send(Some(result));
         });
-        Ok(Self { requests, stop, exited })
+        Ok(Self { requests, stop, exited, admission })
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -128,8 +154,23 @@ impl Worker {
     }
 
     pub(crate) async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.check_admission()?;
+        let response = self.send_request(method, params, false).await?;
+        self.check_admission()?;
+        Ok(response)
+    }
+
+    pub(crate) fn check_admission(&self) -> Result<()> {
+        self.admission.as_ref().map_or(Ok(()), WorkerAdmission::check)
+    }
+
+    pub(crate) async fn unload(&self) -> Result<Value> {
+        self.send_request("hermes/unload", json!({}), true).await
+    }
+
+    async fn send_request(&self, method: &str, params: Value, unloading: bool) -> Result<Value> {
         let (reply, response) = oneshot::channel();
-        let request = Request { method: method.into(), chat: CHAT_ROUTE.try_with(Clone::clone).ok(), params, reply };
+        let request = Request { method: method.into(), chat: CHAT_ROUTE.try_with(Clone::clone).ok(), params, reply, unloading };
         // The exchange bounds the running callback and drops every reply when it stops.
         self.requests.send(request).await.map_err(|_| anyhow::anyhow!("Python host exited"))?;
         response.await.context("Python host exited before replying")?
@@ -143,6 +184,7 @@ async fn exchange(
     root: PathBuf,
     config: Option<Config>,
     stop: &CancellationToken,
+    admission: Option<WorkerAdmission>,
 ) -> Result<()> {
     let mut output = BufReader::new(output);
     let mut bytes = Vec::new();
@@ -158,12 +200,32 @@ async fn exchange(
                 ensure!(!stuck(&mut pending, Instant::now()), "A Python plugin callback exceeded its deadline");
             }
             _ = callers.tick(), if pending.values().any(|request| request.tool && !request.cancelled) => {
+                if admission.as_ref().is_some_and(|admission| admission.check().is_err()) {
+                    continue;
+                }
                 for id in abandoned(&mut pending) {
                     send(&mut input, json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id}}), stop).await?;
                 }
             }
             request = inbox.recv(), if pending.len() < MAX_REQUESTS => {
                 let Some(request) = request else { return Ok(()) };
+                if let Some(admission) = &admission {
+                    let verify = async {
+                        if request.unloading {
+                            ensure_safe_unload(admission).await
+                        } else {
+                            admission.verify().await
+                        }
+                    };
+                    let permitted = tokio::select! {
+                        _ = stop.cancelled() => return Ok(()),
+                        result = verify => result,
+                    };
+                    if let Err(error) = permitted {
+                        let _ = request.reply.send(Err(error));
+                        continue;
+                    }
+                }
                 next_id += 1;
                 let frame = json!({
                     "jsonrpc":"2.0", "id":next_id, "method":request.method, "params":request.params
@@ -186,6 +248,7 @@ async fn exchange(
                         continue;
                     }
                     let profile = root.clone();
+                    let service_admission = admission.clone();
                     let chat = match message["params"].get("parent").filter(|id| !id.is_null()) {
                         Some(parent) => {
                             let Some(request) = parent.as_u64().and_then(|id| pending.get(&id)).filter(|request| !request.reply.is_closed()) else {
@@ -197,7 +260,12 @@ async fn exchange(
                         None => config.clone(),
                     };
                     services.spawn(async move {
-                        let response = plugin_inference::serve(&profile, chat.as_ref(), &message["params"]).await;
+                        let response = async {
+                            if let Some(admission) = service_admission {
+                                admission.verify().await?;
+                            }
+                            plugin_inference::serve(&profile, chat.as_ref(), &message["params"]).await
+                        }.await;
                         service_response(&id, response)
                     });
                 } else if let Some(Pending { reply, .. }) = message["id"].as_u64().and_then(|id| pending.remove(&id)) {
@@ -211,6 +279,9 @@ async fn exchange(
             }
             result = services.join_next(), if !services.is_empty() => {
                 if let Some(Ok(response)) = result {
+                    if admission.as_ref().is_some_and(|admission| admission.check().is_err()) {
+                        continue;
+                    }
                     // An answer too large for the host is replaced by an error the plugin can read.
                     let bytes = encode(&response).or_else(|_| encode(&service_response(
                         response["id"].as_str().unwrap_or_default(),
@@ -221,6 +292,13 @@ async fn exchange(
             }
         }
     }
+}
+
+async fn ensure_safe_unload(admission: &WorkerAdmission) -> Result<()> {
+    let plugin = admission.plugin.clone();
+    let allowed = tokio::task::spawn_blocking(move || plugin.can_unload()).await?;
+    ensure!(allowed, "Plugin is no longer trusted");
+    Ok(())
 }
 
 fn service_response(id: &str, result: Result<Value>) -> Value {
@@ -278,6 +356,35 @@ async fn receive(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_queued_request_is_checked_when_the_worker_dispatches_it() {
+        let home = tempfile::tempdir().unwrap();
+        let record = crate::plugins::Installed {
+            name: "missing".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let plugin = PluginAdmission::new(home.path(), &record);
+        let expected = plugin.check().unwrap_err().to_string();
+        let admission = WorkerAdmission { plugin, retired: CancellationToken::new() };
+        let (engine_input, _plugin_input) = tokio::io::duplex(1024);
+        let (_plugin_output, engine_output) = tokio::io::duplex(1024);
+        let (requests, inbox) = mpsc::channel(1);
+        let (reply, response) = oneshot::channel();
+        requests.send(Request {
+            method: "tools/list".into(),
+            chat: None,
+            params: json!({}),
+            reply,
+            unloading: false,
+        }).await.unwrap();
+        drop(requests);
+
+        exchange(engine_input, engine_output, inbox, home.path().into(), None,
+            &CancellationToken::new(), Some(admission)).await.unwrap();
+        assert_eq!(response.await.unwrap().unwrap_err().to_string(), expected);
+    }
+
     #[test]
     fn a_frame_fits_the_host_limit_with_its_newline() {
         let sized = |length: usize| serde_json::Value::String("x".repeat(length - 2));
@@ -302,13 +409,13 @@ mod tests {
         let (mut plugin_output, engine_output) = tokio::io::duplex(65536);
         let (requests,inbox) = mpsc::channel(MAX_REQUESTS);
         let (exit,exited) = watch::channel(None);
-        let worker = Worker { requests, stop:CancellationToken::new(), exited };
+        let worker = Worker { requests, stop:CancellationToken::new(), exited, admission: None };
         let stop = worker.stop.clone();
         let directory = home.path().to_owned();
         let default = config("profile-default");
         let exchange = tokio::spawn(async move {
             let _exit = exit;
-            exchange(engine_input,engine_output,inbox,directory,Some(default),&stop).await.unwrap();
+            exchange(engine_input,engine_output,inbox,directory,Some(default),&stop,None).await.unwrap();
         });
         let host = tokio::spawn(async move {
             let mut lines = BufReader::new(plugin_input).lines();
@@ -349,13 +456,13 @@ mod tests {
         let stop = CancellationToken::new();
         let running = stop.clone();
         let worker = tokio::spawn(async move {
-            exchange(engine_in, engine_out, inbox, PathBuf::new(), None, &running).await
+            exchange(engine_in, engine_out, inbox, PathBuf::new(), None, &running, None).await
         });
         let ask = |params: Value| {
             let requests = requests.clone();
             async move {
                 let (reply, response) = oneshot::channel();
-                requests.send(Request { method: "hooks/run".into(), chat:None, params, reply }).await.unwrap();
+                requests.send(Request { method: "hooks/run".into(), chat:None, params, reply, unloading: false }).await.unwrap();
                 response.await.unwrap()
             }
         };
@@ -431,6 +538,7 @@ mod tests {
                 cwd: directory.path().to_owned(),
             },
             directory.path().to_owned(),
+            None,
             None,
         )
         .unwrap();
