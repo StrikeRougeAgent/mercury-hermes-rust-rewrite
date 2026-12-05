@@ -1,20 +1,24 @@
-# Hermes Desktop — Rust rewrite
+# Mercury: Hermes Agent Desktop rewritten in Rust
 
-A native rewrite of the [Hermes Agent](https://github.com/NousResearch/hermes-agent) desktop app in Rust. The UI is [Iced](https://iced.rs) and the agent engine (turns, streaming, tools, approvals, MCP, subagents) is Rust too, so the app is one native program: no Electron, Tauri, Node or bundled Chromium, and no separate Python backend to install. The only Python is the CPython interpreter embedded to run Python plugins (see [Python plugins](#python-plugins)).
+Mercury is an independent, open-source Rust rewrite of [Hermes Agent](https://github.com/NousResearch/hermes-agent) Desktop for Windows, macOS and Linux. Both the desktop app and the agent engine run in Rust, with no Electron or separate Python backend to install. Python plugins use an embedded interpreter.
 
-This is an independent community project, not an official Nous Research release. The upstream pull request is [NousResearch/hermes-agent#159125](https://github.com/NousResearch/hermes-agent/pull/159125).
+- **Agent tools:** Stream chats, run tools with approvals, connect MCP servers and delegate to subagents.
+- **Persistent memory:** Preview builds include [Reliquary](https://github.com/Lokee86/Reliquary) for profile and project memory.
+- **Skill change review:** The agent can propose changes to managed skills. You can inspect the diff and approve or reject it before the changes take effect.
 
-Start with [your first chat](docs/first-chat.md), [the contributor guide](CONTRIBUTING.md), or [the documentation index](docs/INDEX.md).
+Mercury is a community project, not an official Nous Research release. See the [upstream pull request](https://github.com/NousResearch/hermes-agent/pull/159125) or jump to [the contributor guide](CONTRIBUTING.md) and [documentation](docs/INDEX.md).
 
 ## Download
 
-| Platform | Download |
-| --- | --- |
-| macOS (Apple Silicon) | [Hermes-macOS.zip](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.1.0/Hermes-macOS.zip) |
-| Windows (x64) | [Hermes-windows-AMD64.zip](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/v0.1.0/Hermes-windows-AMD64.zip) |
-| Linux (x86_64) | [Hermes-linux-x86_64.tar.gz](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/download/linux-v0.2.0/Hermes-linux-x86_64.tar.gz) |
+Open the [GitHub Releases page](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases) and choose the newest preview with packages for your platform. Expand **Assets** and pick:
 
-The Linux link is for the `linux-v0.2.0` prerelease, which also includes a Debian package. The macOS and Windows links are for the `v0.1.0` prerelease. Newer builds are on the [releases page](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases). Future macOS and Windows releases will also include a disk image and an installer, respectively. **Settings › About** can look for a newer release, download it and check its checksum.
+| Platform | Package |
+| --- | --- |
+| Windows (x64) | `Hermes-windows-AMD64-setup.exe` or `Hermes-windows-AMD64.zip` |
+| macOS (Apple Silicon) | `Hermes-macOS.dmg` or `Hermes-macOS.zip` |
+| Linux (x86_64) | `Hermes-linux-amd64.deb` or `Hermes-linux-x86_64.tar.gz` |
+
+Then follow [your first chat](docs/first-chat.md) to connect a model. Already installed? **Settings › About** can find a newer release, download it and check its checksum.
 
 Every build comes from [the CI workflow](.github/workflows/build.yml), which runs the test suite on all three platforms, then starts each packaged app and requires its window. No build is notarized or signed with a developer certificate yet (the workflow signs when it is given certificates). On macOS, the first time you open the app, right-click it and choose **Open**. For the Linux tar archive, install WebKitGTK 4.1, GTK 3, and the X11 keyboard library (`libxkbcommon-x11-0` on Ubuntu). The Debian package declares these dependencies.
 
