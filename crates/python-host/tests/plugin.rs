@@ -291,6 +291,24 @@ fn a_package_needing_an_unsupported_private_module_gets_an_actionable_result() {
 }
 
 #[test]
+fn a_missing_name_from_a_provided_module_keeps_the_import_it_needs() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("needs-name");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("__init__.py"),
+        "from agent.memory_provider import RetrogradeProvider\ndef register(ctx): pass\n").unwrap();
+    let mut host = Host::spawn(fixture_command(&dir, &plugin));
+    let reply = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    let message = reply["error"]["message"].as_str().unwrap_or_else(|| panic!("{reply}"));
+    assert!(message.contains("cannot import name 'RetrogradeProvider'"),
+        "the name a plugin asked for is in the reply: {message}");
+    assert!(message.contains("agent.memory_provider"),
+        "and the module the host does provide: {message}");
+    assert!(message.contains("hermes.plugin.sdk 1"), "the contract advice still travels: {message}");
+    host.expect_exit();
+}
+
+#[test]
 fn a_memory_plugin_reads_the_contract_when_a_session_reopens_it() {
     let (_fixture, mut host) = launch_plugin(r#"
 class Fixture:

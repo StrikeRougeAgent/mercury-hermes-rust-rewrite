@@ -199,15 +199,21 @@ _UNSUPPORTED_REGISTRATIONS = {
 }
 
 
-def compatibility_note(module, provided):
+def compatibility_note(exc, provided):
     """One actionable sentence for a package that needs an interface this host does not have."""
     contract = _SDK_CONTRACT
-    root = str(module).split(".")[0]
+    detail = str(exc).strip() or exc.__class__.__name__
+    module = str(getattr(exc, "name", "") or "")
+    root = module.split(".")[0]
     what = "the private upstream module" if root in _UPSTREAM_ROOTS else "the Python module"
+    if isinstance(exc, ModuleNotFoundError) and module:
+        reason = f"This plugin requires {what} {module!r}, which the native host does not provide."
+    else:
+        # A missing name from a module that exists names its own import: keep that text.
+        reason = f"This plugin could not be imported: {detail}."
     accepted = [row["class"] for row in contract["classes"] if row["status"] != "unsupported"]
     return (
-        f"This plugin requires {what} {module!r}, which the native host does not "
-        f"provide. {contract['contract']} {contract['version']} accepts "
+        f"{reason} {contract['contract']} {contract['version']} accepts "
         f"{', '.join(accepted)}; it declares "
         f"{', '.join(contract['unsupported'])} unsupported. Stock modules available here: "
         f"{', '.join(provided) if provided else 'none'}. Target the contract, or run the plugin "
@@ -331,7 +337,7 @@ class PluginHost:
             call(self._register, (self,), {})
         except (ModuleNotFoundError, ImportError) as exc:
             provided = self._compat.provided() if self._compat is not None else []
-            raise RuntimeError(compatibility_note(getattr(exc, "name", None) or exc, provided)) from exc
+            raise RuntimeError(compatibility_note(exc, provided)) from exc
 
     def fail(self, message):
         """Keep serving so the client receives this instead of a bare host exit."""
