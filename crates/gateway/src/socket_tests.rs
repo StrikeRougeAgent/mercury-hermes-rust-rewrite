@@ -94,6 +94,13 @@ async fn plugin_inventory_reports_revocation_and_keeps_the_saved_enablement() {
     let list = client.request("plugins.list", json!({})).await.unwrap();
     assert_eq!(list["plugins"][0]["provenance"]["state"], "trusted");
     assert_eq!(list["portable_mcp_servers"], json!(["fixture"]));
+    assert_eq!(list["contract"]["contract"], "hermes.plugin.sdk");
+    assert_eq!(list["contract"]["version"], 1);
+    assert_eq!(list["contract"]["unsupported"], json!(["model_provider", "terminal_provider",
+        "browser_provider", "secret_store", "cron", "delegation", "desktop"]),
+        "the extension contract travels with the inventory");
+    assert_eq!(list["plugins"][0]["unsupported"], json!([]),
+        "a plugin with nothing refused reports an empty list");
 
     write_policy(root, &PluginPolicy {
         revocations: vec![Revocation::Plugin { name: "portable-fixture".into() }],

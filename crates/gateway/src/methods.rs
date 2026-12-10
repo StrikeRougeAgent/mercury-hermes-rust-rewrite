@@ -526,10 +526,11 @@ impl Shared {
                         "contributions":if provenance.state == plugins::ProvenanceState::Trusted {
                             live.map_or_else(Vec::new, |status| status.contribution_catalog())
                         } else { Vec::new() },
+                        "unsupported":live.map_or_else(Vec::new, |status| status.unsupported.clone()),
                         "error":provenance.reason.clone().or_else(|| live.and_then(|status| status.issue.clone())),
                         "source_pin":plugin.provenance.as_ref().map(|evidence| &evidence.source),
                         "provenance":provenance})
-                }).collect::<Vec<_>>(),"toolsets":[],"portable_mcp_servers":installed.iter()
+                }).collect::<Vec<_>>(),"contract":plugins::contract::table(),"toolsets":[],"portable_mcp_servers":installed.iter()
                     .filter(|(plugin, status)| plugin.enabled && status.state == plugins::ProvenanceState::Trusted)
                     .flat_map(|(plugin, _)| plugin.servers.iter()).filter(|kind| *kind != "python").collect::<Vec<_>>()}))
             }

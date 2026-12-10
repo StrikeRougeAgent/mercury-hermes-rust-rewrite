@@ -135,6 +135,53 @@ _MEMORY_METHODS = {
 }
 _BUILTIN_REFERENCES = {"diff", "staged", "file", "folder", "git", "url", "skill", "prompt"}
 
+# The published extension contract. `initialize` reports it before a plugin registers anything,
+# so a package can check what this host takes. crates/engine/src/plugins/contract.rs publishes
+# the same rows; a row changes here only together with a version bump there.
+_SDK_CONTRACT = {
+    "contract": "hermes.plugin.sdk",
+    "version": 1,
+    "supported": ["tool", "command", "hook", "system_prompt_section", "context_reference",
+                  "memory_provider", "skill", "mcp_server"],
+    "accepted": ["messaging_platform"],
+    "unsupported": ["model_provider", "terminal_provider", "browser_provider", "secret_store",
+                    "cron", "delegation", "desktop"],
+}
+# Roots of the stock Hermes package a plugin may import. Naming one in a compatibility result
+# tells an author the package targeted the upstream agent rather than this contract.
+_UPSTREAM_ROOTS = {"agent", "hermes_cli", "hermes_constants", "hermes_state"}
+# A plugin calling one of these asked for a class the contract declares unsupported, so the
+# describe reply names the class instead of the missing method.
+_UNSUPPORTED_REGISTRATIONS = {
+    "register_model_provider": "model_provider",
+    "register_model": "model_provider",
+    "register_terminal_provider": "terminal_provider",
+    "register_terminal": "terminal_provider",
+    "register_browser_provider": "browser_provider",
+    "register_browser": "browser_provider",
+    "register_secret_provider": "secret_store",
+    "register_secrets": "secret_store",
+    "register_cron_provider": "cron",
+    "register_delegation_provider": "delegation",
+    "register_desktop": "desktop",
+    "register_desktop_pane": "desktop",
+}
+
+
+def compatibility_note(module, provided):
+    """One actionable sentence for a package that needs an interface this host does not have."""
+    contract = _SDK_CONTRACT
+    root = str(module).split(".")[0]
+    what = "the private upstream module" if root in _UPSTREAM_ROOTS else "the Python module"
+    return (
+        f"This plugin requires {what} {module!r}, which the native host does not "
+        f"provide. {contract['contract']} {contract['version']} accepts "
+        f"{', '.join(contract['supported'])}; it declares "
+        f"{', '.join(contract['unsupported'])} unsupported. Stock modules available here: "
+        f"{', '.join(provided) if provided else 'none'}. Target the contract, or run the plugin "
+        "through the installed Hermes agent."
+    )
+
 
 class ContributionKind(str, Enum):
     TOOL = "tool"
@@ -237,14 +284,20 @@ class PluginHost:
         self._module = None
         self._closed = False
         self._host_version = version
+        # Readable during register(), before any of its own registrations exist.
+        self.contract = dict(_SDK_CONTRACT)
         if service is not None:
             self.llm = _Inference(service)
 
     def activate(self, plugin_dir):
         module_name = "".join(ch if ch.isascii() and ch.isalnum() else "_" for ch in self.plugin_id)
         self._module = f"hermes_plugins.{module_name}"
-        self._register = load(plugin_dir, module_name).register
-        call(self._register, (self,), {})
+        try:
+            self._register = load(plugin_dir, module_name).register
+            call(self._register, (self,), {})
+        except (ModuleNotFoundError, ImportError) as exc:
+            provided = self._compat.provided() if self._compat is not None else []
+            raise RuntimeError(compatibility_note(getattr(exc, "name", None) or exc, provided)) from exc
 
     def _track(self, kind, key, release):
         registration = PluginRegistration(self.plugin_id, kind, key, release)
@@ -271,8 +324,12 @@ class PluginHost:
 
     def __getattr__(self, name):
         if name.startswith("register_"):
+            class_name = _UNSUPPORTED_REGISTRATIONS.get(name)
+            if class_name is not None:
+                self._unsupported.add(f"class:{class_name}")
+
             def skipped(*args, **kwargs):
-                self._unsupported.add(name)
+                self._unsupported.add(f"class:{class_name}" if class_name is not None else name)
 
             return skipped
         raise AttributeError(f"PluginHost.{name} is unavailable")
@@ -568,6 +625,7 @@ class PluginHost:
             return {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                     "capabilities": {"tools": {}, "experimental": {"hermes": {
                         "hooks": sorted({name for name, _ in self._hooks}),
+                        "contract": dict(_SDK_CONTRACT),
                     }}}, "serverInfo": {"name": self.plugin_id, "version": self._host_version}}
         if method == "ping":
             return {}

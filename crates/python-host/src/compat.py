@@ -29,6 +29,12 @@ _HISTORY_BYTES = 128 * 1024
 _APPLICATION_ID = 0x48525048
 _SCHEMA_VERSION = 1
 _KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+_PROVIDED = set()
+
+
+def provided():
+    """The stock module names this process offers before a plugin package is imported."""
+    return sorted(_PROVIDED)
 
 
 def get_hermes_home():
@@ -479,6 +485,7 @@ class SessionDB:
 
 
 def _module(name, **exports):
+    _PROVIDED.add(name)
     module = ModuleType(name)
     module.__dict__.update(exports)
     sys.modules[name] = module

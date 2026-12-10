@@ -47,6 +47,37 @@ cargo test --locked -p hermes-python-host --test plugin
 
 The [process tests](tests/plugin.rs) launch the real executable with fixtures for initialization, stdout framing, registration, cancellation, and shutdown. The [Rust wire](src/wire.rs) owns framing and transport diagnostics. [The Python dispatcher](src/host.py) handles initialization and callback dispatch.
 
+## Capability contract
+
+The host publishes one versioned contract, `hermes.plugin.sdk` version 1, so an extension author can check what this build takes before writing a registration. The rows appear in three places that must agree: this table, the `initialize` reply's `capabilities.experimental.hermes.contract` (readable as `ctx.contract` inside `register`), and [the engine table](../engine/src/plugins/contract.rs), which `plugins.list` returns as its `contract` field. A row changes only with a version bump.
+
+| Class | Status | Takes effect | Meaning |
+| --- | --- | --- | --- |
+| `tool` | supported | now | `register_tool`: an MCP tool the turn can call while its activation is current. |
+| `command` | supported | now | `register_command`: a slash command resolved against the current activation. |
+| `hook` | supported | now | `register_hook`: `pre_tool_call`, `transform_tool_result`, `post_tool_call`, `on_session_end`, `on_session_delete`. |
+| `system_prompt_section` | supported | next turn | `register_system_prompt_section`: text pinned into a chat's prompt at its next boundary. |
+| `context_reference` | supported | next turn | `register_context_reference`: an `@prefix:value` expansion a chat admits at its next boundary. |
+| `memory_provider` | supported | now | `register_memory_provider`: one fresh provider per session for the selected plugin. |
+| `skill` | supported | reload | A `skills/` directory in the package joins the skill store. |
+| `mcp_server` | supported | reload | `mcp.json` in an Agent Plugins v1 package is connected while the plugin is enabled. |
+| `messaging_platform` | accepted | reload | `register_platform`: stored and reported; this gateway starts no native adapter for it. |
+| `model_provider` | unsupported | - | No `register_model_provider`: a plugin cannot add or replace a model endpoint. |
+| `terminal_provider` | unsupported | - | No terminal-provider interface: terminal tools belong to the profile's runtime. |
+| `browser_provider` | unsupported | - | No browser, web or media provider interface: those tools come from the host's bundles. |
+| `secret_store` | unsupported | - | No secret-store provider: `agent.secret_scope` only reads the profile's existing secrets. |
+| `cron` | unsupported | - | No scheduler interface: routines belong to the profile, not to a plugin. |
+| `delegation` | unsupported | - | No delegation interface: subagent work is driven by the client. |
+| `desktop` | unsupported | - | No docked panes, themes, palette or composer contributions; a plugin page runs in the sandboxed web view. |
+
+"Unsupported" is declared, not assumed: a class this table does not list is outside the contract.
+
+### What a package gets when it asks for an unsupported interface
+
+- An import of a private upstream module the host does not provide fails the activation with an actionable message: the module name, the contract and its version, the stock modules the host does provide, and the advice to target the contract or run through the installed Hermes agent.
+- A call to an unsupported registration entry point (for example `register_browser_provider`) registers nothing and is reported as `class:browser_provider` in the `hermes/describe` reply, which `plugins.list` carries to the client as that plugin's `unsupported` list.
+- A supported registration is owned by its activation and disposed once when it is revoked, replaced or rolled back, whichever comes first.
+
 ## Contribution lifecycle
 
 When a Python plugin starts, Hermes publishes its contribution inventory after registration and the host handshake succeed. An activation failure runs the plugin's cleanup and withdraws every contribution registered during startup. Each registration has an owner and an idempotent disposal handle. The memory provider, platform registration, context reference, system prompt section, tool, command, and hook registrations all participate in this lifecycle.

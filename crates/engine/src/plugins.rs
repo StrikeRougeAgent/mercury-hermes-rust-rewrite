@@ -19,6 +19,7 @@ use std::{collections::BTreeMap, fs, path::{Component, Path, PathBuf}, process::
 mod provenance;
 mod python_packages;
 mod runtime;
+pub mod contract;
 pub mod updates;
 #[cfg(test)]
 mod provenance_tests;

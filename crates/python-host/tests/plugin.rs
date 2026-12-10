@@ -236,6 +236,62 @@ fn launch_plugin(src: &str, allow_services: bool) -> (tempfile::TempDir, Host) {
     (dir, Host::spawn(cmd))
 }
 
+const CONTRACT_ROWS: &str = r#"{"contract":"hermes.plugin.sdk","version":1,
+"supported":["tool","command","hook","system_prompt_section","context_reference","memory_provider","skill","mcp_server"],
+"accepted":["messaging_platform"],
+"unsupported":["model_provider","terminal_provider","browser_provider","secret_store","cron","delegation","desktop"]}"#;
+
+#[test]
+fn the_host_publishes_its_capability_contract_before_registration() {
+    let (_fixture, mut host) = launch_plugin(r#"
+import json
+
+def register(ctx):
+    # Readable before any registration exists, so a package can check itself first.
+    contract = dict(ctx.contract)
+    ctx.register_command("contract", lambda raw: json.dumps(contract, sort_keys=True))
+"#, false);
+    let hello = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    let published = hello["result"]["capabilities"]["experimental"]["hermes"]["contract"].clone();
+    let expected: Value = serde_json::from_str(CONTRACT_ROWS).unwrap();
+    assert_eq!(published, expected, "the initialize reply is the published table");
+    let reply = host.request("hermes/command", json!({"name": "contract"}));
+    let from_plugin: Value = serde_json::from_str(reply["result"].as_str().unwrap()).unwrap();
+    assert_eq!(from_plugin, published, "register() reads the same rows the reply publishes");
+    host.expect_exit();
+}
+
+#[test]
+fn an_unsupported_registration_class_is_declared_rather_than_silently_ignored() {
+    let (_fixture, mut host) = launch_plugin(r#"
+def register(ctx):
+    ctx.register_tool("echo", "fixture", {"name": "echo", "parameters": {"type": "object"}}, lambda args: args)
+    ctx.register_browser_provider(object())
+"#, false);
+    let described = host.request("hermes/describe", json!({}));
+    assert_eq!(described["result"]["unsupported"], json!(["class:browser_provider"]),
+        "the reply names the declared class, not the method the package called");
+    assert_eq!(described["result"]["contributions"], json!([{"kind": "tool", "key": "echo"}]),
+        "an unsupported class contributes nothing");
+    host.expect_exit();
+}
+
+#[test]
+fn a_package_needing_an_unsupported_private_module_gets_an_actionable_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("needs-browser");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("__init__.py"), "from agent.browser import Browse\ndef register(ctx): pass\n").unwrap();
+    let out = fixture_command(&dir, &plugin).stdin(Stdio::null()).stderr(Stdio::piped()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
+    assert!(stderr.contains("agent.browser"), "names the module the package needs: {stderr}");
+    assert!(stderr.contains("hermes.plugin.sdk 1"), "names the contract and its version: {stderr}");
+    assert!(stderr.contains("browser_provider"), "names the class it declared unsupported: {stderr}");
+    assert!(stderr.contains("Stock modules available here"), "lists what the host does provide: {stderr}");
+    assert!(stderr.contains("agent.memory_provider"), "the stock list is the installed one: {stderr}");
+}
+
 fn fixture_command(dir: &tempfile::TempDir, plugin: &Path) -> Command {
     let hermes_home = std::path::absolute(dir.path()).unwrap().join("hermes-home");
     std::fs::create_dir_all(&hermes_home).unwrap();
