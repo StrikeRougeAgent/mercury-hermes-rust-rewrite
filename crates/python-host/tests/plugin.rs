@@ -169,16 +169,17 @@ def register(ctx):
 }
 
 #[test]
-fn a_plugin_that_fails_to_load_exits_with_an_error() {
+fn a_package_needing_a_missing_upstream_submodule_names_it_in_the_reply() {
     let dir = tempfile::tempdir().unwrap();
     let plugin = dir.path().join("needs-hermes");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(plugin.join("__init__.py"), "from hermes_cli.config import load_config\ndef register(ctx): pass\n").unwrap();
-    let mut cmd = fixture_command(&dir, &plugin);
-    let out = cmd.stdin(Stdio::null()).stderr(Stdio::piped()).output().unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
-    assert!(stderr.contains("hermes_cli.config"), "stderr: {stderr}");
+    let mut host = Host::spawn(fixture_command(&dir, &plugin));
+    let reply = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    let message = reply["error"]["message"].as_str().unwrap_or_else(|| panic!("{reply}"));
+    assert!(message.contains("hermes_cli.config"), "names the submodule a plugin may not import: {message}");
+    assert!(message.contains("hermes_cli"), "the stock list names the root it does provide: {message}");
+    host.expect_exit();
 }
 
 const COMMAND_AND_MEMORY: &str = r#"
@@ -236,11 +237,6 @@ fn launch_plugin(src: &str, allow_services: bool) -> (tempfile::TempDir, Host) {
     (dir, Host::spawn(cmd))
 }
 
-const CONTRACT_ROWS: &str = r#"{"contract":"hermes.plugin.sdk","version":1,
-"supported":["tool","command","hook","system_prompt_section","context_reference","memory_provider","skill","mcp_server"],
-"accepted":["messaging_platform"],
-"unsupported":["model_provider","terminal_provider","browser_provider","secret_store","cron","delegation","desktop"]}"#;
-
 #[test]
 fn the_host_publishes_its_capability_contract_before_registration() {
     let (_fixture, mut host) = launch_plugin(r#"
@@ -253,8 +249,9 @@ def register(ctx):
 "#, false);
     let hello = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
     let published = hello["result"]["capabilities"]["experimental"]["hermes"]["contract"].clone();
-    let expected: Value = serde_json::from_str(CONTRACT_ROWS).unwrap();
-    assert_eq!(published, expected, "the initialize reply is the published table");
+    let expected: Value =
+        serde_json::from_str(include_str!("../../engine/assets/plugin-sdk-contract.json")).unwrap();
+    assert_eq!(published, expected, "the host publishes the same rows as the engine's contract asset");
     let reply = host.request("hermes/command", json!({"name": "contract"}));
     let from_plugin: Value = serde_json::from_str(reply["result"].as_str().unwrap()).unwrap();
     assert_eq!(from_plugin, published, "register() reads the same rows the reply publishes");
@@ -282,14 +279,34 @@ fn a_package_needing_an_unsupported_private_module_gets_an_actionable_result() {
     let plugin = dir.path().join("needs-browser");
     std::fs::create_dir_all(&plugin).unwrap();
     std::fs::write(plugin.join("__init__.py"), "from agent.browser import Browse\ndef register(ctx): pass\n").unwrap();
-    let out = fixture_command(&dir, &plugin).stdin(Stdio::null()).stderr(Stdio::piped()).output().unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
-    assert!(stderr.contains("agent.browser"), "names the module the package needs: {stderr}");
-    assert!(stderr.contains("hermes.plugin.sdk 1"), "names the contract and its version: {stderr}");
-    assert!(stderr.contains("browser_provider"), "names the class it declared unsupported: {stderr}");
-    assert!(stderr.contains("Stock modules available here"), "lists what the host does provide: {stderr}");
-    assert!(stderr.contains("agent.memory_provider"), "the stock list is the installed one: {stderr}");
+    let mut host = Host::spawn(fixture_command(&dir, &plugin));
+    let reply = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    let message = reply["error"]["message"].as_str().unwrap_or_else(|| panic!("a client needs the reason: {reply}"));
+    assert!(message.contains("agent.browser"), "names the module the package needs: {message}");
+    assert!(message.contains("hermes.plugin.sdk 1"), "names the contract and its version: {message}");
+    assert!(message.contains("browser_provider"), "names the class it declared unsupported: {message}");
+    assert!(message.contains("Stock modules available here"), "lists what the host does provide: {message}");
+    assert!(message.contains("agent.memory_provider"), "the stock list is the installed one: {message}");
+    host.expect_exit();
+}
+
+#[test]
+fn a_memory_plugin_reads_the_contract_when_a_session_reopens_it() {
+    let (_fixture, mut host) = launch_plugin(r#"
+class Fixture:
+    name = "Fixture"
+    def initialize(self, session_id):
+        pass
+
+def register(ctx):
+    # memory.open hands register() a provider collector; it publishes the same contract.
+    classes = [row["class"] for row in ctx.contract["classes"]]
+    assert "memory_provider" in classes and "browser_provider" in ctx.contract["unsupported"]
+    ctx.register_memory_provider(Fixture())
+"#, false);
+    let opened = host.request("hermes/memory.open", json!({"session_id": "chat-1"}));
+    assert_eq!(opened["result"]["available"], true, "{opened}");
+    host.expect_exit();
 }
 
 fn fixture_command(dir: &tempfile::TempDir, plugin: &Path) -> Command {
@@ -353,7 +370,7 @@ def register(ctx):
 }
 
 #[test]
-fn failed_activation_cleans_up_and_exposes_no_registrations() {
+fn failed_activation_cleans_up_and_reports_the_reason_to_the_client() {
     let dir = tempfile::tempdir().unwrap();
     let plugin = dir.path().join("rollback");
     std::fs::create_dir(&plugin).unwrap();
@@ -368,14 +385,15 @@ def register(ctx):
     ctx.register_system_prompt_section("fixture", "duplicate section triggers rollback")
 "#).unwrap();
     let trace = dir.path().join("trace");
-    let out = fixture_command(&dir, &plugin)
-        .env("PLUGIN_CONFIG_TRACE", &trace)
-        .stdin(Stdio::null())
-        .output().unwrap();
-    assert_eq!(out.status.code(), Some(3));
-    assert!(out.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("Duplicate system_prompt_section contribution"));
-    assert_eq!(std::fs::read_to_string(trace).unwrap(), "cleaned");
+    let mut cmd = fixture_command(&dir, &plugin);
+    cmd.env("PLUGIN_CONFIG_TRACE", &trace);
+    let mut host = Host::spawn(cmd);
+    let reply = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    let message = reply["error"]["message"].as_str().unwrap_or_else(|| panic!("{reply}"));
+    assert!(message.contains("Duplicate system_prompt_section contribution"), "{message}");
+    assert_eq!(std::fs::read_to_string(trace).unwrap(), "cleaned", "the withdrawn activation ran its unload callback");
+    assert!(host.request("hermes/describe", json!({}))["error"].is_object(), "a failed host exposes no registrations");
+    host.expect_exit();
 }
 
 #[test]

@@ -49,15 +49,15 @@ The [process tests](tests/plugin.rs) launch the real executable with fixtures fo
 
 ## Capability contract
 
-The host publishes one versioned contract, `hermes.plugin.sdk` version 1, so an extension author can check what this build takes before writing a registration. The rows appear in three places that must agree: this table, the `initialize` reply's `capabilities.experimental.hermes.contract` (readable as `ctx.contract` inside `register`), and [the engine table](../engine/src/plugins/contract.rs), which `plugins.list` returns as its `contract` field. A row changes only with a version bump.
+The host publishes one versioned contract, `hermes.plugin.sdk` version 1, so an extension author can check what this build takes before writing a registration. The canonical table is one asset, [plugin-sdk-contract.json](../engine/assets/plugin-sdk-contract.json), which the engine parses for the `plugins.list` `contract` field; the host publishes the same rows from its `initialize` reply (`capabilities.experimental.hermes.contract`, readable as `ctx.contract` inside `register`, including the collector `memory.open` hands to `register`) and [the host test](tests/plugin.rs) compares the two payloads. A row changes only with a version bump.
 
-| Class | Status | Takes effect | Meaning |
+| Class | Status | Dispatch | Meaning |
 | --- | --- | --- | --- |
-| `tool` | supported | now | `register_tool`: an MCP tool the turn can call while its activation is current. |
+| `tool` | supported | now | `register_tool`: callable as soon as the activation is current; a chat that already saved its tool list offers it after its next prompt snapshot. |
 | `command` | supported | now | `register_command`: a slash command resolved against the current activation. |
 | `hook` | supported | now | `register_hook`: `pre_tool_call`, `transform_tool_result`, `post_tool_call`, `on_session_end`, `on_session_delete`. |
-| `system_prompt_section` | supported | next turn | `register_system_prompt_section`: text pinned into a chat's prompt at its next boundary. |
-| `context_reference` | supported | next turn | `register_context_reference`: an `@prefix:value` expansion a chat admits at its next boundary. |
+| `system_prompt_section` | supported | next chat | `register_system_prompt_section`: pinned into a chat's prompt at its next prompt snapshot, not the next turn. |
+| `context_reference` | supported | next chat | `register_context_reference`: an `@prefix:value` expansion admitted at the chat's next prompt snapshot. |
 | `memory_provider` | supported | now | `register_memory_provider`: one fresh provider per session for the selected plugin. |
 | `skill` | supported | reload | A `skills/` directory in the package joins the skill store. |
 | `mcp_server` | supported | reload | `mcp.json` in an Agent Plugins v1 package is connected while the plugin is enabled. |

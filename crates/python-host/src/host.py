@@ -141,11 +141,42 @@ _BUILTIN_REFERENCES = {"diff", "staged", "file", "folder", "git", "url", "skill"
 _SDK_CONTRACT = {
     "contract": "hermes.plugin.sdk",
     "version": 1,
-    "supported": ["tool", "command", "hook", "system_prompt_section", "context_reference",
-                  "memory_provider", "skill", "mcp_server"],
-    "accepted": ["messaging_platform"],
-    "unsupported": ["model_provider", "terminal_provider", "browser_provider", "secret_store",
-                    "cron", "delegation", "desktop"],
+    "classes": [
+        {"class": "tool", "status": "supported", "activation": "now",
+         "note": "register_tool: callable as soon as the activation is current; a chat that already saved its tool list offers it after its next prompt snapshot."},
+        {"class": "command", "status": "supported", "activation": "now",
+         "note": "register_command: a slash command resolved against the current activation."},
+        {"class": "hook", "status": "supported", "activation": "now",
+         "note": "register_hook: pre_tool_call, transform_tool_result, post_tool_call, on_session_end and on_session_delete."},
+        {"class": "system_prompt_section", "status": "supported", "activation": "next_session",
+         "note": "register_system_prompt_section: pinned into a chat's prompt at its next prompt snapshot, not the next turn."},
+        {"class": "context_reference", "status": "supported", "activation": "next_session",
+         "note": "register_context_reference: an @prefix:value expansion admitted at the chat's next prompt snapshot."},
+        {"class": "memory_provider", "status": "supported", "activation": "now",
+         "note": "register_memory_provider: opens one fresh provider per session for the selected plugin."},
+        {"class": "skill", "status": "supported", "activation": "reload",
+         "note": "A skills/ directory in the package joins the skill store when the profile reloads it."},
+        {"class": "mcp_server", "status": "supported", "activation": "reload",
+         "note": "mcp.json in an Agent Plugins v1 package is connected for every turn while enabled."},
+        {"class": "messaging_platform", "status": "accepted", "activation": "reload",
+         "note": "register_platform: stored and reported; this gateway does not start a native adapter for it."},
+        {"class": "model_provider", "status": "unsupported", "activation": "reload",
+         "note": "No register_model_provider: a plugin cannot add or replace a model endpoint."},
+        {"class": "terminal_provider", "status": "unsupported", "activation": "reload",
+         "note": "No terminal-provider interface: terminal tools belong to the profile's own runtime."},
+        {"class": "browser_provider", "status": "unsupported", "activation": "reload",
+         "note": "No browser/web/media provider interface: those tools come from the host's own bundles."},
+        {"class": "secret_store", "status": "unsupported", "activation": "reload",
+         "note": "No secret-store provider: agent.secret_scope only reads the profile's existing secrets."},
+        {"class": "cron", "status": "unsupported", "activation": "reload",
+         "note": "No scheduler interface: cron jobs are the profile's own routines, not plugin registrations."},
+        {"class": "delegation", "status": "unsupported", "activation": "reload",
+         "note": "No delegation interface: subagent work is driven by the profile's client, not a plugin."},
+        {"class": "desktop", "status": "unsupported", "activation": "reload",
+         "note": "No docked panes, themes, palette or composer contributions: a plugin page runs in the sandboxed web view."},
+    ],
+    "unsupported": ["model_provider", "terminal_provider", "browser_provider",
+                    "secret_store", "cron", "delegation", "desktop"],
 }
 # Roots of the stock Hermes package a plugin may import. Naming one in a compatibility result
 # tells an author the package targeted the upstream agent rather than this contract.
@@ -173,10 +204,11 @@ def compatibility_note(module, provided):
     contract = _SDK_CONTRACT
     root = str(module).split(".")[0]
     what = "the private upstream module" if root in _UPSTREAM_ROOTS else "the Python module"
+    accepted = [row["class"] for row in contract["classes"] if row["status"] != "unsupported"]
     return (
         f"This plugin requires {what} {module!r}, which the native host does not "
         f"provide. {contract['contract']} {contract['version']} accepts "
-        f"{', '.join(contract['supported'])}; it declares "
+        f"{', '.join(accepted)}; it declares "
         f"{', '.join(contract['unsupported'])} unsupported. Stock modules available here: "
         f"{', '.join(provided) if provided else 'none'}. Target the contract, or run the plugin "
         "through the installed Hermes agent."
@@ -248,6 +280,7 @@ class _ProviderCollector:
     def __init__(self, host):
         self.plugin_id = host.plugin_id
         self.get_config = host.get_config
+        self.contract = host.contract
         self.provider = None
         # A provider built during registration may keep the model services it was given.
         if hasattr(host, "llm"):
@@ -284,6 +317,7 @@ class PluginHost:
         self._module = None
         self._closed = False
         self._host_version = version
+        self._failure = None
         # Readable during register(), before any of its own registrations exist.
         self.contract = dict(_SDK_CONTRACT)
         if service is not None:
@@ -298,6 +332,10 @@ class PluginHost:
         except (ModuleNotFoundError, ImportError) as exc:
             provided = self._compat.provided() if self._compat is not None else []
             raise RuntimeError(compatibility_note(getattr(exc, "name", None) or exc, provided)) from exc
+
+    def fail(self, message):
+        """Keep serving so the client receives this instead of a bare host exit."""
+        self._failure = message
 
     def _track(self, kind, key, release):
         registration = PluginRegistration(self.plugin_id, kind, key, release)
@@ -325,8 +363,6 @@ class PluginHost:
     def __getattr__(self, name):
         if name.startswith("register_"):
             class_name = _UNSUPPORTED_REGISTRATIONS.get(name)
-            if class_name is not None:
-                self._unsupported.add(f"class:{class_name}")
 
             def skipped(*args, **kwargs):
                 self._unsupported.add(f"class:{class_name}" if class_name is not None else name)
@@ -619,6 +655,8 @@ class PluginHost:
     def _dispatch(self, method, params):
         if method == "hermes/unload":
             return self.close()
+        if self._failure is not None:
+            raise RuntimeError(self._failure)
         if self._closed:
             raise RuntimeError("Plugin activation has ended")
         if method == "initialize":
@@ -679,10 +717,12 @@ def start(plugin_dir, name, packages, home, compat, service, version):
     host = PluginHost(name, compat if home else None, service, version)
     try:
         host.activate(plugin_dir)
-    except BaseException:
+    except BaseException as exc:
+        # The activation is withdrawn, and the reason becomes this host's answer to the
+        # client: a process that only printed to stderr left that reason unread.
         with suppress(Exception):
             host.close()
-        raise
+        host.fail(str(exc))
     return host
 
 
