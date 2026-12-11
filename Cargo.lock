@@ -3843,6 +3843,7 @@ dependencies = [
  "iced_runtime",
  "iced_tiny_skia",
  "image",
+ "mutants",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-avf-audio",
@@ -5995,6 +5996,12 @@ dependencies = [
  "windows 0.62.2",
  "zbus 5.19.0",
 ]
+
+[[package]]
+name = "mutants"
+version = "0.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc0287524726960e07b119cebd01678f852f147742ae0d925e6a520dca956126"
 
 [[package]]
 name = "mutate_once"

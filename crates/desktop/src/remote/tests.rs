@@ -1181,3 +1181,18 @@ async fn only_a_canonical_stock_listing_follows_a_cursor() {
     conn.close();
     server.abort();
 }
+
+#[tokio::test]
+async fn attaching_a_stock_session_reaches_the_gateway_instead_of_answering_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let stock = Connection::new(root.path().to_owned(), Route::Remote {
+        profile: None, origin: "http://127.0.0.1:1".into(), stock_base: Some("http://127.0.0.1:1".into()),
+        token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
+    }, Config::default());
+    assert!(stock.is_stock());
+    let refused = stock.attach_session("saved").await;
+    assert!(refused.is_err(), "a stock attach asks the gateway, so an unreachable one fails: {refused:?}");
+
+    let local = Connection::new(root.path().to_owned(), Route::Local, Config::default());
+    assert!(local.attach_session("saved").await.is_ok(), "a local chat needs no attach");
+}

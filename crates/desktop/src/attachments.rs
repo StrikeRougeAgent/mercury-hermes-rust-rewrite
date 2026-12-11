@@ -96,6 +96,7 @@ impl DraftFiles {
 /// An unusable clipboard (no display, a Wayland session without the data-control protocol) answers
 /// `Ok(None)` too, on purpose: Ctrl+V must not raise a banner where the text editor's own paste is
 /// still the right answer, and the editor pastes text without this function.
+#[cfg_attr(test, mutants::skip)]
 pub(super) fn clipboard_image() -> Result<Option<PathBuf>, String> {
     let Ok(mut clipboard) = arboard::Clipboard::new() else { return Ok(None) };
     let Ok(image) = clipboard.get_image() else { return Ok(None) };

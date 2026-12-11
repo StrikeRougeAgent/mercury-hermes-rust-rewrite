@@ -889,7 +889,7 @@ impl Hermes {
                         if canonical {
                             // A canonical gateway stages an uploaded image server-side and takes the
                             // handout path on the admission; it reads no other file kind from a client.
-                            if !file.media_type.starts_with("image/") {
+                            if canonical_refuses_attachment(&file.media_type) {
                                 return Err(format!("This gateway accepts image attachments only (png, jpeg, gif, webp). Remove {}.", file.name));
                             }
                             let upload = conn.request("image.attach_bytes", json!({"session_id":params["session_id"],
@@ -1572,6 +1572,10 @@ mod thinking_tests {
     }
 }
 
+/// A canonical gateway stages images only: any other file kind is named in the refusal instead of
+/// being uploaded and dropped.
+fn canonical_refuses_attachment(media_type: &str) -> bool { !media_type.starts_with("image/") }
+
 /// A polling gateway stages an attachment with `file.attach` and keeps the reference in the prompt:
 /// its contract declares no `attachments` array for the rewrite to forward. The gateway's own
 /// `ref_text` names the staged file when it sends one; a gateway that only acknowledges the upload
@@ -1588,6 +1592,16 @@ fn append_polled_attachment(params: &mut Value, upload: &Value, name: &str) {
 mod open_and_attach_tests {
     use super::*;
     use crate::interaction_tests::isolated_ui_test;
+
+    #[test]
+    fn a_canonical_gateway_takes_images_and_names_any_other_file() {
+        for image in ["image/png", "image/jpeg", "image/gif", "image/webp"] {
+            assert!(!canonical_refuses_attachment(image), "{image} is an image");
+        }
+        for other in ["text/plain", "application/pdf", "image", ""] {
+            assert!(canonical_refuses_attachment(other), "{other} is not one this gateway stages");
+        }
+    }
 
     #[test]
     fn a_polled_attachment_lands_in_the_prompt_text() {
