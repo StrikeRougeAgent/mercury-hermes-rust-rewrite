@@ -192,17 +192,30 @@ _SECRET_PATTERNS = (
     re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{8,}"),
     re.compile(r"\bAKIA[0-9A-Z]{12,}"),
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._-]{8,}"),
-    re.compile(r"(?i)\b(?:api[_-]?key|access[_-]?token|token|secret|password|passwd|authorization)\b\s*[:=]\s*\S+"),
+    # A key may be quoted ("password":) or bare (password=), and its value may be a quoted string
+    # that contains spaces, so both sides take an optional quote and the value keeps its spaces.
+    re.compile(
+        r"(?i)\b(?P<label>api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|"
+        r"client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
+        r"token|secret|password|passwd|pwd|authorization)\b[\"']?\s*[:=]\s*"
+        r"(?:\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)"
+    ),
     re.compile(r"\b[0-9a-fA-F]{32,}\b"),
     re.compile(r"\b[A-Za-z0-9+/_=-]{40,}\b"),
 )
 _MAX_FAILURE_CHARS = 500
 
 
+def _mask(match):
+    """Keep the key so the client still knows what failed; drop everything that follows it."""
+    label = match.groupdict().get("label")
+    return f"{label}=<redacted>" if label else "<redacted>"
+
+
 def redact(text):
     """The text a client may read from a failure: credential shapes replaced, length bounded."""
     for pattern in _SECRET_PATTERNS:
-        text = pattern.sub("<redacted>", text)
+        text = pattern.sub(_mask, text)
     return text[:_MAX_FAILURE_CHARS]
 
 

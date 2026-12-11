@@ -75,7 +75,7 @@ The host publishes one versioned contract, `hermes.plugin.sdk` version 1, so an 
 ### What a package gets when it asks for an unsupported interface
 
 - An import of a private upstream module the host does not provide fails the activation with an actionable message: the module name, the contract and its version, the stock modules the host does provide, and the advice to target the contract or run through the installed Hermes agent.
-- Any other startup failure becomes `Plugin activation failed: <type>: <detail>` with credential shapes replaced by `<redacted>` and the detail bounded, because that text is what a client reads in `plugins.list`.
+- Any other startup failure becomes `Plugin activation failed: <type>: <detail>` with credential shapes replaced by `<redacted>` and the detail bounded, because that text is what a client reads in `plugins.list`. A key is matched whether it is bare (`password=`) or quoted (`"password":`) and its value covers a quoted string with spaces; the key stays so the client still knows what failed.
 - A call to an unsupported registration entry point (for example `register_browser_provider`) registers nothing and is reported as `class:browser_provider` in the `hermes/describe` reply, which `plugins.list` carries to the client as that plugin's `unsupported` list.
 - A supported registration is owned by its activation and disposed once when it is revoked, replaced or rolled back, whichever comes first.
 

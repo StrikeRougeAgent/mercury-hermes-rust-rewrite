@@ -348,6 +348,29 @@ def register(ctx):
 }
 
 #[test]
+fn a_startup_failure_redacts_quoted_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("quoted");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("__init__.py"), r#"
+def register(ctx):
+    raise RuntimeError(
+        'invalid config: {"password": "hunter2 spaced value"} and '
+        "creds {'api_key': 'swordfish spaced value'}"
+    )
+"#).unwrap();
+    let mut host = Host::spawn(fixture_command(&dir, &plugin));
+    let reply = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    let message = reply["error"]["message"].as_str().unwrap_or_else(|| panic!("{reply}"));
+    assert!(message.contains("<redacted>"), "{message}");
+    assert!(message.contains("password="), "the key still names what failed: {message}");
+    for value in ["hunter2", "swordfish", "spaced"] {
+        assert!(!message.contains(value), "a quoted value does not reach the client: {message}");
+    }
+    host.expect_exit();
+}
+
+#[test]
 fn a_plugin_cannot_change_the_published_contract() {
     let (_fixture, mut host) = launch_plugin(r#"
 def register(ctx):
