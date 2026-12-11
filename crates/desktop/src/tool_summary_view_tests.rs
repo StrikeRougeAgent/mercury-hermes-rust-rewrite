@@ -43,14 +43,15 @@ fn the_transcript_shows_a_tool_starting_finishing_and_failing() {
         let shown = texts(&app);
         assert_eq!(shown.iter().filter(|text| *text == "Read system clock").count(), 1, "the fold replaces the completed declaration");
         assert!(!shown.iter().any(|text| text.starts_with("Waiting")), "a call with its result is not running: {shown:?}");
-        assert!(!shown.iter().any(|text| text == CLOCK), "a successful run starts folded");
+        assert!(!shown.iter().any(|text| text.contains("07:58:00")), "a successful run starts folded");
         click_summary(&mut app, "Read system clock");
-        assert!(texts(&app).iter().any(|text| text == CLOCK), "opening the run shows the result");
+        assert!(texts(&app).iter().any(|text| text.contains("2026-12-09T07:58:00-07:00")),
+            "opening the run shows the result's own value, not its JSON");
 
         // A failure joins the opened live run: it stays open, with the error showing.
         app.history.turns[0].entries.push(Entry::Tool { id: "call-2".into(), name: "mcp_fixture__read".into(), approved: true, result: MCP_FAILURE.into(), content: None });
         let shown = texts(&app);
-        assert!(shown.iter().any(|text| text == MCP_FAILURE), "the user's open choice holds when a failure arrives: {shown:?}");
+        assert!(shown.iter().any(|text| text.contains("server refused the read")), "the user's open choice holds when a failure arrives: {shown:?}");
 
         // The first call finished and the second awaits approval: the run waits on the second.
         app.tool_runs_open.clear();
@@ -67,12 +68,12 @@ fn the_transcript_shows_a_tool_starting_finishing_and_failing() {
         app.history.turns = vec![turn(vec![asks("mcp_fixture__read"), result("mcp_fixture__read", MCP_FAILURE)], Status::Complete)];
         let shown = texts(&app);
         assert!(shown.iter().any(|text| text == "mcp_fixture__read · 1 failed"), "{shown:?}");
-        assert!(shown.iter().any(|text| text == MCP_FAILURE), "a failed run starts open with the raw result");
+        assert!(shown.iter().any(|text| text.contains("server refused the read")), "a failed run starts open with its result text");
         assert!(shown.iter().any(|text| text == "Failed"), "the row is marked failed too");
         click_summary(&mut app, "mcp_fixture__read · 1 failed");
-        assert!(!texts(&app).iter().any(|text| text == MCP_FAILURE), "the chevron folds a failed run");
+        assert!(!texts(&app).iter().any(|text| text.contains("server refused the read")), "the chevron folds a failed run");
         click_summary(&mut app, "mcp_fixture__read · 1 failed");
-        assert!(texts(&app).iter().any(|text| text == MCP_FAILURE));
+        assert!(texts(&app).iter().any(|text| text.contains("server refused the read")));
     });
 }
 

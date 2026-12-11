@@ -997,7 +997,7 @@ impl Hermes {
                             }
                         }
                         turn_block = turn_block.push(container(column![header,
-                            text(short(result, 1600)).size(11).font(Font::MONOSPACE).color(p.muted)].spacing(5)).padding([4, 12]));
+                            text(short(&super::tool_summary::readable(result), 1600)).size(11).font(Font::MONOSPACE).color(p.muted)].spacing(5)).padding([4, 12]));
                     }
                 }
             }
