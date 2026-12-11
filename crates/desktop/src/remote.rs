@@ -609,6 +609,11 @@ impl Connection {
             input.insert("profile".into(), json!(profile));
         }
     }
+    /// Make sure this socket holds *sid*, so a call the gateway scopes to a subscription (an
+    /// upload) is not refused after a reconnect. No-op for a route that is not stock.
+    pub async fn attach_session(&self, sid: &str) -> Result<(), String> {
+        if self.is_stock() { self.resume(sid, false).await.map(|_| ()) } else { Ok(()) }
+    }
     pub async fn request_reason(&self, method: &str, params: Value) -> Result<Value, (String, Option<String>)> {
         self.connect().await.map_err(|error| (error, None))?;
         self.client.request(method, params).await.map_err(|error| {

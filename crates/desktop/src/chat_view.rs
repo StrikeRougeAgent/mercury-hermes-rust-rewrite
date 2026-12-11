@@ -558,9 +558,14 @@ impl Hermes {
                 }
             }
         }
-        self.fresh_draft = draft_after_open(summary.is_empty_draft(), self.chat.is_remote());
+        // The route decides this, not the connection: a remote chat exists on the host the moment
+        // it is created, so opening one is never a draft (a hidden draft row reads as a bug).
+        self.fresh_draft = draft_after_open(summary.is_empty_draft(), remote);
         self.refresh_archived_availability();
         self.tabs.activate(&summary, self.fresh_draft);
+        if remote && !self.sessions.iter().any(|known| known.id == summary.id) {
+            self.sessions.insert(0, summary.clone());
+        }
         self.current = Some(summary);
         self.save_tabs();
         // An open Files pane follows the chat to its project instead of going blank.
@@ -856,6 +861,9 @@ impl Hermes {
                 if let Some(hold) = hold { hold.await?; }
                 if matches!(&conn.route, remote::Route::Remote { .. }) && !files.is_empty() {
                     use base64::{Engine, engine::general_purpose::STANDARD};
+                    // `image.attach_bytes` is scoped to the socket's subscription, which a reconnect
+                    // drops; `prompt.submit` repairs itself, an upload did not.
+                    conn.attach_session(&sid).await?;
                     let mut refs = Vec::with_capacity(files.len());
                     for file in files {
                         let bytes = file.data(&directory).map_err(|e| format!("Could not stage {}: {e}", file.name))?;

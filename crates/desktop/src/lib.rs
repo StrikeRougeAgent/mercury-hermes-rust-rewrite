@@ -467,7 +467,7 @@ enum Message {
     CatalogSessionChanged(u64, String, bool, Result<serde_json::Value, String>),
     RenameFor(String),
     CommandSearch(String), CommandSource(command_center::Source), CommandRefresh, CommandOpenSession(String),
-    ToggleSessionFilter, ToggleAgentsMenu, PickAgent(String), ToggleThinking(usize, usize), PastedImage(u64, Result<Option<std::path::PathBuf>, String>), ArchiveFilter(ArchiveFilter), SessionOrder(session_order::SessionOrder),
+    ToggleSessionFilter, ToggleAgentsMenu, PickAgent(String), ToggleThinking(usize, usize), PasteImageCheck, PastedImage(u64, bool, Result<Option<std::path::PathBuf>, String>), ArchiveFilter(ArchiveFilter), SessionOrder(session_order::SessionOrder),
     Statusbar(statusbar::Action),
     Appearance(appearance::Action),
     Tab(tabs::Action),
@@ -511,7 +511,7 @@ impl fmt::Debug for Message {
             Self::SessionMenu(_) => "SessionMenu", Self::TogglePin(_) => "TogglePin", Self::ArchiveSession(..) => "ArchiveSession",
             Self::MessageMenu(..) => "MessageMenu", Self::Resend(..) => "Resend", Self::ToggleToolRun(..) => "ToggleToolRun", Self::TogglePinnedSection => "TogglePinnedSection", Self::ToggleAgentChats(_) => "ToggleAgentChats", Self::ToggleFolder(_) => "ToggleFolder",
             Self::ComposerMenu => "ComposerMenu", Self::ComposerCut => "ComposerCut", Self::ComposerCopy => "ComposerCopy", Self::ComposerPaste => "ComposerPaste", Self::ComposerSelectAll => "ComposerSelectAll", Self::PasteIntoComposer(..) => "PasteIntoComposer",
-            Self::CatalogPinned(..) => "CatalogPinned", Self::PinDrag(_) => "PinDrag", Self::FreeTier(action) => return write!(f, "{action:?}"), Self::PinMoved(..) => "PinMoved", Self::CatalogSessionChanged(..) => "CatalogSessionChanged", Self::RenameFor(_) => "RenameFor", Self::ToggleSessionFilter => "ToggleSessionFilter", Self::ToggleAgentsMenu => "ToggleAgentsMenu", Self::PickAgent(_) => "PickAgent", Self::ToggleThinking(..) => "ToggleThinking", Self::PastedImage(..) => "PastedImage", Self::ArchiveFilter(_) => "ArchiveFilter", Self::SessionOrder(_) => "SessionOrder",
+            Self::CatalogPinned(..) => "CatalogPinned", Self::PinDrag(_) => "PinDrag", Self::FreeTier(action) => return write!(f, "{action:?}"), Self::PinMoved(..) => "PinMoved", Self::CatalogSessionChanged(..) => "CatalogSessionChanged", Self::RenameFor(_) => "RenameFor", Self::ToggleSessionFilter => "ToggleSessionFilter", Self::ToggleAgentsMenu => "ToggleAgentsMenu", Self::PickAgent(_) => "PickAgent", Self::ToggleThinking(..) => "ToggleThinking", Self::PasteImageCheck => "PasteImageCheck", Self::PastedImage(..) => "PastedImage", Self::ArchiveFilter(_) => "ArchiveFilter", Self::SessionOrder(_) => "SessionOrder",
             Self::CommandSearch(_) => "CommandSearch", Self::CommandSource(_) => "CommandSource", Self::CommandRefresh => "CommandRefresh", Self::CommandOpenSession(_) => "CommandOpenSession",
             Self::Statusbar(_) => "Statusbar",
             Self::Appearance(_) => "Appearance",
@@ -750,7 +750,19 @@ impl Hermes {
         // The main window's id, for the native preview webview (window::latest can run before it opens).
         let window=iced::window::open_events().map(|id|Message::WindowId(Some(id)));
         let window = if window_frame::INTEGRATED { Subscription::batch([window, window_frame::subscription()]) } else { window };
-        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), if self.reveal.animating() { iced::window::frames().map(Message::Frame) } else { Subscription::none() }, self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.usage_stats.sharing() { iced::time::every(std::time::Duration::from_secs(3600)).map(|_| Message::UsageStats(usage_stats::Action::Due)) } else { Subscription::none() }, usage_frames::subscription(self), if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
+        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(paste_image_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), if self.reveal.animating() { iced::window::frames().map(Message::Frame) } else { Subscription::none() }, self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.usage_stats.sharing() { iced::time::every(std::time::Duration::from_secs(3600)).map(|_| Message::UsageStats(usage_stats::Action::Due)) } else { Subscription::none() }, usage_frames::subscription(self), if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
+    }
+    /// Read the clipboard's image and attach it. `fallback_to_text` pastes the clipboard's text
+    /// when it holds no image (the menu); the Ctrl+V listener passes false.
+    fn paste_clipboard(&mut self, fallback_to_text: bool) -> Task<Message> {
+        self.composer_menu = false;
+        let epoch = self.run_id;
+        Task::perform(
+            async {
+                tokio::task::spawn_blocking(attachments::clipboard_image).await
+                    .map_err(|e| e.to_string()).and_then(|result| result)
+            },
+            move |result| Message::PastedImage(epoch, fallback_to_text, result))
     }
     fn error(&mut self, text: impl Into<String>) {
         let text = text.into();
@@ -894,7 +906,8 @@ impl Hermes {
         self.history=history;
     }
     fn visible_session(&self, summary: &SessionSummary) -> bool {
-        !(self.fresh_draft && self.current.as_ref().is_some_and(|current| current.id == summary.id))
+        !hides_as_draft(self.fresh_draft, self.chat.is_remote(),
+            self.current.as_ref().is_some_and(|current| current.id == summary.id))
     }
     fn refresh_archived_availability(&mut self) {
         self.has_archived_sessions = self.connections.config.mode == connections::Mode::Local
@@ -1514,21 +1527,15 @@ impl Hermes {
                 self.composer.perform(text_editor::Action::SelectAll);
                 return widget::operation::focus(COMPOSER_ID);
             }
-            Message::ComposerPaste => {
-                self.composer_menu = false;
-                let epoch = self.run_id;
-                return Task::perform(
-                    async {
-                        tokio::task::spawn_blocking(attachments::clipboard_image).await
-                            .map_err(|e| e.to_string()).and_then(|result| result)
-                    },
-                    move |result| Message::PastedImage(epoch, result));
-            }
-            Message::PastedImage(epoch, Ok(Some(path))) if epoch == self.run_id => {
+            // The menu's Paste falls back to text; the Ctrl+V listener does not, because the text
+            // editor already pasted the text itself and a second paste would duplicate it.
+            Message::ComposerPaste => return self.paste_clipboard(true),
+            Message::PasteImageCheck => return self.paste_clipboard(false),
+            Message::PastedImage(epoch, _, Ok(Some(path))) if epoch == self.run_id => {
                 return self.attachment_action(attachments::Action::Drop(path));
             }
-            Message::PastedImage(epoch, Ok(None)) if epoch == self.run_id => {
-                // No image on the clipboard: paste its text, as before.
+            Message::PastedImage(epoch, true, Ok(None)) if epoch == self.run_id => {
+                // No image on the clipboard: the menu's Paste inserts its text.
                 return iced::clipboard::read().map(move |contents| Message::PasteIntoComposer(epoch, contents));
             }
             Message::PastedImage(..) => {}
@@ -2436,6 +2443,22 @@ fn palette_keyboard_event(event: iced::Event, status: iced::event::Status, _: ic
     Some(Message::GlobalKey(event, status))
 }
 
+/// Ctrl+V with an image on the clipboard: an attachment, not text. The text editor owns the key,
+/// so this is only a notification - when the clipboard holds no image it emits nothing and the
+/// editor's own paste stands.
+fn paste_image_event(event: iced::Event, _status: iced::event::Status, _window: iced::window::Id) -> Option<Message> {
+    let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { modifiers, key, .. }) = event else { return None };
+    let paste = matches!(&key, iced::keyboard::Key::Character(text) if text.eq_ignore_ascii_case("v"));
+    (paste && modifiers.command() && !modifiers.alt()).then_some(Message::PasteImageCheck)
+}
+
+/// Whether a listing row is hidden because it is the open draft. A draft is a local, never-sent
+/// chat: hiding the row you just opened on a remote host reads as the chat vanishing from the
+/// sidebar, and the row is the only way back to it.
+fn hides_as_draft(fresh_draft: bool, remote: bool, current: bool) -> bool {
+    fresh_draft && !remote && current
+}
+
 fn draft_surface(summary: &SessionSummary, history: &History) -> bool {
     history.turns.is_empty() && summary.title == "New chat"
         && matches!(summary.source, hermes_library::SessionSource::Native | hermes_library::SessionSource::LegacyRust)
@@ -2582,5 +2605,34 @@ mod tests {
         let value = serde_json::to_value(Preferences { base_url: "https://example.test/v1".into(), model: "example".into(), kind: ProviderKind::Auto, endpoint: Some("endpoint-1".into()), ..Default::default() }).unwrap();
         assert_eq!(value.as_object().unwrap().len(), 3); assert!(value.get("api_key").is_none());
         assert_eq!(value["endpoint"], "endpoint-1", "the endpoint is named by its id, never its key");
+    }
+}
+
+#[cfg(test)]
+mod sidebar_row_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_local_open_draft_hides_its_own_row() {
+        assert!(hides_as_draft(true, false, true), "a local draft hides its own row");
+        assert!(!hides_as_draft(true, true, true),
+            "a remote chat exists on the host, so opening it never hides its row");
+        assert!(!hides_as_draft(true, false, false), "another chat's row is never hidden");
+        assert!(!hides_as_draft(false, false, true), "no draft, no hiding");
+    }
+
+    #[test]
+    fn ctrl_v_with_an_image_asks_for_the_clipboard_and_other_keys_do_not() {
+        let press = |key: iced::keyboard::Key, modifiers: iced::keyboard::Modifiers| {
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: key.clone(), modified_key: key, physical_key: iced::keyboard::key::Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+                location: iced::keyboard::Location::Standard, modifiers, text: None, repeat: false,
+            })
+        };
+        let command = iced::keyboard::Modifiers::COMMAND;
+        assert!(matches!(paste_image_event(press(iced::keyboard::Key::Character("v".into()), command), iced::event::Status::Ignored, iced::window::Id::unique()), Some(Message::PasteImageCheck)));
+        assert!(paste_image_event(press(iced::keyboard::Key::Character("c".into()), command), iced::event::Status::Ignored, iced::window::Id::unique()).is_none(), "copy is not a paste");
+        assert!(paste_image_event(press(iced::keyboard::Key::Character("v".into()), iced::keyboard::Modifiers::SHIFT), iced::event::Status::Ignored, iced::window::Id::unique()).is_none(), "a bare v is typing");
+        assert!(paste_image_event(press(iced::keyboard::Key::Character("v".into()), command | iced::keyboard::Modifiers::ALT), iced::event::Status::Ignored, iced::window::Id::unique()).is_none(), "AltGr-less alt+v is not a paste");
     }
 }
