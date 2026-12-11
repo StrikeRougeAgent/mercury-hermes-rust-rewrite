@@ -825,6 +825,36 @@ fn the_capabilities_page_draws_in_place_of_the_chat() {
     });
 }
 
+/// The check-in is the welcome screen's card: it must not cover a chat the user opened, while the
+/// tray's explicit reopen still shows it wherever the user is.
+#[test]
+fn the_check_in_waits_for_the_welcome_screen_instead_of_covering_an_opened_chat() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = Some(shell_art::Artwork::Ascend);
+        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+        starter::note_finished(&mut app, "a");
+        starter::note_finished(&mut app, "b");
+        assert!(starter::check_in_due(&app));
+        let due = |app: &Hermes| texts(app).iter().any(|text| text == "How’s Hermes going so far?");
+        assert!(due(&app), "the welcome screen carries the check-in");
+
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let summary = remote::remote_summary(&root, "fixture", &json!({"id":"empty-chat","title":"Empty chat"})).unwrap();
+        app.current = Some(summary);
+        app.screen = Screen::Chat;
+        app.fresh_draft = false;
+        assert!(!due(&app), "an opened chat is not the welcome screen: {due}", due = due(&app));
+
+        app.starter.check_in_reopened = true;
+        assert!(due(&app), "the tray's reopen shows the check-in where the user is");
+
+        app.starter.check_in_reopened = false;
+        app.fresh_draft = true;
+        assert!(due(&app), "a new draft is the welcome screen again");
+    });
+}
+
 #[test]
 fn a_newcomers_starter_ideas_leave_after_two_finished_chats_or_a_hide_and_show_ideas_brings_them_back() {
     isolated_ui_test(|| {

@@ -70,7 +70,7 @@ pub(super) struct State {
     /// Show ideas pressed on the "away" landing, for this window.
     away_ideas: bool,
     /// The check-in brought back from the tray, for this window.
-    check_in_reopened: bool,
+    pub(super) check_in_reopened: bool,
     /// A message held until sign in (held-exchange.tsx); nothing was sent anywhere.
     pub(super) held: Option<String>,
     held_from_composer: bool,
@@ -245,11 +245,20 @@ pub(super) fn held_view(app: &Hermes) -> Option<Element<'_, Message>> {
     Some(container(column![you, reply].spacing(24).max_width(crate::portal_shell::COMPOSER_WIDTH)).center_x(Fill).padding(iced::Padding { bottom: 24.0, ..iced::Padding::ZERO }).into())
 }
 
+/// A chat opened from the list. Even an empty one is not the welcome screen: its pane is the
+/// conversation, not an invitation to look around.
+fn opened_chat(app: &Hermes) -> bool { app.current.is_some() && !app.fresh_draft }
+
 /// The greeting over the composer.
 pub(super) fn greeting(app: &Hermes) -> Option<Element<'_, Message>> {
     if app.starter.held.is_some() { return held_view(app); }
     let moment = moment(app)?;
-    if check_in_due(app) && moment != Moment::First { return Some(check_in(app)); }
+    // The check-in is a welcome-screen card. It reads as the app jumping somewhere else when it
+    // covers a chat you just clicked, so an auto-due one waits for the welcome screen (or the
+    // tray); a check-in brought back from the tray shows wherever you are.
+    if check_in_due(app) && moment != Moment::First && (app.starter.check_in_reopened || !opened_chat(app)) {
+        return Some(check_in(app));
+    }
     let dark = app.dark;
     let (title, line) = match moment {
         Moment::First => ("Welcome to Hermes", "Assign a task, or pick an idea below."),
