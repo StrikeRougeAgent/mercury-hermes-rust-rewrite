@@ -568,11 +568,28 @@ impl Connection {
                 params["session_id"] = json!(runtime);
                 let input = params.as_object_mut().expect("session parameters form an object");
                 match method {
-                    "prompt.submit" => input.retain(|key, _| matches!(key.as_str(), "session_id" | "text" | "queued" | "surface")),
-                    "approval.respond" => { input.remove("prompt_id"); }
-                    _ => {}
+                    // The canonical handler refuses an admission that carries no idempotency key
+                    // (`prompt.submit` -> a bare `4001 invalid_params`), even though its contract marks
+                    // the key optional; the polling contract does not declare the key at all, so only
+                    // the canonical shape keeps one - minted when the caller sent none.
+                    "prompt.submit" => {
+                        let key = input.remove("submission_id");
+                        input.retain(|key, _| matches!(key.as_str(), "session_id" | "text" | "queued" | "surface"));
+                        if !legacy {
+                            input.insert("submission_id".into(),
+                                key.unwrap_or_else(|| json!(format!("mercury-{}", uuid::Uuid::new_v4()))));
+                        }
+                    }
+                    // A decision names its prompt `prompt_id` and is fenced by `execution_generation` on
+                    // the canonical contract; the polling one names it `request_id` and takes neither.
+                    "approval.respond" if !legacy =>
+                        input.retain(|key, _| matches!(key.as_str(), "session_id" | "prompt_id" | "execution_generation" | "choice")),
+                    "approval.respond" =>
+                        input.retain(|key, _| matches!(key.as_str(), "session_id" | "request_id" | "choice" | "all" | "reason")),
+                    // A Stop is fenced by the canonical generation; the polling contract takes none.
+                    "session.interrupt" if !legacy => {}
+                    _ => { input.remove("execution_generation"); }
                 }
-                input.remove("execution_generation");
             }
             _ => {}
         }

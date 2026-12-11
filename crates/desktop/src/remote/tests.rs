@@ -264,11 +264,18 @@ async fn stock_profiles_share_the_dashboard_login_and_use_distinct_session_ids()
                             }
                         }
                         "prompt.submit" => {
-                            assert_eq!(params, &json!({"session_id":"live-old","text":"Hello"}));
+                            // The canonical handler refuses an admission with no idempotency key, so the
+                            // shape carries exactly one - the caller's own, or the one minted for it.
+                            assert_eq!(params.as_object().map(|input| input.len()), Some(3), "{params}");
+                            assert_eq!(params["session_id"], "live-old");
+                            assert_eq!(params["text"], "Hello");
+                            assert!(!params["submission_id"].as_str().unwrap_or_default().is_empty(), "{params}");
                             json!({"status":"streaming"})
                         }
                         "approval.respond" => {
-                            assert_eq!(params, &json!({"session_id":"live-old","choice":"once"}));
+                            // A canonical decision is named by `prompt_id` and fenced by its generation.
+                            assert_eq!(params, &json!({"session_id":"live-old","choice":"once",
+                                "prompt_id":"ui","execution_generation":3}));
                             json!({"ok":true})
                         }
                         method => panic!("unexpected method {method}"),
@@ -367,6 +374,24 @@ async fn each_stock_dialect_gets_the_payload_its_contract_declares() {
     let mut created = json!({"title":"New chat","source":"gui","request_id":"r","project_id":"p","generation_options":{}});
     conn.prepare_stock_request("session.create", &mut created).await.unwrap();
     assert_eq!(created, json!({"title":"New chat","source":"gui","request_id":"r","project_id":"p"}));
+    // A canonical admission must carry its idempotency key: the handler refuses a submit that has
+    // none with a bare `invalid_params`, even though the contract marks the key optional.
+    conn.remember_stock_session("saved", &json!({"session_id":"live"})).unwrap();
+    let mut submit = json!({"session_id":"saved","text":"Hello","submission_id":"send","client_model":"fixture"});
+    conn.prepare_stock_request("prompt.submit", &mut submit).await.unwrap();
+    assert_eq!(submit, json!({"session_id":"live","text":"Hello","submission_id":"send"}));
+    let mut unkeyed = json!({"session_id":"saved","text":"Hello"});
+    conn.prepare_stock_request("prompt.submit", &mut unkeyed).await.unwrap();
+    assert_eq!(unkeyed["session_id"], "live");
+    assert!(unkeyed["submission_id"].as_str().is_some_and(|key| key.starts_with("mercury-")),
+        "a canonical admission mints the key its handler requires");
+    // A decision names its prompt and carries the generation that fences it.
+    let mut decision = json!({"session_id":"saved","prompt_id":"ui","request_id":"ui","execution_generation":3,"choice":"once"});
+    conn.prepare_stock_request("approval.respond", &mut decision).await.unwrap();
+    assert_eq!(decision, json!({"session_id":"live","prompt_id":"ui","execution_generation":3,"choice":"once"}));
+    let mut stop = json!({"session_id":"saved","execution_generation":3});
+    conn.prepare_stock_request("session.interrupt", &mut stop).await.unwrap();
+    assert_eq!(stop, json!({"session_id":"live","execution_generation":3}));
     // The older polling contract: no `scope`/`query`, `idempotency_key`, no project.
     conn.legacy.store(true, Ordering::SeqCst);
     let mut polling = list();
@@ -375,6 +400,17 @@ async fn each_stock_dialect_gets_the_payload_its_contract_declares() {
     let mut legacy = json!({"title":"New chat","source":"gui","request_id":"r","project_id":"p"});
     conn.prepare_stock_request("session.create", &mut legacy).await.unwrap();
     assert_eq!(legacy, json!({"title":"New chat","source":"gui","idempotency_key":"r"}));
+    // The polling contract declares none of the canonical admission keys: it refuses the
+    // idempotency key, names a prompt `request_id`, and takes no execution generation.
+    let mut polling_submit = json!({"session_id":"saved","text":"Hello","submission_id":"send"});
+    conn.prepare_stock_request("prompt.submit", &mut polling_submit).await.unwrap();
+    assert_eq!(polling_submit, json!({"session_id":"live","text":"Hello"}));
+    let mut polling_decision = json!({"session_id":"saved","prompt_id":"ui","request_id":"ui","execution_generation":3,"choice":"once"});
+    conn.prepare_stock_request("approval.respond", &mut polling_decision).await.unwrap();
+    assert_eq!(polling_decision, json!({"session_id":"live","request_id":"ui","choice":"once"}));
+    let mut polling_stop = json!({"session_id":"saved","execution_generation":3});
+    conn.prepare_stock_request("session.interrupt", &mut polling_stop).await.unwrap();
+    assert_eq!(polling_stop, json!({"session_id":"live"}));
 }
 
 #[test]
