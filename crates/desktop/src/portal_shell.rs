@@ -274,6 +274,42 @@ mod sidebar_click_tests {
     /// A listing that arrives without the open chat must not take the row away: the sidebar is the
     /// only way back to the chat the window shows.
     #[test]
+    fn a_folded_pinned_section_opens_for_a_search() {
+        isolated_ui_test(|| {
+            use crate::interaction_tests::element_texts;
+            let (mut app, route) = remote_app();
+            let mut pinned = chat(&app, &route, "chat-pinned", "Pinned chat");
+            pinned.pinned = true;
+            app.sessions = vec![pinned];
+            app.pinned_collapsed = true;
+            app.screen = Screen::Chat;
+
+            let shown = element_texts(app.portal_sidebar());
+            assert!(!shown.iter().any(|text| text == "Pinned chat"), "a folded section hides its chats: {shown:?}");
+
+            app.search = "pinned".into();
+            let shown = element_texts(app.portal_sidebar());
+            assert!(shown.iter().any(|text| text == "Pinned chat"), "a search opens the section: {shown:?}");
+        });
+    }
+
+    fn the_agents_menu_lists_the_host_profiles_only_when_it_is_open_and_has_them() {
+        isolated_ui_test(|| {
+            use crate::interaction_tests::element_texts;
+            let (mut app, _boot) = remote_app();
+            app.connections.config.mode = connections::Mode::Cloud;
+            app.connections.stock_profiles = vec![crate::remote::StockProfile { name: "worker".into(), model: None }];
+            app.agents_menu = true;
+            app.screen = Screen::Chat;
+            let shown = element_texts(app.portal_sidebar());
+            assert!(shown.iter().any(|text| text == "worker"), "the menu lists the host's agent: {shown:?}");
+
+            app.connections.stock_profiles.clear();
+            let shown = element_texts(app.portal_sidebar());
+            assert!(!shown.iter().any(|text| text == "worker"), "no profiles, no entries: {shown:?}");
+        });
+    }
+
     fn the_agents_control_switches_a_host_that_serves_agents_and_manages_a_local_one() {
         // A stock host's profiles are this sidebar's agents, so the control switches agent - but
         // only when the host serves at least one.

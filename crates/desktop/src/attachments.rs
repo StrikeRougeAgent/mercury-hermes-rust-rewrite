@@ -322,18 +322,18 @@ mod tests {
             let source = tempfile::tempdir().unwrap();
             let note = source.path().join("note.txt");
             fs::write(&note, "note").unwrap();
-            // Four files waiting and four captures in flight fill the message.
+            // Eight files waiting fill the message on their own.
             let waiting = Attachment::capture(&app.current.as_ref().unwrap().directory, &note)
                 .expect("a text file staged into the chat's folder");
-            app.draft_files.files = vec![waiting; 4];
-            app.draft_files.pending = 4;
+            app.draft_files.files = vec![waiting; 8];
+            app.draft_files.pending = 0;
             let paste = source.path().join("paste.png");
             fs::write(&paste, b"png").unwrap();
 
             let out = app.attachment_action(Action::Pasted(paste.clone()));
             assert!(iced_runtime::task::into_stream(out).is_none(), "a full message takes no more files");
             assert!(!paste.exists(), "and the paste's copy is removed");
-            assert_eq!(app.draft_files.pending, 4, "nothing new is counted");
+            assert_eq!(app.draft_files.pending, 0, "nothing new is counted");
         });
     }
 

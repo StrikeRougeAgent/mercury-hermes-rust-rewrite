@@ -894,8 +894,7 @@ impl Hermes {
                             }
                             let upload = conn.request("image.attach_bytes", json!({"session_id":params["session_id"],
                                 "content_base64":STANDARD.encode(bytes), "filename":file.name})).await?;
-                            let path = upload["path"].as_str().filter(|path| !path.is_empty())
-                                .ok_or("The gateway returned no staged image path")?;
+                            let path = staged_image_path(&upload)?;
                             staged.push(json!({"path":path, "mime":upload["mime"].as_str().unwrap_or(&file.media_type)}));
                         } else {
                             // A polling gateway's contract declares no `attachments` key: the array
@@ -906,7 +905,7 @@ impl Hermes {
                             append_polled_attachment(&mut params, &upload, &file.name);
                         }
                     }
-                    if !staged.is_empty() { params["attachments"] = Value::Array(staged); }
+                    set_staged_attachments(&mut params, staged);
                 }
                 if local { conn.submit_selected(&sid, params, &provider, &options, selection, explicit, text_only_endpoint.as_deref()).await }
                 else {
@@ -1572,6 +1571,18 @@ mod thinking_tests {
     }
 }
 
+/// The admission carries the images staged for it; a message with none carries no key at all.
+fn set_staged_attachments(params: &mut Value, staged: Vec<Value>) {
+    if staged.is_empty() { return; }
+    params["attachments"] = Value::Array(staged);
+}
+
+/// The path a canonical gateway reports for a staged image, which the admission hands back.
+fn staged_image_path(upload: &Value) -> Result<&str, String> {
+    upload["path"].as_str().filter(|path| !path.is_empty())
+        .ok_or_else(|| "The gateway returned no staged image path".to_owned())
+}
+
 /// A canonical gateway stages images only: any other file kind is named in the refusal instead of
 /// being uploaded and dropped.
 fn canonical_refuses_attachment(media_type: &str) -> bool { !media_type.starts_with("image/") }
@@ -1592,6 +1603,23 @@ fn append_polled_attachment(params: &mut Value, upload: &Value, name: &str) {
 mod open_and_attach_tests {
     use super::*;
     use crate::interaction_tests::isolated_ui_test;
+
+    #[test]
+    fn only_an_upload_that_staged_something_is_attached_to_the_admission() {
+        let mut params = json!({"text":"Summarize"});
+        set_staged_attachments(&mut params, vec![]);
+        assert!(params.get("attachments").is_none(), "a message with no staged image carries no key");
+
+        set_staged_attachments(&mut params, vec![json!({"path":"/tmp/a.png","mime":"image/png"})]);
+        assert_eq!(params["attachments"], json!([{"path":"/tmp/a.png","mime":"image/png"}]));
+    }
+
+    #[test]
+    fn a_staged_image_needs_a_path() {
+        assert_eq!(staged_image_path(&json!({"path":"/tmp/a.png","mime":"image/png"})).unwrap(), "/tmp/a.png");
+        assert!(staged_image_path(&json!({"path":""})).is_err(), "an empty path is no path");
+        assert!(staged_image_path(&json!({"mime":"image/png"})).is_err(), "a missing path is no path");
+    }
 
     #[test]
     fn a_canonical_gateway_takes_images_and_names_any_other_file() {

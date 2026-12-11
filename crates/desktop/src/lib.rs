@@ -2664,6 +2664,58 @@ mod sidebar_row_tests {
     }
 
     #[test]
+    fn only_thinking_with_text_draws_a_pane() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            use crate::interaction_tests::element_texts;
+            let (mut app, _boot) = Hermes::new();
+            let summary = app.library.as_ref().unwrap().create_session(None, Some("Thinking")).unwrap();
+            app.open_gateway_chat(summary);
+            app.chat.ready = true;
+            app.history.turns.push(hermes_engine::Turn {
+                attachments: vec![], message_times: vec![], prompt: "p".into(), context: String::new(),
+                model: "m".into(), status: hermes_engine::Status::Complete,
+                entries: vec![hermes_engine::Entry::Assistant { text: "the answer".into(), calls: vec![], continuation: None }],
+            });
+            app.rendered = vec![vec![None]];
+
+            app.chat.thinking.insert((0, 0), "   \n".into());
+            let shown = element_texts(app.view());
+            assert!(!shown.iter().any(|text| text == "Thinking"),
+                "blank reasoning draws no pane: {shown:?}");
+
+            app.chat.thinking.insert((0, 0), "planning the answer".into());
+            let shown = element_texts(app.view());
+            assert!(shown.iter().any(|text| text == "Thinking"),
+                "reasoning with text draws its fold: {shown:?}");
+        });
+    }
+
+    #[test]
+    fn the_agents_menu_toggles_and_a_pick_switches_the_agent() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            app.connections.config.mode = connections::Mode::Cloud;
+            app.connections.stock_profiles = vec![
+                crate::remote::StockProfile { name: "worker".into(), model: None },
+                crate::remote::StockProfile { name: "other".into(), model: None },
+            ];
+
+            let _ = app.update_inner(Message::ToggleAgentsMenu);
+            assert!(app.agents_menu, "the control opens the menu");
+            let _ = app.update_inner(Message::ToggleAgentsMenu);
+            assert!(!app.agents_menu, "and closes it again");
+
+            let _ = app.update_inner(Message::PickAgent("worker".into()));
+            assert_eq!(app.connections.stock_profile(), "worker", "a pick switches the agent");
+            assert!(!app.agents_menu, "and closes the menu");
+
+            // Picking the agent that is already selected changes nothing.
+            let _ = app.update_inner(Message::PickAgent("worker".into()));
+            assert_eq!(app.connections.stock_profile(), "worker", "a second pick keeps the selection");
+        });
+    }
+
+    #[test]
     fn a_fresh_local_draft_hides_only_its_own_row() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Hermes::new();

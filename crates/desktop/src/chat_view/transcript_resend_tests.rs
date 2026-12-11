@@ -303,7 +303,13 @@ fn a_listing_that_omits_the_chat_on_screen_leaves_its_row_alone() {
 
             let key = connection.route.view_key().unwrap();
             let open = remote::remote_summary(&root, &key, &json!({"id":"open-chat","title":"Open chat"})).unwrap();
+            // A listing that holds another chat does not hide the row of the one being opened.
+            let other = remote::remote_summary(&root, &key, &json!({"id":"other","title":"Other chat"})).unwrap();
+            app.sessions = vec![other];
             app.open_gateway_chat(open);
+            assert_eq!(app.sessions.iter().filter(|row| row.id == "open-chat").count(), 1,
+                "opening an unlisted chat adds its row: {:?}",
+                app.sessions.iter().map(|row| row.id.as_str()).collect::<Vec<_>>());
             app.chat.ready = true;
             app.search.clear();
             app.archive_filter = ArchiveFilter::Active;
