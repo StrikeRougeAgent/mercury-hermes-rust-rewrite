@@ -292,6 +292,7 @@ mod sidebar_click_tests {
         });
     }
 
+    #[test]
     fn a_fresh_local_draft_is_not_drawn_when_the_listing_omits_it() {
         isolated_ui_test(|| {
             let (mut app, _boot) = crate::Hermes::new();
@@ -306,6 +307,7 @@ mod sidebar_click_tests {
         });
     }
 
+    #[test]
     fn the_open_chat_is_listed_even_when_the_listing_omits_it() {
         isolated_ui_test(|| {
             let (mut app, route) = remote_app();
