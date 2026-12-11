@@ -2652,6 +2652,14 @@ mod sidebar_row_tests {
             let shown = element_texts(app.view());
             assert!(!shown.iter().any(|text| text == "Opening conversation…"),
                 "a ready chat never says it is opening: {shown:?}");
+
+            // With no chat open there is nothing to open: the welcome screen stays.
+            app.current = None;
+            app.chat.ready = false;
+            app.fresh_draft = false;
+            let shown = element_texts(app.view());
+            assert!(!shown.iter().any(|text| text == "Opening conversation…"),
+                "no open chat means no opening line: {shown:?}");
         });
     }
 
@@ -2707,6 +2715,25 @@ mod sidebar_row_tests {
             // ... the composer's Ctrl+V does not: there is nothing to insert, so nothing is read.
             let out = app.update_inner(Message::PastedImage(epoch, false, Ok(None)));
             assert!(iced_runtime::task::into_stream(out).is_none(), "a composer paste with no image does nothing");
+        });
+    }
+
+    #[test]
+    fn a_current_paste_keeps_its_copy_for_the_capture() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let summary = app.library.as_ref().unwrap().create_session(None, Some("Paste")).unwrap();
+            app.open_gateway_chat(summary);
+            app.screen = Screen::Chat;
+            app.chat.ready = true;
+            let source = tempfile::tempdir().unwrap();
+            let path = source.path().join("paste.png");
+            std::fs::write(&path, b"png").unwrap();
+
+            let epoch = app.run_id;
+            let _ = app.update_inner(Message::PastedImage(epoch, true, Ok(Some(path.clone()))));
+            assert!(path.exists(), "the capture still has its file");
+            assert_eq!(app.draft_files.pending, 1, "and the capture is counted");
         });
     }
 

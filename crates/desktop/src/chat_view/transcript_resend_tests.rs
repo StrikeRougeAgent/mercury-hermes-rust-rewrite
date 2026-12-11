@@ -274,6 +274,66 @@ fn stock_chat_lists_use_local_search_and_report_errors_after_connecting() {
 }
 
 #[test]
+fn a_listing_that_omits_the_chat_on_screen_leaves_its_row_alone() {
+    use axum::{Json, Router, extract::WebSocketUpgrade, routing::{get, post}};
+
+    crate::interaction_tests::isolated_ui_test(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let router = Router::new()
+                    .route("/api/auth/ws-ticket", post(|| async { Json(json!({"ticket":"fixture"})) }))
+                    .route("/api/ws", get(|ws: WebSocketUpgrade| async move {
+                        ws.protocols(["hermes-gateway-v1"]).on_upgrade(|mut socket| async move {
+                            while socket.recv().await.is_some() {}
+                        })
+                    }));
+                axum::serve(listener, router).await.unwrap();
+            });
+            let (mut app, _) = Hermes::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            gateway_oauth::save_stock_fixture_login(&root, &origin);
+            app.connections.config.mode = connections::Mode::Remote;
+            app.connections.config.url.clone_from(&origin);
+            app.refresh_gateway_route();
+            let connection = app.chat.connection().unwrap();
+            connection.connect().await.unwrap();
+
+            let key = connection.route.view_key().unwrap();
+            let open = remote::remote_summary(&root, &key, &json!({"id":"open-chat","title":"Open chat"})).unwrap();
+            app.open_gateway_chat(open);
+            app.chat.ready = true;
+            app.search.clear();
+            app.archive_filter = ArchiveFilter::Active;
+
+            // A stored listing is a resume inventory: the chat on screen can be absent from it.
+            let listing = json!({"sessions":[{"id":"other","title":"Other chat"}]});
+            let _ = app.gateway_update(remote::Update::Listed(Ok(listing.clone())));
+            let kept = app.sessions.iter().filter(|row| row.id == "open-chat").count();
+            assert_eq!(kept, 1, "the chat on screen keeps its row: {:?}",
+                app.sessions.iter().map(|row| row.id.as_str()).collect::<Vec<_>>());
+
+            // The archive view and a search still decide what the list shows.
+            app.archive_filter = ArchiveFilter::Archived;
+            let _ = app.gateway_update(remote::Update::Listed(Ok(listing.clone())));
+            assert_eq!(app.sessions.iter().filter(|row| row.id == "open-chat").count(), 0,
+                "an unarchived chat stays out of the archived view");
+
+            app.archive_filter = ArchiveFilter::Active;
+            app.search = "nothing matches".into();
+            let _ = app.gateway_update(remote::Update::Listed(Ok(listing.clone())));
+            assert_eq!(app.sessions.iter().filter(|row| row.id == "open-chat").count(), 0,
+                "a search decides the list");
+
+            connection.close();
+            server.abort();
+        });
+    });
+}
+
+#[test]
 fn reply_pause_events_follow_the_gateway_and_drop_with_the_chat() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Hermes::new();

@@ -223,7 +223,6 @@ fn flatten(value: &serde_json::Value, depth: usize, out: &mut String) {
             for (key, field) in fields {
                 match field {
                     Value::String(text) if matches!(key.as_str(), "content" | "text" | "output" | "message" | "result") => {
-                        if !out.is_empty() && !out.ends_with("\n") { out.push('\n'); }
                         out.push_str(&pad);
                         out.push_str(text.trim());
                         out.push('\n');
