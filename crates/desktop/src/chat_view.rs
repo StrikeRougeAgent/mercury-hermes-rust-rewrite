@@ -1101,6 +1101,14 @@ impl Hermes {
                             ArchiveFilter::Archived => session.archived,
                             ArchiveFilter::All => true,
                         });
+                        // The open chat keeps its row even when this page, its scope or its archive
+                        // state leaves it out: the sidebar is the only way back to it.
+                        // A roster chat belongs to its roster list, not to the general one.
+                        if let Some(current) = self.current.as_ref().filter(|current| current.roster_audience.is_none())
+                            && !self.sessions.iter().any(|session| session.id == current.id)
+                        {
+                            self.sessions.insert(0, current.clone());
+                        }
                     }
                     // Launch lists before creating, so a window with no chat to reopen gets a new
                     // one in the scope the gateway reports. Without it the composer can never send.

@@ -223,6 +223,78 @@ use iced::{Alignment, Border, Color, Fill, Font, Length, Padding, Shadow, Vector
     widget::{button, column, container, mouse_area, row, scrollable, text_input, tooltip, Space}};
 use ui::{icon, medium, panel, quiet_button};
 
+#[cfg(test)]
+mod sidebar_click_tests {
+    use super::*;
+    use crate::interaction_tests::{element_texts, isolated_ui_test};
+
+    fn remote_app() -> (Hermes, remote::Route) {
+        let (mut app, _boot) = Hermes::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        app.connections.config.mode = connections::Mode::Remote;
+        let origin = "http://127.0.0.1:1";
+        app.connections.config.url = origin.into();
+        connections::save_test_token(&root, origin, "test-token").unwrap();
+        app.refresh_gateway_route();
+        let route = remote::Route::remote(&root, origin, "").unwrap();
+        (app, route)
+    }
+
+    fn chat(app: &Hermes, route: &remote::Route, id: &str, title: &str) -> SessionSummary {
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let key = route.view_key().unwrap();
+        remote::remote_summary(&root, &key, &serde_json::json!({"id": id, "title": title})).unwrap()
+    }
+
+    /// The row of the chat you just opened is the only way back to it: it must stay listed.
+    #[test]
+    fn opening_a_chat_from_the_list_keeps_its_row() {
+        isolated_ui_test(|| {
+            let (mut app, route) = remote_app();
+            let a = chat(&app, &route, "chat-a", "Chat A");
+            let b = chat(&app, &route, "chat-b", "Chat B");
+            app.sessions = vec![b.clone(), a.clone()];
+            app.open_gateway_chat(a.clone());
+            let shown = element_texts(app.portal_sidebar());
+            assert!(shown.iter().any(|text| text == "Chat A"), "the opened chat keeps its row: {shown:?}");
+            assert!(shown.iter().any(|text| text == "Chat B"), "the other chat is untouched: {shown:?}");
+        });
+    }
+
+    /// A listing that arrives without the open chat must not take the row away: the sidebar is the
+    /// only way back to the chat the window shows.
+    #[test]
+    fn the_open_chat_is_listed_even_when_the_listing_omits_it() {
+        isolated_ui_test(|| {
+            let (mut app, route) = remote_app();
+            let a = chat(&app, &route, "chat-a", "Chat A");
+            let b = chat(&app, &route, "chat-b", "Chat B");
+            app.open_gateway_chat(a.clone());
+            app.sessions = vec![b.clone()];
+            app.screen = Screen::Chat;
+            let shown = element_texts(app.portal_sidebar());
+            assert!(shown.iter().any(|text| text == "Chat A"), "the open chat keeps its row: {shown:?}");
+            assert!(shown.iter().any(|text| text == "Chat B"), "the listed one stays too: {shown:?}");
+        });
+    }
+
+    /// Clicking another chat in the list is the same path: the click target keeps its row.
+    #[test]
+    fn clicking_another_chat_keeps_both_rows() {
+        isolated_ui_test(|| {
+            let (mut app, route) = remote_app();
+            let a = chat(&app, &route, "chat-a", "Chat A");
+            let b = chat(&app, &route, "chat-b", "Chat B");
+            app.sessions = vec![b.clone(), a.clone()];
+            app.open_gateway_chat(a.clone());
+            let _ = app.update(Message::SelectChat(b.id.clone()));
+            let shown = element_texts(app.portal_sidebar());
+            assert!(shown.iter().any(|text| text == "Chat B"), "the clicked chat keeps its row: {shown:?}");
+            assert!(shown.iter().any(|text| text == "Chat A"), "the previous one comes back too: {shown:?}");
+        });
+    }
+}
+
 /// --portal-rail-width plus the gap to the frame: the global rail's column.
 #[cfg(test)]
 #[test]
@@ -583,7 +655,16 @@ impl Hermes {
                 .style(move |theme, status| { let mut s = iced::widget::text_input::default(theme, status); s.background = Color::TRANSPARENT.into(); s.border = Border::default(); s })]
                 .spacing(8).align_y(Alignment::Center)).padding([2, 12]));
         }
-        let visible: Vec<_> = self.sessions.iter().filter(|s| self.visible_session(s)).collect();
+        let mut visible: Vec<_> = self.sessions.iter().filter(|s| self.visible_session(s)).collect();
+        // The chat you are in is always in its own list. A listing can arrive without it (a scope
+        // filter, a row the host renamed or dropped), and it is the only way back to the chat the
+        // window is showing - so the row is drawn from the open chat, not only from the listing.
+        if self.screen == Screen::Chat
+            && let Some(current) = self.current.as_ref().filter(|current| current.roster_audience.is_none()
+                && !visible.iter().any(|known| known.id == current.id))
+        {
+            visible.insert(0, current);
+        }
         let now = chrono::Utc::now().timestamp_millis();
         // Pinned chats are a section of their own, above the agents (the official sidebar's Pinned).
         // While a search is active every match shows; the folds come back when it clears.
