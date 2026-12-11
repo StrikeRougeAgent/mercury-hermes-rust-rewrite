@@ -155,6 +155,13 @@ fn migrate_token(root: &Path) -> Result<(), String> {
 }
 
 impl State {
+    /// Switch the agent a stock host's socket addresses. The caller rebuilds the route, which
+    /// reconnects and lists that agent's own chats.
+    pub fn select_agent(&mut self, profile: &str) {
+        if self.stock_profiles.iter().any(|candidate| candidate.name == profile) {
+            self.stock_profile = Some(profile.to_owned());
+        }
+    }
     pub fn stock_profile(&self) -> &str {
         self.stock_profile.as_deref().unwrap_or("default")
     }

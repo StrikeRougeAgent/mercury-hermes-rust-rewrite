@@ -543,6 +543,8 @@ impl Hermes {
             || self.chat.connection().is_some_and(|conn| conn.is_stock());
         let agent = if stock { self.connections.stock_profile().to_owned() } else { profiles::current_name() };
         let manage_agents = match stock {
+            // A stock host's profiles are this sidebar's agents, so the control switches agent.
+            true if !self.connections.stock_profiles.is_empty() => Some(Message::ToggleAgentsMenu),
             true => None,
             false => Some(Message::Navigate(Screen::Profiles)),
         };
@@ -562,8 +564,8 @@ impl Hermes {
             button(row![text("Agents").size(14).color(muted), icon("chevron-down", 11, muted)].spacing(6).align_y(Alignment::Center)).padding(0).style(button::text)
                 .on_press_maybe(manage_agents.clone()),
             Space::new().width(Fill),
-            tooltip(button(icon("ellipsis", 15, muted)).padding(3).style(quiet_button).on_press_maybe(manage_agents),
-                text(format!("Manage agents ({count})")).size(11), tooltip::Position::Bottom),
+            tooltip(button(icon("ellipsis", 15, muted)).padding(3).style(quiet_button).on_press_maybe(manage_agents.clone()),
+                text(if stock { format!("Switch agent ({count})") } else { format!("Manage agents ({count})") }).size(11), tooltip::Position::Bottom),
         ].spacing(8).align_y(Alignment::Center).padding([0, 8]);
 
         let connected = if stock { self.chat.connected() } else { self.library.is_some() && self.chat.ready };
@@ -598,7 +600,23 @@ impl Hermes {
             }
             lists = lists.push(Space::new().height(14));
         }
-        lists = lists.push(agents_head).push(Space::new().height(8));
+        lists = lists.push(agents_head);
+        if self.agents_menu && stock && !self.connections.stock_profiles.is_empty() {
+            let mut menu = column![].spacing(1);
+            for profile in &self.connections.stock_profiles {
+                let selected = profile.name == agent;
+                let name = profile.name.clone();
+                let detail = profile.model.clone().unwrap_or_else(|| "default model".into());
+                menu = menu.push(button(row![
+                    container(if selected { icon("circle-filled", 7, muted) } else { text("").size(7) }).width(14).center_x(14),
+                    column![text(profile.name.clone()).size(12), text(detail).size(10).color(quiet)].spacing(1)
+                ].spacing(7).align_y(Alignment::Center).width(Fill))
+                    .on_press(Message::PickAgent(name)).padding([5, 8]).width(Fill).style(quiet_button));
+            }
+            lists = lists.push(container(menu).padding([2, 4]).width(Fill)
+                .style(move |_| panel(roles::ink(dark, 0.04), 5.0, Some(roles::ink(dark, 0.12)))));
+        }
+        lists = lists.push(Space::new().height(8));
 
         let mut chats = column![self.portal_chat_list(visible.iter().copied().filter(|s| !s.pinned).collect(), now, &self.search)].spacing(0);
         if visible.is_empty() {

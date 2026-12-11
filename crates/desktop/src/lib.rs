@@ -467,7 +467,7 @@ enum Message {
     CatalogSessionChanged(u64, String, bool, Result<serde_json::Value, String>),
     RenameFor(String),
     CommandSearch(String), CommandSource(command_center::Source), CommandRefresh, CommandOpenSession(String),
-    ToggleSessionFilter, ArchiveFilter(ArchiveFilter), SessionOrder(session_order::SessionOrder),
+    ToggleSessionFilter, ToggleAgentsMenu, PickAgent(String), ToggleThinking(usize, usize), PastedImage(u64, Result<Option<std::path::PathBuf>, String>), ArchiveFilter(ArchiveFilter), SessionOrder(session_order::SessionOrder),
     Statusbar(statusbar::Action),
     Appearance(appearance::Action),
     Tab(tabs::Action),
@@ -511,7 +511,7 @@ impl fmt::Debug for Message {
             Self::SessionMenu(_) => "SessionMenu", Self::TogglePin(_) => "TogglePin", Self::ArchiveSession(..) => "ArchiveSession",
             Self::MessageMenu(..) => "MessageMenu", Self::Resend(..) => "Resend", Self::ToggleToolRun(..) => "ToggleToolRun", Self::TogglePinnedSection => "TogglePinnedSection", Self::ToggleAgentChats(_) => "ToggleAgentChats", Self::ToggleFolder(_) => "ToggleFolder",
             Self::ComposerMenu => "ComposerMenu", Self::ComposerCut => "ComposerCut", Self::ComposerCopy => "ComposerCopy", Self::ComposerPaste => "ComposerPaste", Self::ComposerSelectAll => "ComposerSelectAll", Self::PasteIntoComposer(..) => "PasteIntoComposer",
-            Self::CatalogPinned(..) => "CatalogPinned", Self::PinDrag(_) => "PinDrag", Self::FreeTier(action) => return write!(f, "{action:?}"), Self::PinMoved(..) => "PinMoved", Self::CatalogSessionChanged(..) => "CatalogSessionChanged", Self::RenameFor(_) => "RenameFor", Self::ToggleSessionFilter => "ToggleSessionFilter", Self::ArchiveFilter(_) => "ArchiveFilter", Self::SessionOrder(_) => "SessionOrder",
+            Self::CatalogPinned(..) => "CatalogPinned", Self::PinDrag(_) => "PinDrag", Self::FreeTier(action) => return write!(f, "{action:?}"), Self::PinMoved(..) => "PinMoved", Self::CatalogSessionChanged(..) => "CatalogSessionChanged", Self::RenameFor(_) => "RenameFor", Self::ToggleSessionFilter => "ToggleSessionFilter", Self::ToggleAgentsMenu => "ToggleAgentsMenu", Self::PickAgent(_) => "PickAgent", Self::ToggleThinking(..) => "ToggleThinking", Self::PastedImage(..) => "PastedImage", Self::ArchiveFilter(_) => "ArchiveFilter", Self::SessionOrder(_) => "SessionOrder",
             Self::CommandSearch(_) => "CommandSearch", Self::CommandSource(_) => "CommandSource", Self::CommandRefresh => "CommandRefresh", Self::CommandOpenSession(_) => "CommandOpenSession",
             Self::Statusbar(_) => "Statusbar",
             Self::Appearance(_) => "Appearance",
@@ -557,7 +557,7 @@ struct Hermes {
     models: models::State,
     voice: voice::State,
     draft_files: attachments::DraftFiles,
-    session_menu: Option<String>, composer_menu: bool, message_menu: Option<(u64, usize, usize)>, tool_runs_open: std::collections::HashMap<(u64, usize, usize), bool>, pinned_collapsed: bool, agent_chats_folded: Option<String>, folded_folders: std::collections::BTreeSet<String>, pin_drag: Option<PinReorder>, free_tier: free_tier::State, reveal: motion::Reveal, session_filter_menu: bool, archive_filter: ArchiveFilter, session_order: session_order::SessionOrder, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
+    agents_menu: bool, thinking_open: std::collections::BTreeSet<(usize, usize)>, session_menu: Option<String>, composer_menu: bool, message_menu: Option<(u64, usize, usize)>, tool_runs_open: std::collections::HashMap<(u64, usize, usize), bool>, pinned_collapsed: bool, agent_chats_folded: Option<String>, folded_folders: std::collections::BTreeSet<String>, pin_drag: Option<PinReorder>, free_tier: free_tier::State, reveal: motion::Reveal, session_filter_menu: bool, archive_filter: ArchiveFilter, session_order: session_order::SessionOrder, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
     command_search: String, command_source: command_center::Source, command_sessions: Vec<SessionSummary>, command_error: Option<String>,
     reasoning:reasoning::State, return_to_composer:bool,
     /// Group chat: the members still to reply to the current message, in order.
@@ -618,7 +618,7 @@ impl Hermes {
             models: models::State::default(),
             voice: voice::State::open(),
             draft_files: attachments::DraftFiles::default(),
-            session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
+            agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
             reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
             appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
@@ -1517,14 +1517,38 @@ impl Hermes {
             Message::ComposerPaste => {
                 self.composer_menu = false;
                 let epoch = self.run_id;
+                return Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(attachments::clipboard_image).await
+                            .map_err(|e| e.to_string()).and_then(|result| result)
+                    },
+                    move |result| Message::PastedImage(epoch, result));
+            }
+            Message::PastedImage(epoch, Ok(Some(path))) if epoch == self.run_id => {
+                return self.attachment_action(attachments::Action::Drop(path));
+            }
+            Message::PastedImage(epoch, Ok(None)) if epoch == self.run_id => {
+                // No image on the clipboard: paste its text, as before.
                 return iced::clipboard::read().map(move |contents| Message::PasteIntoComposer(epoch, contents));
             }
+            Message::PastedImage(..) => {}
             Message::PasteIntoComposer(epoch, Some(contents)) if epoch == self.run_id => {
                 let edit = self.update_inner(Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(std::sync::Arc::new(contents)))));
                 return Task::batch([edit, widget::operation::focus(COMPOSER_ID)]);
             }
             Message::PasteIntoComposer(..) => {}
             Message::ToggleSessionFilter => { self.session_filter_menu = !self.session_filter_menu; self.session_menu = None; }
+            Message::ToggleAgentsMenu => { self.agents_menu = !self.agents_menu; self.session_menu = None; self.session_filter_menu = false; }
+            Message::PickAgent(profile) => {
+                self.agents_menu = false;
+                if self.connections.stock_profile() != profile {
+                    self.connections.select_agent(&profile);
+                    self.refresh_gateway_route();
+                }
+            }
+            Message::ToggleThinking(turn, entry) => {
+                if !self.thinking_open.remove(&(turn, entry)) { self.thinking_open.insert((turn, entry)); }
+            }
             Message::ArchiveFilter(filter) => { self.archive_filter = filter; self.session_filter_menu = false; self.refresh_sessions(); }
             Message::SessionOrder(order) => { self.session_order = order; self.session_filter_menu = false; }
             Message::TogglePin(id) => {

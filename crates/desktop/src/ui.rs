@@ -923,6 +923,24 @@ impl Hermes {
                     }
                     Entry::Assistant { text: body, calls, .. } => {
                         let mut assistant = column![].spacing(12);
+                        if let Some(thinking) = self.chat.thinking.get(&(turn_index, entry_index))
+                            .filter(|thinking| !thinking.trim().is_empty())
+                        {
+                            let open = self.thinking_open.contains(&(turn_index, entry_index));
+                            assistant = assistant.push(
+                                button(row![icon("brain", 12, p.muted), text(if open { "Hide thinking" } else { "Thinking" }).size(11).color(p.muted),
+                                    icon(if open { "chevron-up" } else { "chevron-down" }, 10, p.muted)]
+                                    .spacing(5).align_y(Alignment::Center))
+                                    .padding([2, 0]).style(quiet_button)
+                                    .on_press(Message::ToggleThinking(turn_index, entry_index)));
+                            if open {
+                                assistant = assistant.push(container(
+                                    scrollable(text(thinking.clone()).size(12).color(p.muted).line_height(1.35))
+                                        .height(Length::Fixed(220.0)))
+                                    .padding(Padding { top: 2.0, right: 8.0, bottom: 6.0, left: 10.0 }).width(Fill)
+                                    .style(move |_| panel(p.background, 4.0, Some(p.border))));
+                            }
+                        }
                         if body.is_empty() && calls.is_empty() {
                             assistant = assistant.push(text(if turn.status == Status::Running { "Thinking…" } else { "No text response." }).size(12).color(p.muted));
                         } else if let Some(Some(content)) = self.rendered.get(turn_index).and_then(|r| r.get(entry_index)) {

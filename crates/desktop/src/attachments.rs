@@ -88,6 +88,18 @@ impl DraftFiles {
     }
 }
 
+/// The clipboard's image, written to a PNG the attachment pipeline captures like a picked file.
+/// `Ok(None)` when the clipboard holds no image (the composer then pastes its text).
+pub(super) fn clipboard_image() -> Result<Option<PathBuf>, String> {
+    let Ok(mut clipboard) = arboard::Clipboard::new() else { return Ok(None) };
+    let Ok(image) = clipboard.get_image() else { return Ok(None) };
+    let buffer = image::RgbaImage::from_raw(image.width as u32, image.height as u32, image.bytes.into_owned())
+        .ok_or("The clipboard image is malformed")?;
+    let path = std::env::temp_dir().join(format!("hermes-paste-{}.png", uuid::Uuid::new_v4()));
+    buffer.save(&path).map_err(|error| format!("Could not save the pasted image: {error}"))?;
+    Ok(Some(path))
+}
+
 pub(super) fn choose() -> Result<Option<PathBuf>, String> {
     crate::picker::choose("Attach a file",false)
 }
@@ -110,7 +122,6 @@ impl super::Hermes {
         }
         match action {
             Action::Choose => {
-                if self.chat.is_remote() { self.error("Remote gateway attachments are not supported yet."); return Task::none(); }
                 self.attach_menu = false;
                 // One picker at a time: a second would replace the marker that holds archiving.
                 if self.draft_files.picking(&id, epoch) { return Task::none(); }
@@ -137,7 +148,6 @@ impl super::Hermes {
                 }
             }
             Action::Drop(path) => {
-                if self.chat.is_remote() { self.error("Remote gateway attachments are not supported yet."); return Task::none(); }
                 if self.screen != super::Screen::Chat {
                     return Task::none();
                 }

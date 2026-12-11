@@ -380,6 +380,11 @@ async fn each_stock_dialect_gets_the_payload_its_contract_declares() {
     let mut submit = json!({"session_id":"saved","text":"Hello","submission_id":"send","client_model":"fixture"});
     conn.prepare_stock_request("prompt.submit", &mut submit).await.unwrap();
     assert_eq!(submit, json!({"session_id":"live","text":"Hello","submission_id":"send"}));
+    // A staged image rides the admission as {path, mime}; the polling contract declares no such key.
+    let mut images = json!({"session_id":"saved","text":"Hello","submission_id":"send",
+        "attachments":[{"path":"/srv/images/upload-1.png","mime":"image/png"}]});
+    conn.prepare_stock_request("prompt.submit", &mut images).await.unwrap();
+    assert_eq!(images["attachments"][0]["mime"], "image/png");
     let mut unkeyed = json!({"session_id":"saved","text":"Hello"});
     conn.prepare_stock_request("prompt.submit", &mut unkeyed).await.unwrap();
     assert_eq!(unkeyed["session_id"], "live");
@@ -405,6 +410,11 @@ async fn each_stock_dialect_gets_the_payload_its_contract_declares() {
     let mut polling_submit = json!({"session_id":"saved","text":"Hello","submission_id":"send"});
     conn.prepare_stock_request("prompt.submit", &mut polling_submit).await.unwrap();
     assert_eq!(polling_submit, json!({"session_id":"live","text":"Hello"}));
+    let mut polling_images = json!({"session_id":"saved","text":"Hello",
+        "attachments":[{"path":"/srv/images/upload-1.png","mime":"image/png"}]});
+    conn.prepare_stock_request("prompt.submit", &mut polling_images).await.unwrap();
+    assert!(polling_images.get("attachments").is_none(), "the polling contract declares no attachments");
+
     let mut polling_decision = json!({"session_id":"saved","prompt_id":"ui","request_id":"ui","execution_generation":3,"choice":"once"});
     conn.prepare_stock_request("approval.respond", &mut polling_decision).await.unwrap();
     assert_eq!(polling_decision, json!({"session_id":"live","request_id":"ui","choice":"once"}));

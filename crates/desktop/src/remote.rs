@@ -574,7 +574,10 @@ impl Connection {
                     // the canonical shape keeps one - minted when the caller sent none.
                     "prompt.submit" => {
                         let key = input.remove("submission_id");
-                        input.retain(|key, _| matches!(key.as_str(), "session_id" | "text" | "queued" | "surface"));
+                        // `attachments` is the canonical admission's staged-image list; the polling
+                        // contract declares no such key, so the legacy shape still drops it.
+                        input.retain(|key, _| matches!(key.as_str(), "session_id" | "text" | "queued" | "surface")
+                            || (!legacy && key == "attachments"));
                         if !legacy {
                             input.insert("submission_id".into(),
                                 key.unwrap_or_else(|| json!(format!("mercury-{}", uuid::Uuid::new_v4()))));
@@ -822,6 +825,9 @@ impl Connection {
                                             kind,
                                             "message.start"
                                                 | "message.delta"
+                                                | "reasoning.delta"
+                                                | "reasoning.available"
+                                                | "thinking.delta"
                                                 | "message.correction"
                                                 | "message.complete"
                                                 | "error"

@@ -64,6 +64,9 @@ pub(super) struct View {
     create_params: Option<Value>,
     quick_prompt: Option<String>,
     terminal_status: Option<(u64, hermes_engine::Status)>,
+    /// The reasoning a turn streamed, per `(turn, entry)`: the gateway's `reasoning.delta`
+    /// frames are not part of the assistant text, so they ride beside it and render folded.
+    pub thinking: std::collections::BTreeMap<(usize, usize), String>,
     pub tasks: Vec<Task<Message>>,
     pending_plugin: Option<PendingPluginCommand>,
 }
@@ -443,6 +446,7 @@ impl Hermes {
             .or_else(|| self.library.as_ref()?.session(id).ok())
     }
     pub fn open_gateway_chat(&mut self, summary: SessionSummary) {
+        self.chat.thinking.clear();
         if self.draft_files.pending > 0 && self.current.as_ref().is_some_and(|current| current.id != summary.id) {
             self.note("Wait for the attachment to finish before opening another chat.");
             return;
@@ -855,22 +859,35 @@ impl Hermes {
                     let mut refs = Vec::with_capacity(files.len());
                     for file in files {
                         let bytes = file.data(&directory).map_err(|e| format!("Could not stage {}: {e}", file.name))?;
-                        let upload = conn.request("file.attach", json!({"session_id":params["session_id"],
-                            "name":file.name, "data_url":format!("data:{};base64,{}", file.media_type, STANDARD.encode(bytes))})).await?;
                         if conn.is_stock() {
-                            append_stock_attachment(&mut params, &upload)?;
+                            // A canonical gateway stages an uploaded image server-side and takes the
+                            // handout path on the admission; it reads no other file kind from a client.
+                            if !file.media_type.starts_with("image/") {
+                                return Err(format!("This gateway accepts image attachments only (png, jpeg, gif, webp). Remove {}.", file.name));
+                            }
+                            let upload = conn.request("image.attach_bytes", json!({"session_id":params["session_id"],
+                                "content_base64":STANDARD.encode(bytes), "filename":file.name})).await?;
+                            let path = upload["path"].as_str().filter(|path| !path.is_empty())
+                                .ok_or("The gateway returned no staged image path")?;
+                            refs.push(json!({"path":path, "mime":upload["mime"].as_str().unwrap_or(&file.media_type)}));
                         } else {
+                            let upload = conn.request("file.attach", json!({"session_id":params["session_id"],
+                                "name":file.name, "data_url":format!("data:{};base64,{}", file.media_type, STANDARD.encode(bytes))})).await?;
                             refs.push(upload.get("attachment").cloned().ok_or("Gateway returned no staged attachment reference")?);
                         }
                     }
-                    if conn.is_stock() {
-                        params.as_object_mut().unwrap().remove("attachments");
-                    } else {
-                        params["attachments"] = Value::Array(refs);
-                    }
+                    params["attachments"] = Value::Array(refs);
                 }
                 if local { conn.submit_selected(&sid, params, &provider, &options, selection, explicit, text_only_endpoint.as_deref()).await }
-                else { conn.request("prompt.submit", params).await }
+                else {
+                    if conn.is_stock() {
+                        // The canonical gateway only streams `reasoning.delta` while the session's
+                        // verbose reasoning mode is on; the reply's thinking pane reads it.
+                        let _ = conn.request("config.set", json!({"session_id":params["session_id"],
+                            "key":"show_reasoning","value":true,"scope":"session"})).await;
+                    }
+                    conn.request("prompt.submit", params).await
+                }
             }.await;
                 (id, result)
             },
@@ -901,6 +918,26 @@ impl Hermes {
             }
             self.statusbar.streamed(suffix.len());
         }
+    }
+
+    /// A reasoning chunk for the reply being streamed. It creates the reply's entry when the
+    /// provider thinks before it writes, so the fold sits above the text that follows.
+    fn append_streamed_thinking(&mut self, frame: &Value) {
+        let Some(delta) = frame["payload"]["text"].as_str().filter(|delta| !delta.is_empty()) else { return };
+        let index = match self.history.turns.len().checked_sub(1) {
+            Some(index) => index,
+            None => return,
+        };
+        let turn = match self.history.turns.last_mut() {
+            Some(turn) if turn.status == hermes_engine::Status::Running => turn,
+            _ => return,
+        };
+        if !matches!(turn.entries.last(), Some(Entry::Assistant { calls, .. }) if calls.is_empty()) {
+            turn.entries.push(Entry::Assistant { continuation: None, text: String::new(), calls: vec![] });
+            if let Some(items) = self.rendered.last_mut() { items.push(None); }
+        }
+        let entry = turn.entries.len() - 1;
+        self.chat.thinking.entry((index, entry)).or_default().push_str(delta);
     }
 
     pub fn gateway_update(&mut self, update: remote::Update) -> Task<Message> {
@@ -994,6 +1031,8 @@ impl Hermes {
                         };
                         if let Some(summary) = summary {
                             self.open_gateway_chat(summary);
+                            // The row belongs to the listing the host serves, not only to the tab.
+                            self.list_gateway_chats();
                         } else {
                             self.error("The new session is missing from the selected profile.");
                         }
@@ -1268,6 +1307,8 @@ impl Hermes {
                         }
                     }
                     "message.delta" => self.append_streamed_text(std::slice::from_ref(&frame)),
+                    "reasoning.delta" | "reasoning.available" | "thinking.delta" =>
+                        self.append_streamed_thinking(&frame),
                     "memory.recall" => {
                         if let Ok(status) = serde_json::from_value(p.clone()) {
                             self.show_memory_recall(status);
@@ -1293,7 +1334,7 @@ impl Hermes {
                 if matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
                     if self.chat.ready { let _ = self.save_draft(); }
                     self.bots.clear_remote();
-                    self.history = History::default(); self.rebuild_markdown();
+                    self.history = History::default(); self.rebuild_markdown(); self.chat.thinking.clear();
                     self.approvals.clear(); self.subagents.clear(); self.sessions.clear();
                     self.chat.pending_queue.clear(); self.chat.pending_plugin=None; self.chat.quick_prompt=None;
                     if !self.chat.pause.active() { self.chat.pending=None; self.chat.submitting=false; }
@@ -1389,13 +1430,6 @@ fn dispatch_plugin_command(connection:Arc<remote::Connection>,session_id:String,
     }))
 }
 
-fn append_stock_attachment(params: &mut Value, upload: &Value) -> Result<(), String> {
-    let reference = upload["ref_text"].as_str().filter(|reference| !reference.is_empty())
-        .ok_or("Gateway returned no staged attachment reference")?;
-    let text = params["text"].as_str().unwrap_or_default();
-    params["text"] = json!(format!("{text}\n{reference}"));
-    Ok(())
-}
 
 #[cfg(test)]
 mod transcript_resend_tests {
@@ -1551,16 +1585,6 @@ mod transcript_resend_tests {
         });
     }
 
-    #[test]
-    fn stock_attachments_require_a_reference_and_keep_the_prompt_text() {
-        let mut params = json!({"text":"Summarize"});
-        assert!(append_stock_attachment(&mut params, &json!({"ref_text":""})).is_err());
-        assert!(append_stock_attachment(&mut params, &json!({"attachment":{}})).is_err());
-        assert_eq!(params["text"], "Summarize");
-        append_stock_attachment(&mut params, &json!({"ref_text":"@file:one.txt"})).unwrap();
-        append_stock_attachment(&mut params, &json!({"ref_text":"@file:two.txt"})).unwrap();
-        assert_eq!(params["text"], "Summarize\n@file:one.txt\n@file:two.txt");
-    }
 
     #[test]
     fn stock_profile_selection_keeps_sibling_connections_until_the_sign_in_changes() {
@@ -1866,4 +1890,49 @@ fn a_workspace_group_needs_a_named_path() {
     assert!(has_workspace("/srv/alpha"));
     assert!(!has_workspace(""));
     assert!(!has_workspace("   "));
+}
+
+#[cfg(test)]
+mod thinking_tests {
+    use super::*;
+
+    #[test]
+    fn a_reasoning_delta_lands_beside_the_reply_and_not_in_it() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            app.history.turns.push(hermes_engine::Turn {
+                message_times: vec![],
+                prompt: "question".into(), context: String::new(), model: "fixture".into(),
+                attachments: vec![], entries: vec![], status: hermes_engine::Status::Running,
+            });
+            app.rebuild_markdown();
+            let frame = |kind: &'static str, text: &str| json!({"type": kind, "payload": {"text": text}});
+            let _ = app.gateway_update(remote::Update::Event(frame("reasoning.delta", "weighing the options")));
+            let _ = app.gateway_update(remote::Update::Event(frame("message.delta", "the answer")));
+            let turn = app.history.turns.last().unwrap();
+            assert!(matches!(&turn.entries[..], [Entry::Assistant { text, .. }] if text == "the answer"),
+                "the reply holds only its own text, so the model's reasoning never reads as output");
+            assert_eq!(app.chat.thinking.get(&(0, 0)).map(String::as_str), Some("weighing the options"),
+                "the reasoning is kept beside the reply, where the folded pane reads it");
+        });
+    }
+
+    #[test]
+    fn a_completed_reasoning_block_still_shows_when_no_text_streams() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            app.history.turns.push(hermes_engine::Turn {
+                message_times: vec![],
+                prompt: "question".into(), context: String::new(), model: "fixture".into(),
+                attachments: vec![], entries: vec![], status: hermes_engine::Status::Running,
+            });
+            app.rebuild_markdown();
+            let event = json!({"type": "reasoning.available", "payload": {"text": "the whole block"}});
+            let _ = app.gateway_update(remote::Update::Event(event));
+            assert_eq!(app.chat.thinking.get(&(0, 0)).map(String::as_str), Some("the whole block"),
+                "a non-streaming provider's block is the same fold");
+            assert!(matches!(&app.history.turns.last().unwrap().entries[..], [Entry::Assistant { .. }]),
+                "reasoning alone still opens the reply it belongs to");
+        });
+    }
 }
