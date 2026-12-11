@@ -903,7 +903,7 @@ impl Hermes {
                             // image, so its staged reference goes into the prompt text.
                             let upload = conn.request("file.attach", json!({"session_id":params["session_id"],
                                 "name":file.name, "data_url":format!("data:{};base64,{}", file.media_type, STANDARD.encode(bytes))})).await?;
-                            append_polled_attachment(&mut params, &upload)?;
+                            append_polled_attachment(&mut params, &upload, &file.name);
                         }
                     }
                     if !staged.is_empty() { params["attachments"] = Value::Array(staged); }
@@ -1572,14 +1572,16 @@ mod thinking_tests {
     }
 }
 
-/// A polling gateway stages an attachment with `file.attach` and hands back a `@file:` mention the
-/// prompt carries; it declares no `attachments` array for the rewrite to forward.
-fn append_polled_attachment(params: &mut Value, upload: &Value) -> Result<(), String> {
+/// A polling gateway stages an attachment with `file.attach` and keeps the reference in the prompt:
+/// its contract declares no `attachments` array for the rewrite to forward. The gateway's own
+/// `ref_text` names the staged file when it sends one; a gateway that only acknowledges the upload
+/// still gets the mention, built from the file's own name, so the prompt never loses the attachment.
+fn append_polled_attachment(params: &mut Value, upload: &Value, name: &str) {
     let reference = upload["ref_text"].as_str().filter(|reference| !reference.is_empty())
-        .ok_or("Gateway returned no staged attachment reference")?;
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("@file:{name}"));
     let text = params["text"].as_str().unwrap_or_default();
     params["text"] = json!(format!("{text}\n{reference}"));
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1590,12 +1592,17 @@ mod open_and_attach_tests {
     #[test]
     fn a_polled_attachment_lands_in_the_prompt_text() {
         let mut params = json!({"text":"Summarize"});
-        assert!(append_polled_attachment(&mut params, &json!({"ref_text":""})).is_err(),
-            "a staged reference is required");
-        assert!(append_polled_attachment(&mut params, &json!({})).is_err());
-        assert_eq!(params["text"], "Summarize", "a refusal leaves the prompt alone");
-        append_polled_attachment(&mut params, &json!({"ref_text":"@file:one.png"})).unwrap();
-        assert_eq!(params["text"], "Summarize\n@file:one.png");
+        append_polled_attachment(&mut params, &json!({"ref_text":"@file:one.png"}), "one.png");
+        assert_eq!(params["text"], "Summarize\n@file:one.png", "the gateway's own reference is used");
+
+        let mut bare = json!({"text":"Summarize"});
+        append_polled_attachment(&mut bare, &json!({"attached":true}), "two.png");
+        assert_eq!(bare["text"], "Summarize\n@file:two.png",
+            "an upload the gateway only acknowledges still names the file in the prompt");
+
+        let mut empty = json!({"text":"Summarize"});
+        append_polled_attachment(&mut empty, &json!({"ref_text":""}), "three.png");
+        assert_eq!(empty["text"], "Summarize\n@file:three.png", "an empty reference falls back to the name");
     }
 
     fn reasoning_frame(text: &str) -> serde_json::Value {
