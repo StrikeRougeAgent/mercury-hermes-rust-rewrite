@@ -3,6 +3,16 @@
 //! card on the artwork holding the agent sidebar and the stage, a developer rail on the other side,
 //! and the status bar on the canvas under the card. Geometry is the Electron app's at 1rem = 16px.
 use super::*;
+/// What the agents control does: a stock host's profiles are its agents, so the control switches
+/// between them, and it is absent when the host serves none; a local app manages its own instead.
+fn agents_control(stock: bool, served: usize) -> Option<Message> {
+    match stock {
+        true if served > 0 => Some(Message::ToggleAgentsMenu),
+        true => None,
+        false => Some(Message::Navigate(Screen::Profiles)),
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn portal_sidebar_keeps_stock_profiles_separate_from_local_agents() {
@@ -264,6 +274,15 @@ mod sidebar_click_tests {
     /// A listing that arrives without the open chat must not take the row away: the sidebar is the
     /// only way back to the chat the window shows.
     #[test]
+    fn the_agents_control_switches_a_host_that_serves_agents_and_manages_a_local_one() {
+        // A stock host's profiles are this sidebar's agents, so the control switches agent - but
+        // only when the host serves at least one.
+        assert!(matches!(agents_control(true, 1), Some(Message::ToggleAgentsMenu)));
+        assert!(matches!(agents_control(true, 0), None), "a host with no agents has nothing to switch");
+        assert!(matches!(agents_control(false, 0), Some(Message::Navigate(Screen::Profiles))),
+            "a local app manages its own agents");
+    }
+
     fn the_open_chat_is_drawn_once_and_only_where_the_list_would_show_it() {
         isolated_ui_test(|| {
             use crate::interaction_tests::element_texts;
@@ -658,12 +677,7 @@ impl Hermes {
         let stock = self.connections.config.mode == connections::Mode::Cloud
             || self.chat.connection().is_some_and(|conn| conn.is_stock());
         let agent = if stock { self.connections.stock_profile().to_owned() } else { profiles::current_name() };
-        let manage_agents = match stock {
-            // A stock host's profiles are this sidebar's agents, so the control switches agent.
-            true if !self.connections.stock_profiles.is_empty() => Some(Message::ToggleAgentsMenu),
-            true => None,
-            false => Some(Message::Navigate(Screen::Profiles)),
-        };
+        let manage_agents = agents_control(stock, self.connections.stock_profiles.len());
         // --portal-sidebar-action-key: a step above the action's own fill, so the caps read as keys.
         let keycap = |label: &'static str| container(text(label).size(11).color(muted)).width(20).height(20).center_x(20).center_y(20)
             .style(move |_| panel(roles::ink(dark, 0.10), 3.0, None));

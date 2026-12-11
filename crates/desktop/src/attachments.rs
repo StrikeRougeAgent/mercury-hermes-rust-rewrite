@@ -314,6 +314,29 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_counts_the_attachments_already_waiting_against_the_limit() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let _chat = open_chat(&mut app, "Paste at the limit");
+            let source = tempfile::tempdir().unwrap();
+            let note = source.path().join("note.txt");
+            fs::write(&note, "note").unwrap();
+            // Four files waiting and four captures in flight fill the message.
+            let waiting = Attachment::capture(&app.current.as_ref().unwrap().directory, &note)
+                .expect("a text file staged into the chat's folder");
+            app.draft_files.files = vec![waiting; 4];
+            app.draft_files.pending = 4;
+            let paste = source.path().join("paste.png");
+            fs::write(&paste, b"png").unwrap();
+
+            let out = app.attachment_action(Action::Pasted(paste.clone()));
+            assert!(iced_runtime::task::into_stream(out).is_none(), "a full message takes no more files");
+            assert!(!paste.exists(), "and the paste's copy is removed");
+            assert_eq!(app.draft_files.pending, 4, "nothing new is counted");
+        });
+    }
+
+    #[test]
     fn a_paste_outside_the_chat_screen_is_dropped_with_its_copy() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Hermes::new();
