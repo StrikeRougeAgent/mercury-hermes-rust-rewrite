@@ -327,6 +327,47 @@ def register(ctx):
     host.expect_exit();
 }
 
+#[test]
+fn a_startup_failure_does_not_publish_a_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("leaks");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("__init__.py"), r#"
+def register(ctx):
+    raise RuntimeError("broker refused api_key=***FIXTURE***, sk-live-FIXTURE0000abcd and token=ghp_fixture0000000000000000")
+"#).unwrap();
+    let mut host = Host::spawn(fixture_command(&dir, &plugin));
+    let reply = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    let message = reply["error"]["message"].as_str().unwrap_or_else(|| panic!("{reply}"));
+    assert!(message.contains("Plugin activation failed: RuntimeError"), "{message}");
+    assert!(message.contains("<redacted>"), "the shape is named, not the value: {message}");
+    assert!(!message.contains("sk-live-FIXTURE0000"), "a secret does not reach the client: {message}");
+    assert!(!message.contains("ghp_fixture0000000000000000"), "nor a token: {message}");
+    assert!(!message.contains("FIXTURE"), "nor the value it was pasted into: {message}");
+    host.expect_exit();
+}
+
+#[test]
+fn a_plugin_cannot_change_the_published_contract() {
+    let (_fixture, mut host) = launch_plugin(r#"
+def register(ctx):
+    # A registration may edit its own snapshot; the host still publishes the canonical rows.
+    ctx.contract["classes"].clear()
+    ctx.contract["unsupported"].append("tool")
+    ctx.contract["version"] = 99
+    ctx.register_tool("echo", "fixture", {"name": "echo", "parameters": {"type": "object"}}, lambda args: args)
+"#, false);
+    let hello = host.request("initialize", json!({"protocolVersion": "2025-06-18"}));
+    let published = hello["result"]["capabilities"]["experimental"]["hermes"]["contract"].clone();
+    let expected: Value =
+        serde_json::from_str(include_str!("../../engine/assets/plugin-sdk-contract.json")).unwrap();
+    assert_eq!(published, expected, "the host publishes the asset, not what a plugin edited");
+    let described = host.request("hermes/describe", json!({}));
+    assert_eq!(described["result"]["contributions"], json!([{"kind": "tool", "key": "echo"}]),
+        "the registration itself still happened");
+    host.expect_exit();
+}
+
 fn fixture_command(dir: &tempfile::TempDir, plugin: &Path) -> Command {
     let hermes_home = std::path::absolute(dir.path()).unwrap().join("hermes-home");
     std::fs::create_dir_all(&hermes_home).unwrap();

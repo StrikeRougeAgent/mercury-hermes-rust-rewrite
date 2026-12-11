@@ -1,11 +1,13 @@
 """Run the registrations and callbacks in one embedded Python plugin process."""
 
 import asyncio
+import copy
 from contextvars import ContextVar
 import importlib.util
 import inspect
 import json
 import os
+import re
 import sys
 import threading
 import types
@@ -181,6 +183,37 @@ _SDK_CONTRACT = {
 # Roots of the stock Hermes package a plugin may import. Naming one in a compatibility result
 # tells an author the package targeted the upstream agent rather than this contract.
 _UPSTREAM_ROOTS = {"agent", "hermes_cli", "hermes_constants", "hermes_state"}
+# A startup exception becomes the reply a client reads, so it can carry a credential a plugin
+# echoed in its own error. Replace the shapes a secret takes before the text leaves the host.
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)\b(?:sk|pk|rk)-[A-Za-z0-9_-]{12,}"),
+    re.compile(r"\bghp_[A-Za-z0-9]{16,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}"),
+    re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{8,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{12,}"),
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._-]{8,}"),
+    re.compile(r"(?i)\b(?:api[_-]?key|access[_-]?token|token|secret|password|passwd|authorization)\b\s*[:=]\s*\S+"),
+    re.compile(r"\b[0-9a-fA-F]{32,}\b"),
+    re.compile(r"\b[A-Za-z0-9+/_=-]{40,}\b"),
+)
+_MAX_FAILURE_CHARS = 500
+
+
+def redact(text):
+    """The text a client may read from a failure: credential shapes replaced, length bounded."""
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub("<redacted>", text)
+    return text[:_MAX_FAILURE_CHARS]
+
+
+def failure_note(exc, provided):
+    """An import the host cannot satisfy names what to change; any other failure is redacted."""
+    if isinstance(exc, (ModuleNotFoundError, ImportError)):
+        return compatibility_note(exc, provided)
+    detail = redact(str(exc).strip()) or "no detail"
+    return f"Plugin activation failed: {exc.__class__.__name__}: {detail}"
+
+
 # A plugin calling one of these asked for a class the contract declares unsupported, so the
 # describe reply names the class instead of the missing method.
 _UNSUPPORTED_REGISTRATIONS = {
@@ -202,7 +235,7 @@ _UNSUPPORTED_REGISTRATIONS = {
 def compatibility_note(exc, provided):
     """One actionable sentence for a package that needs an interface this host does not have."""
     contract = _SDK_CONTRACT
-    detail = str(exc).strip() or exc.__class__.__name__
+    detail = redact(str(exc).strip()) or exc.__class__.__name__
     module = str(getattr(exc, "name", "") or "")
     root = module.split(".")[0]
     what = "the private upstream module" if root in _UPSTREAM_ROOTS else "the Python module"
@@ -286,7 +319,7 @@ class _ProviderCollector:
     def __init__(self, host):
         self.plugin_id = host.plugin_id
         self.get_config = host.get_config
-        self.contract = host.contract
+        self.contract = copy.deepcopy(_SDK_CONTRACT)
         self.provider = None
         # A provider built during registration may keep the model services it was given.
         if hasattr(host, "llm"):
@@ -325,7 +358,7 @@ class PluginHost:
         self._host_version = version
         self._failure = None
         # Readable during register(), before any of its own registrations exist.
-        self.contract = dict(_SDK_CONTRACT)
+        self.contract = copy.deepcopy(_SDK_CONTRACT)
         if service is not None:
             self.llm = _Inference(service)
 
@@ -335,9 +368,9 @@ class PluginHost:
         try:
             self._register = load(plugin_dir, module_name).register
             call(self._register, (self,), {})
-        except (ModuleNotFoundError, ImportError) as exc:
+        except BaseException as exc:
             provided = self._compat.provided() if self._compat is not None else []
-            raise RuntimeError(compatibility_note(exc, provided)) from exc
+            raise RuntimeError(failure_note(exc, provided)) from exc
 
     def fail(self, message):
         """Keep serving so the client receives this instead of a bare host exit."""
@@ -669,7 +702,7 @@ class PluginHost:
             return {"protocolVersion": params.get("protocolVersion", "2025-06-18"),
                     "capabilities": {"tools": {}, "experimental": {"hermes": {
                         "hooks": sorted({name for name, _ in self._hooks}),
-                        "contract": dict(_SDK_CONTRACT),
+                        "contract": copy.deepcopy(_SDK_CONTRACT),
                     }}}, "serverInfo": {"name": self.plugin_id, "version": self._host_version}}
         if method == "ping":
             return {}

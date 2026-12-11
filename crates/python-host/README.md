@@ -49,7 +49,7 @@ The [process tests](tests/plugin.rs) launch the real executable with fixtures fo
 
 ## Capability contract
 
-The host publishes one versioned contract, `hermes.plugin.sdk` version 1, so an extension author can check what this build takes before writing a registration. The canonical table is one asset, [plugin-sdk-contract.json](../engine/assets/plugin-sdk-contract.json), which the engine parses for the `plugins.list` `contract` field; the host publishes the same rows from its `initialize` reply (`capabilities.experimental.hermes.contract`, readable as `ctx.contract` inside `register`, including the collector `memory.open` hands to `register`) and [the host test](tests/plugin.rs) compares the two payloads. A row changes only with a version bump.
+The host publishes one versioned contract, `hermes.plugin.sdk` version 1, so an extension author can check what this build takes before writing a registration. The canonical table is one asset, [plugin-sdk-contract.json](../engine/assets/plugin-sdk-contract.json), which the engine parses for the `plugins.list` `contract` field; the host publishes the same rows from its `initialize` reply. `register` reads them as `ctx.contract`, including the collector `memory.open` hands to `register`; each registration gets its own snapshot, so a plugin editing its copy changes neither the published rows nor another registration's view. [The host test](tests/plugin.rs) compares the two payloads. A row changes only with a version bump.
 
 | Class | Status | Dispatch | Meaning |
 | --- | --- | --- | --- |
@@ -75,6 +75,7 @@ The host publishes one versioned contract, `hermes.plugin.sdk` version 1, so an 
 ### What a package gets when it asks for an unsupported interface
 
 - An import of a private upstream module the host does not provide fails the activation with an actionable message: the module name, the contract and its version, the stock modules the host does provide, and the advice to target the contract or run through the installed Hermes agent.
+- Any other startup failure becomes `Plugin activation failed: <type>: <detail>` with credential shapes replaced by `<redacted>` and the detail bounded, because that text is what a client reads in `plugins.list`.
 - A call to an unsupported registration entry point (for example `register_browser_provider`) registers nothing and is reported as `class:browser_provider` in the `hermes/describe` reply, which `plugins.list` carries to the client as that plugin's `unsupported` list.
 - A supported registration is owned by its activation and disposed once when it is revoked, replaced or rolled back, whichever comes first.
 
