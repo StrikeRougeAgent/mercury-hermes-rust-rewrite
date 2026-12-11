@@ -1002,6 +1002,7 @@ mod tests {
         let client = peer(true);
         let mut stream = TurnStream {
             first_tool_feedback: None, unattended: false, approval_context: None, id: "turn".into(),
+            actor: EffectActor::operator(None), workspace: None,
             segment: 0, offset: 0, sealed: Default::default(), tools: Default::default(), results: Default::default(),
         };
         let cancel = CancellationToken::new();

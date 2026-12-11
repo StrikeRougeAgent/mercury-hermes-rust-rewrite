@@ -67,6 +67,13 @@ pub(super) struct MemberTurn {
     attachments: bool,
 }
 
+impl MemberTurn {
+    /// The verified account behind this member turn.
+    pub(super) fn account(&self) -> &auth::mercury::VerifiedIdentity {
+        &self.identity
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Save {

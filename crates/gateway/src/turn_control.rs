@@ -8,6 +8,7 @@ impl Shared {
         prompt_id: &str,
         generation: u64,
         response: &messaging::Response,
+        settler: &EffectActor,
     ) -> RpcResult {
         if !matches!(
             response,
@@ -34,7 +35,7 @@ impl Shared {
                 &view,
             ));
         }
-        self.answer_prompt_locked(&session, session_id, &mut view, prompt_id, response, || Ok(()))
+        self.answer_prompt_locked(&session, session_id, &mut view, prompt_id, response, settler, || Ok(()))
     }
 
     pub(super) async fn native_turn_control(
@@ -66,6 +67,7 @@ impl Shared {
                 generation,
                 &messaging::Response::Clarify(required_string(params, "answer")?.into()),
                 Some(peer),
+                &peer.effect_actor(),
                 || Ok(()),
             ),
             "session.steer" | "session.redirect" => self.correct_turn_scoped(
@@ -250,6 +252,7 @@ impl Shared {
         generation: u64,
         response: &messaging::Response,
         peer: Option<&Peer>,
+        settler: &EffectActor,
         before: impl FnOnce() -> Result<(), RpcError>,
     ) -> RpcResult {
         let id = lock(&session.summary).id.clone();
@@ -258,7 +261,7 @@ impl Shared {
             peer.check_native_route(&view)?;
         }
         Self::check_generation(&view, generation)?;
-        self.answer_prompt_locked(session, &id, &mut view, request, response, before)
+        self.answer_prompt_locked(session, &id, &mut view, request, response, settler, before)
     }
 
     fn answer_prompt_locked(
@@ -268,6 +271,7 @@ impl Shared {
         view: &mut View,
         request: &str,
         response: &messaging::Response,
+        settler: &EffectActor,
         before: impl FnOnce() -> Result<(), RpcError>,
     ) -> RpcResult {
         let live = match response {
@@ -306,8 +310,8 @@ impl Shared {
                 settled
             }
             _ => self.answer_tool_approval(
-                session, id, view, request, !matches!(response, messaging::Response::Deny),
-            ),
+                session, id, view, request, !matches!(response, messaging::Response::Deny), settler,
+            )?,
         };
         if !settled {
             return Err(RpcError::new(
@@ -319,6 +323,9 @@ impl Shared {
         Ok(json!({"status":"resolved"}))
     }
 
+    /// Settle a live tool approval. The caller must speak for the actor, profile,
+    /// session and generation that asked for the tool, or the approval stays
+    /// pending and the tool never runs.
     pub(super) fn answer_tool_approval(
         &self,
         session: &LiveSession,
@@ -326,10 +333,23 @@ impl Shared {
         view: &mut View,
         request: &str,
         approve: bool,
-    ) -> bool {
-        if view.approvals.get(request).is_some_and(Approval::tool_is_live)
-            && let Some(Approval { action: ApprovalAction::Tool(answer), timeout, .. }) =
-                view.approvals.remove(request)
+        settler: &EffectActor,
+    ) -> Result<bool, RpcError> {
+        let Some(live) = view.approvals.get(request).filter(|approval| approval.tool_is_live()) else {
+            return Ok(false);
+        };
+        match &live.identity {
+            Some(identity) => identity
+                .admit_settlement(settler, &self.profile_id, id, view.generation)
+                .map_err(|refusal| refusal_error(refusal, view))?,
+            // An approval recorded before the identity existed is settled by an operator only.
+            None if !matches!(settler, EffectActor::Operator { .. }) => {
+                return Err(refusal_error(Refusal::ReadOnly, view));
+            }
+            None => {}
+        }
+        if let Some(Approval { action: ApprovalAction::Tool(answer), timeout, .. }) =
+            view.approvals.remove(request)
         {
             timeout.cancel();
             if answer.try_send(approve).is_ok() {
@@ -337,10 +357,10 @@ impl Shared {
                     session, id, view, "approval.settled",
                     json!({"request_id":request,"prompt_id":request,"status":"resolved"}),
                 );
-                return true;
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
 
     fn check_generation(view: &View, generation: u64) -> Result<(), RpcError> {
@@ -352,5 +372,14 @@ impl Shared {
             ));
         }
         Ok(())
+    }
+}
+
+/// Turn a settlement refusal into the error the refusing client is told. The
+/// reason is stable and the message never repeats an account, a path or a key.
+fn refusal_error(refusal: Refusal, view: &View) -> RpcError {
+    match refusal {
+        Refusal::StaleGeneration => RpcError::fenced(refusal.reason(), refusal.message(), view),
+        _ => RpcError::new(4403, refusal.reason(), refusal.message()),
     }
 }

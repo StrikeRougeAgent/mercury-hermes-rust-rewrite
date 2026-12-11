@@ -40,6 +40,14 @@ impl Access {
     pub(super) fn member(&self) -> Option<PolicyActor> {
         self.identity.member
     }
+
+    /// The actor an HTTP request speaks for. A run route already refuses members,
+    /// so this is either the local operator or one verified account.
+    pub(super) fn effect_actor(&self) -> crate::permissions::EffectActor {
+        crate::permissions::EffectActor::operator(
+            self.identity.verified.as_ref().map(|login| crate::permissions::EffectActor::account(login.identity())),
+        )
+    }
 }
 
 #[derive(Clone)]

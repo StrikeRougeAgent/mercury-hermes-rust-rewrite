@@ -346,6 +346,8 @@ Event replay uses up to 512 events and 512 KiB per loaded session in the current
 
 The listener loads at most 64 sessions and accepts up to 32 sockets. WebSocket frames and messages are capped at 6 MiB and prompts at 256 KiB. The owner disconnects slow clients when their outgoing queue fills. Disconnect leaves the turn and pending approvals with the owner. Deadlines and explicit interruption still apply. Drain gives admitted work time to settle before the owner saves any remaining interruption or recoverable state and releases ownership. A failed commit leaves the on-disk claim uncertain for recovery.
 
+Every admission records who asked for it: the profile, the session, the workspace, the actor and the execution generation. A tool approval is settled only by a transport that speaks for that actor at the current generation, so another signed-in account, a scoped grant or a read-only peer is refused with `approval_owned_by_another_actor` (or `stale_generation`) and the tool does not run. An operator supervises member, delegated and produced work; a scoped grant settles only what that same grant admitted. [Settlement identity](src/permissions.rs) · [Refusal fixture](src/socket_tests.rs)
+
 The backend roadmap covers wider shared-host profile routing, history workflows, service readiness and owner-backed HTTP APIs. Optional MCP servers connect through the Rust engine. [Backend parity plan](../../BACKEND_PARITY_PLAN.md)
 
 Check [native operations](#supported-operations) and the [parity inventory](../../FEATURE_PARITY.md#gateway-contract-inventory) before relying on a stock method or mutation.

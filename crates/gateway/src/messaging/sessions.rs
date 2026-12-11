@@ -711,6 +711,8 @@ async fn apply_control(
                 action.generation,
                 response,
                 None,
+                // The adapter already proved this response belongs to the operator.
+                &crate::permissions::EffectActor::operator(None),
                 || {
                     scope.store.settle_action(
                         &work.route,

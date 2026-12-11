@@ -99,9 +99,28 @@ pub(super) struct Receipt {
     pub(super) verified_login: Option<auth::mercury::VerifiedLogin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) governed_memory: Option<governed_memory::ProtectedRoute>,
+    /// Who asked for this turn and where it runs. Recorded at admission so every
+    /// later effect the owner performs for it, including after restart, can prove
+    /// which profile, session, workspace, actor and generation it speaks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) actor: Option<EffectActor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) workspace: Option<String>,
 }
 
 impl Receipt {
+    /// The identity an effect of this turn is performed under.
+    pub(super) fn effect_identity(&self, profile: &str, sid: &str, route_generation: u64) -> Option<EffectIdentity> {
+        self.actor.as_ref().map(|actor| EffectIdentity {
+            profile: profile.to_owned(),
+            session: sid.to_owned(),
+            workspace: self.workspace.clone(),
+            actor: actor.clone(),
+            execution_generation: self.generation,
+            route_generation: Some(route_generation),
+        })
+    }
+
     fn group_round_outcome(&self, running: bool) -> GroupRoundOutcome<'_> {
         let status = match self.status.as_str() {
             "queued" => "pending",
@@ -364,6 +383,8 @@ impl Authority {
                 capture: None,
                 memory_retention: None,
                 group: None,
+                actor: Some(EffectActor::producer("legacy-queue")),
+                workspace: settings.cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned()),
             });
         }
         Ok(())
@@ -533,7 +554,7 @@ struct LegacyEntry {
 
 enum AdmissionOrigin {
     Loop(LoopOccurrence),
-    Chat { login: Option<auth::mercury::VerifiedLogin>, expected_route_generation: Option<u64> },
+    Chat { login: Option<auth::mercury::VerifiedLogin>, expected_route_generation: Option<u64>, actor: EffectActor },
     Member {
         actor: teams::MemberTurn,
         login: auth::mercury::VerifiedLogin,
@@ -546,6 +567,20 @@ enum AdmissionOrigin {
 }
 
 impl AdmissionOrigin {
+    /// The actor this admission belongs to. A producer class is never an operator:
+    /// only an operator may settle its approvals or publish on its behalf.
+    fn actor(&self) -> EffectActor {
+        match self {
+            Self::Chat { actor, .. } => actor.clone(),
+            Self::Member { actor, .. } => EffectActor::Member { account: EffectActor::account(actor.account()) },
+            Self::Peer { admission, .. } => EffectActor::Peer { actor: admission.identity.actor.clone() },
+            Self::Loop(_) => EffectActor::producer("scheduled"),
+            Self::Background { .. } => EffectActor::producer("delegated"),
+            Self::Channel => EffectActor::producer("channel"),
+            Self::Telegram => EffectActor::producer("telegram"),
+        }
+    }
+
     fn check_route(&self, view: &View, hosted_rooms: bool) -> Result<(), RpcError> {
         let authority = &view.authority;
         let allowed = match self {
@@ -737,7 +772,10 @@ impl Shared {
             let actor = self.member_turn_at_admission(&actor, login.identity().clone(), &summary, !attachments.is_empty())?;
             AdmissionOrigin::Member { actor, login, expected_route_generation }
         } else {
-            AdmissionOrigin::Chat { login, expected_route_generation }
+            let actor = peer.map(Peer::effect_actor).unwrap_or_else(|| EffectActor::operator(
+                login.as_ref().map(|login| EffectActor::account(login.identity())),
+            ));
+            AdmissionOrigin::Chat { login, expected_route_generation, actor }
         };
         let input = member.zip(input.as_deref()).map_or(input.clone(), |(actor, id)| {
             Some(format!("teams:{}:{id}", actor.member()))
@@ -874,6 +912,7 @@ impl Shared {
     ) -> Result<bool> {
         let mut view = lock(&session.view);
         let owns_route = view.authority.allows_background();
+        let producer = EffectActor::producer(source);
         let source = format!("producer-result:{source}");
         let payload = serde_json::to_value(turn)?;
         if let Some(existing) = view.authority.receipts.iter().find(|r| r.input_id.as_deref() == Some(&source)) {
@@ -908,6 +947,8 @@ impl Shared {
             result: Some(payload), turn_index: Some(turn_index), admitted_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0), unattended: true, model_route_pinned: None, channel: None,
             committed_ns: None, python_selection: None, python_delivery: None,
             capture: None, memory_retention: None, ordinary_chat: false, legacy_turn_hint: None, group: None, member_turn: None, verified_login: None, governed_memory: None,
+            actor: Some(producer),
+            workspace: lock(&session.settings).cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned()),
         });
         authority.persist(&session.writer, Some(&history))?;
         engine.accept_committed_history(history.clone());
@@ -968,6 +1009,7 @@ impl Shared {
             AdmissionOrigin::Member { actor, login, .. } => (Some(actor.clone()), Some(login.clone())),
             _ => (None, None),
         };
+        let actor = origin.actor();
         let governed_memory = accepts_profile_memory.then(|| {
             self.prepare_governed_memory(&session, &summary, verified_login.as_ref())
         }).flatten();
@@ -1031,6 +1073,8 @@ impl Shared {
             member_turn,
             verified_login,
             governed_memory,
+            actor: Some(actor),
+            workspace: lock(&session.settings).cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned()),
         };
         let started = {
             let _admissions = lock(&self.admissions);

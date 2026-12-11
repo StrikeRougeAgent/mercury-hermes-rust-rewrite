@@ -273,6 +273,7 @@ async fn approval(
             &prompt_id,
             input.execution_generation,
             &response,
+            &access.effect_actor(),
         )
         .await;
     Ok(result(response, StatusCode::OK, &access))
@@ -296,6 +297,7 @@ async fn clarification(
             &prompt_id,
             input.execution_generation,
             &response,
+            &access.effect_actor(),
         )
         .await;
     Ok(result(response, StatusCode::OK, &access))

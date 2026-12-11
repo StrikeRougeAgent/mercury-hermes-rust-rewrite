@@ -9,6 +9,99 @@ use tokio_tungstenite::{
 };
 
 #[tokio::test]
+async fn a_scoped_controller_cannot_settle_an_operators_tool_approval() {
+    use super::client::{ClientOptions, GatewayClient};
+    use super::permissions::{SessionGrant, SessionOperation};
+    use super::{Approval, ApprovalAction, EffectActor, EffectIdentity};
+
+    let profile = tempfile::tempdir().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(profile.path(), Config::from_env()))
+        .await
+        .unwrap();
+    let native = GatewayClient::new(ClientOptions::default());
+    let ticket = gateway.shared.issue_ticket().unwrap();
+    native
+        .connect_local_grant(&gateway.http_url(), &ticket)
+        .await
+        .unwrap();
+    let created = native
+        .request("session.create", json!({"title":"Owned approval"}))
+        .await
+        .unwrap();
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    native
+        .request("session.resume", json!({"session_id":sid}))
+        .await
+        .unwrap();
+
+    let (answer, decided) = async_channel::bounded(1);
+    {
+        let session = gateway.shared.session(&sid).await.unwrap();
+        let mut view = super::lock(&session.view);
+        let identity = EffectIdentity {
+            profile: gateway.shared.profile_id.clone(),
+            session: sid.clone(),
+            workspace: None,
+            actor: EffectActor::operator(None),
+            execution_generation: view.generation,
+            route_generation: None,
+        };
+        view.approvals.insert("tool-once".into(), Approval {
+            payload: json!({"prompt_id":"tool-once"}),
+            action: ApprovalAction::Tool(answer),
+            tool: Some("get_current_time".into()),
+            expires_ms: i64::MAX,
+            timeout: tokio_util::sync::CancellationToken::new(),
+            identity: Some(identity),
+        });
+    }
+
+    // A scoped controller holds Control on this session but did not ask for the tool.
+    let grant = SessionGrant {
+        actor: "delegated-worker".into(),
+        sessions: [sid.clone()].into(),
+        operations: [
+            SessionOperation::Read,
+            SessionOperation::Submit,
+            SessionOperation::Control,
+        ]
+        .into(),
+    };
+    let scoped_ticket = gateway.shared.issue_scoped_ticket(grant).unwrap();
+    let scoped = GatewayClient::new(ClientOptions::default());
+    scoped
+        .connect_scoped_grant(&gateway.http_url(), &scoped_ticket)
+        .await
+        .unwrap();
+    let refused = scoped
+        .request(
+            "approval.respond",
+            json!({"session_id":sid,"prompt_id":"tool-once","execution_generation":0,"choice":"once"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.reason(), Some("approval_owned_by_another_actor"));
+    assert!(
+        decided.try_recv().is_err(),
+        "a refused settle must not execute the tool"
+    );
+    scoped.close();
+
+    // The operator that admitted the turn settles it on the same transport.
+    let settled = native
+        .request(
+            "approval.respond",
+            json!({"session_id":sid,"prompt_id":"tool-once","execution_generation":0,"choice":"once"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled["status"], "resolved");
+    assert_eq!(decided.try_recv(), Ok(true));
+    native.close();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn reconnect_recovers_delegations_for_the_attached_parent_only() {
     use super::client::{ClientOptions, GatewayClient};
     use super::permissions::{SessionGrant, SessionOperation};

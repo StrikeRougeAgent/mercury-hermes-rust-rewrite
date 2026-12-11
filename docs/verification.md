@@ -29,6 +29,7 @@ The [maintainer map](maintainer-map.md) routes everyday changes. This map record
 
 | Contract | Focused evidence |
 | --- | --- |
+| A tool approval settles only for the profile, session, actor and execution generation that admitted the turn. Another signed-in account, a scoped grant or a read-only peer is refused without executing the tool. | `a_scoped_controller_cannot_settle_an_operators_tool_approval` in [Gateway socket tests](../crates/gateway/src/socket_tests.rs) and the settlement table in [permissions.rs](../crates/gateway/src/permissions.rs) |
 | Reconnecting after a transport gap restores saved messages. Retrying a completed native submission after restart returns the original admission. A conflicting input is rejected. | `native_turn_survives_reconnect_approval_and_restart_with_rust_history` in [websocket.rs](../crates/gateway/tests/websocket.rs) |
 | Discord resumes from the saved sequence after a missed heartbeat acknowledgement and reports a gap if Discord invalidates the session. | `discord_missing_heartbeat_ack_resumes_then_invalid_session_reports_gap` in [Discord gateway fixtures](../crates/plugins/discord/src/fixtures.rs) |
 | Native clients can queue behind an active turn. Crash recovery holds the queue at an unknown receipt until a client supplies the current generation. | `legacy_stream_offsets_busy_and_native_interrupt_are_real_transport_operations` and `crash_checkpoint_holds_follower_until_fenced_resolution_and_preserves_attachments` in [websocket.rs](../crates/gateway/tests/websocket.rs) |
