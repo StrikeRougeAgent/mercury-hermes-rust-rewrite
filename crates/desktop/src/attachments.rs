@@ -326,14 +326,14 @@ mod tests {
             let waiting = Attachment::capture(&app.current.as_ref().unwrap().directory, &note)
                 .expect("a text file staged into the chat's folder");
             app.draft_files.files = vec![waiting; 8];
-            app.draft_files.pending = 0;
+            app.draft_files.pending = 1;
             let paste = source.path().join("paste.png");
             fs::write(&paste, b"png").unwrap();
 
             let out = app.attachment_action(Action::Pasted(paste.clone()));
             assert!(iced_runtime::task::into_stream(out).is_none(), "a full message takes no more files");
             assert!(!paste.exists(), "and the paste's copy is removed");
-            assert_eq!(app.draft_files.pending, 0, "nothing new is counted");
+            assert_eq!(app.draft_files.pending, 1, "nothing new is counted");
         });
     }
 

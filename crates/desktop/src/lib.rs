@@ -2634,6 +2634,18 @@ mod sidebar_row_tests {
     }
 
     #[test]
+    fn opening_a_local_chat_adds_no_row_of_its_own() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let summary = app.library.as_ref().unwrap().create_session(None, Some("Local")).unwrap();
+            app.sessions.clear();
+            app.open_gateway_chat(summary);
+            assert!(app.sessions.is_empty(), "a local chat's row comes from the library: {:?}",
+                app.sessions.iter().map(|row| row.id.as_str()).collect::<Vec<_>>());
+        });
+    }
+
+    #[test]
     fn an_opened_chat_says_it_is_opening_instead_of_greeting() {
         crate::interaction_tests::isolated_ui_test(|| {
             use crate::interaction_tests::element_texts;
@@ -2687,6 +2699,28 @@ mod sidebar_row_tests {
             let shown = element_texts(app.view());
             assert!(shown.iter().any(|text| text == "Thinking"),
                 "reasoning with text draws its fold: {shown:?}");
+        });
+    }
+
+    #[test]
+    fn a_thinking_fold_toggles_open_and_closed() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let _ = app.update_inner(Message::ToggleThinking(0, 1));
+            assert!(app.thinking_open.contains(&(0, 1)), "the first click opens the fold");
+            let _ = app.update_inner(Message::ToggleThinking(0, 1));
+            assert!(!app.thinking_open.contains(&(0, 1)), "the second closes it");
+        });
+    }
+
+    #[test]
+    fn a_stale_menu_paste_reads_no_text() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let stale = app.run_id.wrapping_add(1);
+            let out = app.update_inner(Message::PastedImage(stale, true, Ok(None)));
+            assert!(iced_runtime::task::into_stream(out).is_none(),
+                "a paste from another chat does not insert its text here");
         });
     }
 

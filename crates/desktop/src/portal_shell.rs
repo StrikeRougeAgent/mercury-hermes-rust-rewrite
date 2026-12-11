@@ -3,6 +3,9 @@
 //! card on the artwork holding the agent sidebar and the stage, a developer rail on the other side,
 //! and the status bar on the canvas under the card. Geometry is the Electron app's at 1rem = 16px.
 use super::*;
+/// The row for the agent this sidebar is on carries the marker, and no other row does.
+fn is_selected_agent(profile: &str, agent: &str) -> bool { profile == agent }
+
 /// What the agents control does: a stock host's profiles are its agents, so the control switches
 /// between them, and it is absent when the host serves none; a local app manages its own instead.
 fn agents_control(stock: bool, served: usize) -> Option<Message> {
@@ -310,6 +313,14 @@ mod sidebar_click_tests {
         });
     }
 
+    #[test]
+    fn only_the_agent_the_sidebar_is_on_is_marked() {
+        assert!(is_selected_agent("worker", "worker"));
+        assert!(!is_selected_agent("worker", "default"), "the agent not in use has no marker");
+        assert!(!is_selected_agent("default", "worker"));
+    }
+
+    #[test]
     fn the_agents_control_switches_a_host_that_serves_agents_and_manages_a_local_one() {
         // A stock host's profiles are this sidebar's agents, so the control switches agent - but
         // only when the host serves at least one.
@@ -319,6 +330,7 @@ mod sidebar_click_tests {
             "a local app manages its own agents");
     }
 
+    #[test]
     fn the_open_chat_is_drawn_once_and_only_where_the_list_would_show_it() {
         isolated_ui_test(|| {
             use crate::interaction_tests::element_texts;
@@ -786,7 +798,7 @@ impl Hermes {
         if self.agents_menu && stock && !self.connections.stock_profiles.is_empty() {
             let mut menu = column![].spacing(1);
             for profile in &self.connections.stock_profiles {
-                let selected = profile.name == agent;
+                let selected = is_selected_agent(&profile.name, &agent);
                 let name = profile.name.clone();
                 let detail = profile.model.clone().unwrap_or_else(|| "default model".into());
                 menu = menu.push(button(row![
