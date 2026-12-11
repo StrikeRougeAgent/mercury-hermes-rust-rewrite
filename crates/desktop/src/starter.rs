@@ -254,11 +254,14 @@ pub(super) fn greeting(app: &Hermes) -> Option<Element<'_, Message>> {
     if app.starter.held.is_some() { return held_view(app); }
     let moment = moment(app)?;
     // The check-in is a welcome-screen card. It reads as the app jumping somewhere else when it
-    // covers a chat you just clicked, so an auto-due one waits for the welcome screen (or the
-    // tray); a check-in brought back from the tray shows wherever you are.
+    // covers a chat you just clicked, so an auto-due one waits for the welcome screen; one brought
+    // back from the tray shows wherever the user is.
     if check_in_due(app) && moment != Moment::First && (app.starter.check_in_reopened || !opened_chat(app)) {
         return Some(check_in(app));
     }
+    // An opened chat shows the conversation, not the welcome screen: its greeting replacing the
+    // transcript while the resume is in flight reads as the chat vanishing.
+    if opened_chat(app) { return None; }
     let dark = app.dark;
     let (title, line) = match moment {
         Moment::First => ("Welcome to Hermes", "Assign a task, or pick an idea below."),

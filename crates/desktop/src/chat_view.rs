@@ -28,6 +28,24 @@ fn still_draft(was_draft: bool, empty: bool, running: bool) -> bool {
     was_draft && empty && !running
 }
 
+/// The row a stored page must not take away: the chat this window has open is not in a stored
+/// listing (it is a resume inventory), so its own row, its position in the list and its folder are
+/// carried across the replacement. `None` for no open chat and for a roster chat, which belongs to
+/// its roster list instead.
+fn keep_open_row(
+    current: Option<&SessionSummary>,
+    sessions: &[SessionSummary],
+    workspaces: &std::collections::HashMap<String, String>,
+) -> Option<(SessionSummary, usize, Option<String>)> {
+    let current = current.filter(|current| current.roster_audience.is_none())?;
+    let known = sessions.iter().find(|session| session.id == current.id);
+    Some((
+        known.cloned().unwrap_or_else(|| current.clone()),
+        sessions.iter().position(|session| session.id == current.id).unwrap_or(0),
+        workspaces.get(&current.id).cloned(),
+    ))
+}
+
 /// A workspace group needs a path to name itself after.
 fn has_workspace(path: &str) -> bool {
     !path.trim().is_empty()
@@ -1067,6 +1085,11 @@ impl Hermes {
                     self.chat.audience_available = audience_available;
                     self.chat.scopes_available = scopes_available;
                     let stock = self.chat.connection.as_ref().is_some_and(|conn| conn.is_stock());
+                    // A stored listing is a resume inventory: it leaves out the session this
+                    // connection has open (measured on a live agent: 104 rows, 103 after resuming
+                    // one). Keep the open chat's own row, its position and its folder, or the page
+                    // that follows a click deletes the only way back to the chat on screen.
+                    let kept = keep_open_row(self.current.as_ref(), &self.sessions, &self.chat.remote_workspaces);
                     let search = self.search.trim().to_lowercase();
                     let sessions: Vec<_> = rows["sessions"]
                         .as_array()
@@ -1101,13 +1124,17 @@ impl Hermes {
                             ArchiveFilter::Archived => session.archived,
                             ArchiveFilter::All => true,
                         });
-                        // The open chat keeps its row even when this page, its scope or its archive
-                        // state leaves it out: the sidebar is the only way back to it.
-                        // A roster chat belongs to its roster list, not to the general one.
-                        if let Some(current) = self.current.as_ref().filter(|current| current.roster_audience.is_none())
-                            && !self.sessions.iter().any(|session| session.id == current.id)
+                        // The open chat keeps its row - where it was, in the folder it was in.
+                        if let Some((row, index, workspace)) = kept
+                            && !self.sessions.iter().any(|session| session.id == row.id)
                         {
-                            self.sessions.insert(0, current.clone());
+                            let at = index.min(self.sessions.len());
+                            self.sessions.insert(at, row.clone());
+                            if self.chat.remote_workspaces.get(&row.id).is_none()
+                                && let Some(workspace) = workspace
+                            {
+                                self.chat.remote_workspaces.insert(row.id.clone(), workspace);
+                            }
                         }
                     }
                     // Launch lists before creating, so a window with no chat to reopen gets a new
@@ -1950,5 +1977,37 @@ mod thinking_tests {
             assert!(matches!(&app.history.turns.last().unwrap().entries[..], [Entry::Assistant { .. }]),
                 "reasoning alone still opens the reply it belongs to");
         });
+    }
+}
+
+#[cfg(test)]
+mod kept_row_tests {
+    use super::*;
+
+    fn summary(root: &std::path::Path, id: &str) -> SessionSummary {
+        remote::remote_summary(root, "fixture", &json!({"id": id, "title": id})).unwrap()
+    }
+
+    #[test]
+    fn a_listing_that_omits_the_open_chat_keeps_its_row_place_and_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let rows = vec![summary(root.path(), "a"), summary(root.path(), "b"), summary(root.path(), "open")];
+        let mut workspaces = std::collections::HashMap::new();
+        workspaces.insert("open".to_owned(), "/srv/data".to_owned());
+        let open = summary(root.path(), "open");
+        let (row, index, workspace) = keep_open_row(Some(&open), &rows, &workspaces).unwrap();
+        assert_eq!((row.id.as_str(), index, workspace.as_deref()), ("open", 2, Some("/srv/data")),
+            "the row comes back where it was, in the folder it was in");
+
+        let page = vec![summary(root.path(), "a"), summary(root.path(), "b")];
+        let (row, index, workspace) = keep_open_row(Some(&open), &page, &workspaces).unwrap();
+        assert_eq!((row.id.as_str(), index), ("open", 0));
+        assert_eq!(workspace.as_deref(), Some("/srv/data"));
+
+        assert!(keep_open_row(None, &rows, &workspaces).is_none(), "no open chat, nothing to keep");
+        let mut roster = summary(root.path(), "group");
+        roster.roster_audience = Some(hermes_library::RosterAudience::Group { group_id: "g1".into() });
+        assert!(keep_open_row(Some(&roster), &rows, &workspaces).is_none(),
+            "a roster chat belongs to its roster list, not the general one");
     }
 }

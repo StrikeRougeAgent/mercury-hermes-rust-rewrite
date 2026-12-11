@@ -829,7 +829,17 @@ impl Hermes {
         }
         if portal {
             let width = if fresh { portal_shell::COMPOSER_WIDTH } else { portal_shell::CONVERSATION_WIDTH };
-            if fresh && let Some(greeting) = super::starter::greeting(self) { content = content.push(greeting); }
+            if fresh {
+                match super::starter::greeting(self) {
+                    Some(greeting) => content = content.push(greeting),
+                    // An opened chat whose transcript has not landed yet says so instead of
+                    // drawing the welcome screen over it.
+                    None if self.current.is_some() && !self.fresh_draft && !self.chat.ready =>
+                        content = content.push(container(text("Opening conversation…").size(13)
+                            .color(palette(self.dark).muted)).center_x(Fill)),
+                    None => {}
+                }
+            }
             content = content.push(container(container(self.composer_view()).max_width(width + 32.0)).center_x(Fill));
             if fresh && let Some(ideas) = super::starter::ideas_view(self) { content = content.push(ideas); }
             if fresh { content = content.push(Space::new().height(iced::Length::FillPortion(1))); }
