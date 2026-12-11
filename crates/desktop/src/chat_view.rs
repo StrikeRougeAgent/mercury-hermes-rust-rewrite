@@ -1598,6 +1598,38 @@ mod open_and_attach_tests {
         assert_eq!(params["text"], "Summarize\n@file:one.png");
     }
 
+    fn reasoning_frame(text: &str) -> serde_json::Value {
+        json!({"payload": {"text": text}})
+    }
+
+    #[test]
+    fn reasoning_lands_only_on_the_running_reply() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let turn = hermes_engine::Turn {
+                attachments: vec![], message_times: vec![], prompt: "p".into(), context: String::new(),
+                model: "m".into(), entries: vec![], status: hermes_engine::Status::Running,
+            };
+            app.history.turns.push(turn);
+            app.rendered.push(vec![]);
+
+            app.append_streamed_thinking(&reasoning_frame("planning the answer"));
+            assert_eq!(app.chat.thinking.get(&(0, 0)).map(String::as_str), Some("planning the answer"),
+                "a running reply keeps its reasoning");
+            assert_eq!(app.rendered[0].len(), 1, "the reply gets a slot for the text that follows");
+
+            app.history.turns[0].status = hermes_engine::Status::Complete;
+            app.append_streamed_thinking(&reasoning_frame("too late"));
+            assert_eq!(app.chat.thinking.get(&(0, 0)).map(String::as_str), Some("planning the answer"),
+                "a finished turn takes no more reasoning");
+
+            app.history.turns.clear();
+            app.append_streamed_thinking(&reasoning_frame("nowhere to land"));
+            assert!(app.chat.thinking.get(&(0, 0)).map(String::as_str) == Some("planning the answer"),
+                "a frame with no turn changes nothing");
+        });
+    }
+
     #[test]
     fn renaming_the_open_chat_keeps_its_thinking() {
         isolated_ui_test(|| {
