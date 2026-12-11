@@ -354,6 +354,12 @@ mod tests {
 
             // Eight waiting files and nothing in flight fill the message on their own, too.
             app.draft_files.pending = 0;
+            let second = source.path().join("second.png");
+            fs::write(&second, b"png").unwrap();
+            let out = app.attachment_action(Action::Pasted(second.clone()));
+            assert!(iced_runtime::task::into_stream(out).is_none(), "eight waiting files are a full message");
+            assert_eq!(app.draft_files.pending, 0, "and the paste is not counted");
+            assert!(!second.exists(), "its copy is removed");
             let more = source.path().join("more.txt");
             fs::write(&more, "more").unwrap();
             let out = app.attachment_action(Action::Drop(more.clone()));

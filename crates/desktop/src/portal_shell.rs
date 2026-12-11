@@ -296,6 +296,7 @@ mod sidebar_click_tests {
         });
     }
 
+    #[test]
     fn the_agents_menu_lists_the_host_profiles_only_when_it_is_open_and_has_them() {
         isolated_ui_test(|| {
             use crate::interaction_tests::element_texts;
