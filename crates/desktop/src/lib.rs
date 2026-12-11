@@ -2634,6 +2634,28 @@ mod sidebar_row_tests {
     }
 
     #[test]
+    fn an_opened_chat_says_it_is_opening_instead_of_greeting() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            use crate::interaction_tests::element_texts;
+            let (mut app, _boot) = Hermes::new();
+            let summary = app.library.as_ref().unwrap().create_session(None, Some("Opening")).unwrap();
+            app.current = Some(summary);
+            app.screen = Screen::Chat;
+            app.fresh_draft = false;
+            app.chat.ready = false;
+
+            let shown = element_texts(app.view());
+            assert!(shown.iter().any(|text| text == "Opening conversation…"),
+                "an opened chat that has no transcript yet says so: {shown:?}");
+
+            app.chat.ready = true;
+            let shown = element_texts(app.view());
+            assert!(!shown.iter().any(|text| text == "Opening conversation…"),
+                "a ready chat never says it is opening: {shown:?}");
+        });
+    }
+
+    #[test]
     fn a_fresh_local_draft_hides_only_its_own_row() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Hermes::new();
@@ -2669,6 +2691,22 @@ mod sidebar_row_tests {
             let out = app.update_inner(Message::PasteImageCheck);
             assert!(iced_runtime::task::into_stream(out).is_some(), "the composer's paste reads the clipboard");
             assert!(!app.composer_menu, "the composer's own menu closes for it");
+        });
+    }
+
+    #[test]
+    fn a_menu_paste_falls_back_to_the_clipboard_text_only_for_the_menu() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let epoch = app.run_id;
+
+            // The menu's Paste asks for the text when the clipboard holds no image ...
+            let out = app.update_inner(Message::PastedImage(epoch, true, Ok(None)));
+            assert!(iced_runtime::task::into_stream(out).is_some(), "the menu's paste reads the clipboard text");
+
+            // ... the composer's Ctrl+V does not: there is nothing to insert, so nothing is read.
+            let out = app.update_inner(Message::PastedImage(epoch, false, Ok(None)));
+            assert!(iced_runtime::task::into_stream(out).is_none(), "a composer paste with no image does nothing");
         });
     }
 
