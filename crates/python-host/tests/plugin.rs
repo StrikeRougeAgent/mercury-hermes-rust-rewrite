@@ -356,7 +356,10 @@ fn a_startup_failure_redacts_quoted_credentials() {
 def register(ctx):
     raise RuntimeError(
         'invalid config: {"password": "hunter2 spaced value"} and '
-        "creds {'api_key': 'swordfish spaced value'}"
+        "creds {'api_key': 'swordfish spaced value'}, "
+        "password: correct horse battery, "
+        "api_key is tok3nvalue, "
+        'escaped {"password": "a\\"b c"}'
     )
 "#).unwrap();
     let mut host = Host::spawn(fixture_command(&dir, &plugin));
@@ -364,8 +367,8 @@ def register(ctx):
     let message = reply["error"]["message"].as_str().unwrap_or_else(|| panic!("{reply}"));
     assert!(message.contains("<redacted>"), "{message}");
     assert!(message.contains("password="), "the key still names what failed: {message}");
-    for value in ["hunter2", "swordfish", "spaced"] {
-        assert!(!message.contains(value), "a quoted value does not reach the client: {message}");
+    for value in ["hunter2", "swordfish", "spaced", "correct", "horse", "battery", "tok3nvalue", "b c"] {
+        assert!(!message.contains(value), "no part of a value reaches the client: {message}");
     }
     host.expect_exit();
 }

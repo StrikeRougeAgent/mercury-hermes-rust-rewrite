@@ -192,13 +192,15 @@ _SECRET_PATTERNS = (
     re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{8,}"),
     re.compile(r"\bAKIA[0-9A-Z]{12,}"),
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._-]{8,}"),
-    # A key may be quoted ("password":) or bare (password=), and its value may be a quoted string
-    # that contains spaces, so both sides take an optional quote and the value keeps its spaces.
+    # A key may be quoted ("password":) or bare (password=), the separator may be prose ("password
+    # is"), and the value may be a quoted string with escapes or a bare run that keeps its spaces:
+    # masking only up to the first space would leave the rest of the value in the reply.
     re.compile(
         r"(?i)\b(?P<label>api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|"
         r"client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
-        r"token|secret|password|passwd|pwd|authorization)\b[\"']?\s*[:=]\s*"
-        r"(?:\"[^\"]*\"|'[^']*'|[^\s,;}\]]+)"
+        r"token|secret|password|passwd|pwd|authorization)\b"
+        r"(?:[\"']?\s*[:=]\s*|\s+(?:is|was|equals|set\s+to)\s+)"
+        r"(?:\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'|[^\n\r,;}\]]+)"
     ),
     re.compile(r"\b[0-9a-fA-F]{32,}\b"),
     re.compile(r"\b[A-Za-z0-9+/_=-]{40,}\b"),
