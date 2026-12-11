@@ -306,10 +306,37 @@ hello world");
     }
 
     #[test]
+    fn a_fenced_body_that_is_not_json_keeps_its_first_character() {
+        let raw = "<untrusted_tool_result source=\"x\">hello there</untrusted_tool_result>";
+        assert_eq!(readable(raw), "hello there", "the tag is removed exactly");
+    }
+
+    #[test]
+    fn text_fields_are_one_per_line_and_keep_their_own_paragraphs() {
+        // serde keeps object keys ordered, so the fixture orders them the way a payload reads.
+        assert_eq!(readable(r#"{"message":"first","output":"second"}"#), "first\nsecond",
+            "a text field is its own line, with one break between fields");
+        let mixed = readable(r#"{"output":"first","note":"tail"}"#);
+        assert!(mixed.contains("first") && mixed.contains("note: tail"),
+            "a body field and a named field share the output: {mixed:?}");
+    }
+
+    #[test]
+    fn a_nested_field_is_indented_under_its_parent() {
+        assert_eq!(readable(r#"{"outer":{"inner":"value"}}"#), "outer:\n  inner: value");
+    }
+
+    #[test]
+    fn rows_of_an_array_are_separated_by_a_blank_line() {
+        assert_eq!(readable(r#"["first","second"]"#), "first\n\nsecond");
+    }
+
+    #[test]
     fn a_command_payload_shows_its_output_field() {
         let raw = r#"{"exit_code":0,"output":"drwxr-xr-x 3 deploy"}"#;
         let shown = readable(raw);
         assert!(shown.contains("drwxr-xr-x 3 deploy"), "{shown}");
         assert!(shown.contains("exit_code: 0"), "scalars stay visible: {shown}");
+        assert!(!shown.contains("output:"), "the output field is the body, not a named value: {shown}");
     }
 }

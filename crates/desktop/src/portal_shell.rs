@@ -264,6 +264,34 @@ mod sidebar_click_tests {
     /// A listing that arrives without the open chat must not take the row away: the sidebar is the
     /// only way back to the chat the window shows.
     #[test]
+    fn the_open_chat_is_drawn_once_and_only_where_the_list_would_show_it() {
+        isolated_ui_test(|| {
+            use crate::interaction_tests::element_texts;
+            let (mut app, route) = remote_app();
+            let a = chat(&app, &route, "chat-a", "Chat A");
+            app.sessions = vec![a.clone()];
+            app.open_gateway_chat(a.clone());
+            app.screen = Screen::Chat;
+            let rows = element_texts(app.portal_sidebar()).into_iter().filter(|text| text == "Chat A").count();
+            assert_eq!(rows, 1, "a listed open chat is drawn once, not twice");
+
+            // A listing that omits the open chat is the case the fallback exists for; a search that
+            // is not empty still decides what the sidebar lists.
+            app.sessions = vec![];
+            app.search = "nothing matches this".into();
+            let shown = element_texts(app.portal_sidebar());
+            assert!(!shown.iter().any(|text| text == "Chat A"), "a search decides the list: {shown:?}");
+
+            app.search = String::new();
+            let shown = element_texts(app.portal_sidebar());
+            assert!(shown.iter().any(|text| text == "Chat A"), "the open chat is drawn when the search clears: {shown:?}");
+
+            app.archive_filter = ArchiveFilter::Archived;
+            let shown = element_texts(app.portal_sidebar());
+            assert!(!shown.iter().any(|text| text == "Chat A"), "the archived view keeps an unarchived chat out: {shown:?}");
+        });
+    }
+
     fn a_fresh_local_draft_is_not_drawn_when_the_listing_omits_it() {
         isolated_ui_test(|| {
             let (mut app, _boot) = crate::Hermes::new();

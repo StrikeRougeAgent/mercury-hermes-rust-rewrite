@@ -299,6 +299,38 @@ mod tests {
     }
 
     #[test]
+    fn a_pasted_image_counts_while_it_loads() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let _chat = open_chat(&mut app, "Paste counts");
+            let source = tempfile::tempdir().unwrap();
+            let path = source.path().join("paste.png");
+            fs::write(&path, b"png").unwrap();
+
+            let out = app.attachment_action(Action::Pasted(path.clone()));
+            assert!(iced_runtime::task::into_stream(out).is_some(), "a paste in the chat starts a capture");
+            assert_eq!(app.draft_files.pending, 1, "the capture is counted while it loads");
+        });
+    }
+
+    #[test]
+    fn a_paste_outside_the_chat_screen_is_dropped_with_its_copy() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let _chat = open_chat(&mut app, "Paste elsewhere");
+            app.screen = crate::Screen::Workspaces;
+            let source = tempfile::tempdir().unwrap();
+            let path = source.path().join("paste.png");
+            fs::write(&path, b"png").unwrap();
+
+            let out = app.attachment_action(Action::Pasted(path.clone()));
+            assert!(iced_runtime::task::into_stream(out).is_none(), "an attachment belongs to the chat screen");
+            assert!(!path.exists(), "and its copy is removed");
+            assert_eq!(app.draft_files.pending, 0);
+        });
+    }
+
+    #[test]
     fn a_paste_while_archiving_is_dropped_and_its_copy_removed() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Hermes::new();

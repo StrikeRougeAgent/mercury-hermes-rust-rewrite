@@ -2634,6 +2634,21 @@ mod sidebar_row_tests {
     }
 
     #[test]
+    fn a_fresh_local_draft_hides_only_its_own_row() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let draft = app.library.as_ref().unwrap().create_session(None, Some("Draft")).unwrap();
+            let other = app.library.as_ref().unwrap().create_session(None, Some("Other")).unwrap();
+            app.current = Some(draft.clone());
+            app.fresh_draft = true;
+            assert!(!app.visible_session(&draft), "the open draft's own row is hidden");
+            assert!(app.visible_session(&other), "another chat's row is never hidden");
+            app.fresh_draft = false;
+            assert!(app.visible_session(&draft), "a chat that is not a draft keeps its row");
+        });
+    }
+
+    #[test]
     fn a_paste_aimed_at_another_input_does_not_read_the_clipboard() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Hermes::new();
