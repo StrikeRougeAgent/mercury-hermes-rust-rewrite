@@ -558,7 +558,11 @@ impl Connection {
                     input.remove("project_id");
                 }
             }
-            "prompt.submit" | "session.title" | "session.interrupt" | "file.attach" | "approval.respond" => {
+            // An upload is scoped to the socket's subscription, so it must name the *live* session:
+            // resuming a stored chat can hand back a different id (`attach_session` saves it), and
+            // the gateway refuses an upload addressed to the stored one.
+            "prompt.submit" | "session.title" | "session.interrupt" | "file.attach" | "approval.respond"
+                | "image.attach_bytes" => {
                 let stored = params["session_id"].as_str().ok_or("Missing stored session ID")?;
                 let runtime = match self.stock_runtime(stored, true) {
                     Some(runtime) => runtime,

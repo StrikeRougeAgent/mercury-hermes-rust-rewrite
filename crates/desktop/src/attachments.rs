@@ -103,8 +103,25 @@ pub(super) fn clipboard_image() -> Result<Option<PathBuf>, String> {
     let buffer = image::RgbaImage::from_raw(image.width as u32, image.height as u32, image.bytes.into_owned())
         .ok_or("The clipboard image is malformed")?;
     let path = std::env::temp_dir().join(format!("hermes-paste-{}.png", uuid::Uuid::new_v4()));
-    buffer.save(&path).map_err(|error| format!("Could not save the pasted image: {error}"))?;
+    write_private_png(&buffer, &path)?;
     Ok(Some(path))
+}
+
+/// The clipboard image goes to the system temporary directory, which a shared `/tmp` lets other
+/// local users list; a UUID hides the name from guessing but not from a listing, so the file itself
+/// is created owner-only. On Windows the per-user temporary directory is already private.
+fn write_private_png(buffer: &image::RgbaImage, path: &std::path::Path) -> Result<(), String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path).map_err(|error| format!("Could not save the pasted image: {error}"))?;
+    let mut writer = std::io::BufWriter::new(file);
+    buffer.write_to(&mut writer, image::ImageFormat::Png)
+        .map_err(|error| format!("Could not save the pasted image: {error}"))
 }
 
 pub(super) fn choose() -> Result<Option<PathBuf>, String> {
@@ -334,7 +351,33 @@ mod tests {
             assert!(iced_runtime::task::into_stream(out).is_none(), "a full message takes no more files");
             assert!(!paste.exists(), "and the paste's copy is removed");
             assert_eq!(app.draft_files.pending, 1, "nothing new is counted");
+
+            // Eight waiting files and nothing in flight fill the message on their own, too.
+            app.draft_files.pending = 0;
+            let more = source.path().join("more.txt");
+            fs::write(&more, "more").unwrap();
+            let out = app.attachment_action(Action::Drop(more.clone()));
+            assert!(iced_runtime::task::into_stream(out).is_none(), "eight waiting files are a full message");
+            assert_eq!(app.draft_files.files.len(), 8, "and nothing is added");
         });
+    }
+
+    #[test]
+    fn a_pasted_image_is_written_owner_only_and_never_over_another_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("paste.png");
+        let buffer = image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 4]));
+        write_private_png(&buffer, &path).unwrap();
+
+        let written = fs::read(&path).unwrap();
+        assert!(written.starts_with(&[0x89, b'P', b'N', b'G']), "a PNG is written, not a placeholder");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "a shared temporary directory lists the name, so only the owner may read it");
+        }
+        assert!(write_private_png(&buffer, &path).is_err(), "an existing file is never overwritten");
     }
 
     #[test]

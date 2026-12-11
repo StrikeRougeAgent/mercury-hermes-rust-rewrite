@@ -1196,3 +1196,17 @@ async fn attaching_a_stock_session_reaches_the_gateway_instead_of_answering_noth
     let local = Connection::new(root.path().to_owned(), Route::Local, Config::default());
     assert!(local.attach_session("saved").await.is_ok(), "a local chat needs no attach");
 }
+
+#[tokio::test]
+async fn an_upload_is_addressed_to_the_live_session_of_a_stock_chat() {
+    let root = tempfile::tempdir().unwrap();
+    let stock = Connection::new(root.path().to_owned(), Route::Remote {
+        profile: None, origin: "http://127.0.0.1:1".into(), stock_base: Some("http://127.0.0.1:1".into()),
+        token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
+    }, Config::default());
+    stock.remember_stock_session("stored", &json!({"session_id":"live"})).unwrap();
+    let mut upload = json!({"session_id":"stored","data":"AA==","mime":"image/png"});
+    stock.prepare_stock_request_for("image.attach_bytes", &mut upload, false).await.unwrap();
+    assert_eq!(upload["session_id"], "live", "the upload names the live session, not the stored one: {upload}");
+    assert_eq!(upload["mime"], "image/png", "and keeps what it stages: {upload}");
+}

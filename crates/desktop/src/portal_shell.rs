@@ -302,10 +302,11 @@ mod sidebar_click_tests {
             let (mut app, _boot) = remote_app();
             app.connections.config.mode = connections::Mode::Cloud;
             app.connections.stock_profiles = vec![crate::remote::StockProfile { name: "worker".into(), model: None }];
-            app.agents_menu = true;
             app.screen = Screen::Chat;
-            let shown = element_texts(app.portal_sidebar());
-            assert!(shown.iter().any(|text| text == "worker"), "the menu lists the host's agent: {shown:?}");
+            let closed = element_texts(app.portal_sidebar()).iter().filter(|text| *text == "worker").count();
+            app.agents_menu = true;
+            let open = element_texts(app.portal_sidebar()).iter().filter(|text| *text == "worker").count();
+            assert_eq!(open, closed + 1, "an open menu adds the host's agent row to the sidebar");
 
             app.connections.stock_profiles.clear();
             let shown = element_texts(app.portal_sidebar());
