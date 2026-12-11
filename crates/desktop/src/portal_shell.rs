@@ -660,8 +660,14 @@ impl Hermes {
         // filter, a row the host renamed or dropped), and it is the only way back to the chat the
         // window is showing - so the row is drawn from the open chat, not only from the listing.
         if self.screen == Screen::Chat
-            && let Some(current) = self.current.as_ref().filter(|current| current.roster_audience.is_none()
-                && !visible.iter().any(|known| known.id == current.id))
+            && self.search.trim().is_empty()
+            && let Some(current) = self.current.as_ref()
+                .filter(|current| current.roster_audience.is_none() && !visible.iter().any(|known| known.id == current.id))
+                .filter(|current| match self.archive_filter {
+                    ArchiveFilter::Active => !current.archived,
+                    ArchiveFilter::Archived => current.archived,
+                    ArchiveFilter::All => true,
+                })
         {
             visible.insert(0, current);
         }

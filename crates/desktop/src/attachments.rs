@@ -14,6 +14,8 @@ pub(super) enum Action {
     Choose,
     Selected(String, u64, Result<Option<PathBuf>, String>),
     Drop(PathBuf),
+    /// A clipboard image: `Drop` plus removing the temporary copy the paste wrote.
+    Pasted(PathBuf),
     Captured(String, u64, Result<Attachment, String>),
     Remove(usize),
 }
@@ -90,6 +92,10 @@ impl DraftFiles {
 
 /// The clipboard's image, written to a PNG the attachment pipeline captures like a picked file.
 /// `Ok(None)` when the clipboard holds no image (the composer then pastes its text).
+///
+/// An unusable clipboard (no display, a Wayland session without the data-control protocol) answers
+/// `Ok(None)` too, on purpose: Ctrl+V must not raise a banner where the text editor's own paste is
+/// still the right answer, and the editor pastes text without this function.
 pub(super) fn clipboard_image() -> Result<Option<PathBuf>, String> {
     let Ok(mut clipboard) = arboard::Clipboard::new() else { return Ok(None) };
     let Ok(image) = clipboard.get_image() else { return Ok(None) };
@@ -160,6 +166,26 @@ impl super::Hermes {
                     async move {
                         tokio::task::spawn_blocking(move || {
                             Attachment::capture(&directory, &path).map_err(|e| format!("{e:#}"))
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r)
+                    },
+                    move |result| Message::Attachment(Action::Captured(id.clone(), epoch, result)),
+                );
+            }
+            Action::Pasted(path) => {
+                if self.screen != super::Screen::Chat {
+                    let _ = std::fs::remove_file(path);
+                    return Task::none();
+                }
+                self.draft_files.pending += 1;
+                return Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            let captured = Attachment::capture(&directory, &path).map_err(|e| format!("{e:#}"));
+                            let _ = std::fs::remove_file(&path);
+                            captured
                         })
                         .await
                         .map_err(|e| e.to_string())

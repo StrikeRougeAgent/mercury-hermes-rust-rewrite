@@ -1532,7 +1532,7 @@ impl Hermes {
             Message::ComposerPaste => return self.paste_clipboard(true),
             Message::PasteImageCheck => return self.paste_clipboard(false),
             Message::PastedImage(epoch, _, Ok(Some(path))) if epoch == self.run_id => {
-                return self.attachment_action(attachments::Action::Drop(path));
+                return self.attachment_action(attachments::Action::Pasted(path));
             }
             Message::PastedImage(epoch, true, Ok(None)) if epoch == self.run_id => {
                 // No image on the clipboard: the menu's Paste inserts its text.

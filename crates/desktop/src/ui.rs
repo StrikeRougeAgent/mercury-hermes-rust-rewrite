@@ -1000,7 +1000,7 @@ impl Hermes {
                         let state = if failed && *approved { "Failed" } else if *approved { "" } else if imported { "Historical record" } else { "Denied / not run" };
                         let mut header = row![icon("chevron-right", 11, p.muted), icon(if *approved { "check" } else { "close" }, 11, p.muted),
                             text(tool_label(name)).size(11).color(p.muted), text(state).size(10).color(p.muted), Space::new().width(Fill),
-                            button(icon("copy", 11, p.muted)).on_press(Message::Copy(result.clone())).padding(2).style(quiet_button)].spacing(5).align_y(Alignment::Center);
+                            button(icon("copy", 11, p.muted)).on_press(Message::Copy(super::tool_summary::readable(result))).padding(2).style(quiet_button)].spacing(5).align_y(Alignment::Center);
                         if *approved && !failed {
                             if let Some(session_id) = agent_pty_session_id(turn, id, name, result) {
                                 header = header.push(button(text("Open terminal").size(10)).on_press(Message::OpenAgentTerminal(session_id)).padding([3, 7]).style(quiet_button));

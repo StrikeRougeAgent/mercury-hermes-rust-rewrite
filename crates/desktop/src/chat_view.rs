@@ -960,7 +960,9 @@ impl Hermes {
         };
         if !matches!(turn.entries.last(), Some(Entry::Assistant { calls, .. }) if calls.is_empty()) {
             turn.entries.push(Entry::Assistant { continuation: None, text: String::new(), calls: vec![] });
-            if let Some(items) = self.rendered.last_mut() { items.push(None); }
+            // The text that follows streams into this slot: an empty slot, not an absent one, or the
+            // reply never renders.
+            if let Some(items) = self.rendered.last_mut() { items.push(Some(markdown::Content::parse(""))); }
         }
         let entry = turn.entries.len() - 1;
         self.chat.thinking.entry((index, entry)).or_default().push_str(delta);
@@ -1124,8 +1126,16 @@ impl Hermes {
                             ArchiveFilter::Archived => session.archived,
                             ArchiveFilter::All => true,
                         });
-                        // The open chat keeps its row - where it was, in the folder it was in.
+                        // The open chat keeps its row - where it was, in the folder it was in - but
+                        // only where the list would show it: a search and the archive view still
+                        // decide what the sidebar lists.
                         if let Some((row, index, workspace)) = kept
+                            && search.is_empty()
+                            && match self.archive_filter {
+                                ArchiveFilter::Active => !row.archived,
+                                ArchiveFilter::Archived => row.archived,
+                                ArchiveFilter::All => true,
+                            }
                             && !self.sessions.iter().any(|session| session.id == row.id)
                         {
                             let at = index.min(self.sessions.len());

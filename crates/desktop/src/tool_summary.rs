@@ -198,7 +198,7 @@ pub(super) fn readable(result: &str) -> String {
         }
         None => trimmed,
     };
-    let json = match body.find('{').or_else(|| body.find('[')) {
+    let json = match [body.find('{'), body.find('[')].into_iter().flatten().min() {
         Some(start) if body[..start].lines().all(|line| !line.trim_start().starts_with("<")) => &body[start..],
         _ => return body.to_owned(),
     };
@@ -283,6 +283,15 @@ hello world"), "exit 0
 hello world");
         let prose = "the file has {a brace} in it";
         assert_eq!(readable(prose), prose, "text that is not JSON keeps its own bytes");
+    }
+
+    #[test]
+    fn a_results_page_that_is_a_top_level_array_still_reads_as_text() {
+        let raw = r#"[{"url":"https://example.test/a","title":"First row","content":"first body"},
+                     {"url":"https://example.test/b","title":"Second row","content":"second body"}]"#;
+        let shown = readable(raw);
+        assert!(shown.contains("First row") && shown.contains("second body"), "{shown}");
+        assert!(!shown.contains("\"url\""), "the envelope is unwrapped: {shown}");
     }
 
     #[test]

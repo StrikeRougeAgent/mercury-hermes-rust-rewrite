@@ -590,7 +590,8 @@ impl Connection {
                     "approval.respond" =>
                         input.retain(|key, _| matches!(key.as_str(), "session_id" | "request_id" | "choice" | "all" | "reason")),
                     // A Stop is fenced by the canonical generation; the polling contract takes none.
-                    "session.interrupt" if !legacy => {}
+                    "session.interrupt" if !legacy =>
+                        input.retain(|key, _| matches!(key.as_str(), "session_id" | "execution_generation")),
                     _ => { input.remove("execution_generation"); }
                 }
             }
