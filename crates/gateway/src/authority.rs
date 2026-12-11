@@ -910,6 +910,9 @@ impl Shared {
         turn: &hermes_engine::Turn,
         before_publish: impl FnOnce() -> Result<()>,
     ) -> Result<bool> {
+        // Read the workspace before taking the view: `info`/`snapshot` hold settings
+        // while waiting for view, so a publish must never take them the other way round.
+        let workspace = lock(&session.settings).cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned());
         let mut view = lock(&session.view);
         let owns_route = view.authority.allows_background();
         let producer = EffectActor::producer(source);
@@ -948,7 +951,7 @@ impl Shared {
             committed_ns: None, python_selection: None, python_delivery: None,
             capture: None, memory_retention: None, ordinary_chat: false, legacy_turn_hint: None, group: None, member_turn: None, verified_login: None, governed_memory: None,
             actor: Some(producer),
-            workspace: lock(&session.settings).cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned()),
+            workspace,
         });
         authority.persist(&session.writer, Some(&history))?;
         engine.accept_committed_history(history.clone());
@@ -1000,9 +1003,10 @@ impl Shared {
         }
         let sid = summary.id.clone();
         let config = lock(&session.config).clone();
-        let (options, accepts_profile_memory) = {
+        let (options, accepts_profile_memory, workspace) = {
             let settings = lock(&session.settings);
-            (settings.generation_options.clone(), settings.accepts_profile_memory())
+            (settings.generation_options.clone(), settings.accepts_profile_memory(),
+             settings.cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned()))
         };
         let (member_turn, verified_login) = match &origin {
             AdmissionOrigin::Chat { login, .. } => (None, login.clone()),
@@ -1074,7 +1078,7 @@ impl Shared {
             verified_login,
             governed_memory,
             actor: Some(actor),
-            workspace: lock(&session.settings).cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned()),
+            workspace,
         };
         let started = {
             let _admissions = lock(&self.admissions);
@@ -1928,6 +1932,41 @@ mod publication_tests {
         assert_eq!(lock(&session.view).history.turns.len(), 1);
         let mut changed = turn; changed.prompt = "different".into();
         assert!(gateway.shared.try_publish_background_turn(&session, "run-1", &changed, || Ok(())).is_err());
+        drop(session);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn publishing_a_routine_result_never_waits_for_settings_under_the_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+        let chat = gateway.shared.library.create_session(None, None).unwrap();
+        let session = gateway.shared.session(&chat.id).await.unwrap();
+        let turn = hermes_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "scheduled".into(), model: "fixture".into(), entries: vec![hermes_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }], status: hermes_engine::Status::Complete };
+        // A session read holds settings while waiting for view, so publication must not
+        // need settings after it has taken view.
+        let settings = lock(&session.settings);
+        let shared = gateway.shared.clone();
+        let live = session.clone();
+        let (sent, wait) = std::sync::mpsc::channel();
+        let (begun, running) = std::sync::mpsc::channel();
+        let publish = std::thread::spawn(move || {
+            let _ = begun.send(());
+            let result = shared.try_publish_background_turn(&live, "run-1", &turn, || Ok(()));
+            let _ = sent.send(result.is_ok());
+        });
+        running.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // While publication waits for settings it must not hold the view: a session read
+        // that already has settings would then block here and never release them.
+        let view_is_free = session.view.try_lock().is_ok();
+        drop(settings);
+        let published = wait.recv_timeout(std::time::Duration::from_secs(5));
+        publish.join().unwrap();
+        assert!(view_is_free, "publication held the view while waiting for the settings lock");
+        assert_eq!(published, Ok(true));
+        assert_eq!(lock(&session.view).history.turns.len(), 1);
         drop(session);
         gateway.shutdown().await.unwrap();
     }
