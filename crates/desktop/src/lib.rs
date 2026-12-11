@@ -1530,13 +1530,25 @@ impl Hermes {
             // The menu's Paste falls back to text; the Ctrl+V listener does not, because the text
             // editor already pasted the text itself and a second paste would duplicate it.
             Message::ComposerPaste => return self.paste_clipboard(true),
-            Message::PasteImageCheck => return self.paste_clipboard(false),
+            Message::PasteImageCheck => {
+                // The composer is the only input that takes an image. iced 0.14 exposes no query for
+                // the focused widget, so the guard reads the inputs that can sit in front of it: the
+                // sidebar's search and the rename field keep Ctrl+V as the text editor's paste.
+                if self.screen != Screen::Chat || self.chat_search || self.rename.is_some() {
+                    return Task::none();
+                }
+                return self.paste_clipboard(false);
+            }
             Message::PastedImage(epoch, _, Ok(Some(path))) if epoch == self.run_id => {
                 return self.attachment_action(attachments::Action::Pasted(path));
             }
             Message::PastedImage(epoch, true, Ok(None)) if epoch == self.run_id => {
                 // No image on the clipboard: the menu's Paste inserts its text.
                 return iced::clipboard::read().map(move |contents| Message::PasteIntoComposer(epoch, contents));
+            }
+            Message::PastedImage(.., Ok(Some(path))) => {
+                // The chat moved on before the clipboard came back: drop the copy it wrote.
+                let _ = std::fs::remove_file(path);
             }
             Message::PastedImage(..) => {}
             Message::PasteIntoComposer(epoch, Some(contents)) if epoch == self.run_id => {
@@ -2619,6 +2631,43 @@ mod sidebar_row_tests {
             "a remote chat exists on the host, so opening it never hides its row");
         assert!(!hides_as_draft(true, false, false), "another chat's row is never hidden");
         assert!(!hides_as_draft(false, false, true), "no draft, no hiding");
+    }
+
+    #[test]
+    fn a_paste_aimed_at_another_input_does_not_read_the_clipboard() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            app.screen = Screen::Chat;
+            app.composer_menu = true;
+
+            app.chat_search = true;
+            let out = app.update_inner(Message::PasteImageCheck);
+            assert!(iced_runtime::task::into_stream(out).is_none(), "the sidebar's search keeps the paste");
+            assert!(app.composer_menu, "and leaves the composer's menu alone");
+
+            app.chat_search = false;
+            app.rename = Some("Renaming".into());
+            let out = app.update_inner(Message::PasteImageCheck);
+            assert!(iced_runtime::task::into_stream(out).is_none(), "a rename keeps the paste");
+
+            app.rename = None;
+            let out = app.update_inner(Message::PasteImageCheck);
+            assert!(iced_runtime::task::into_stream(out).is_some(), "the composer's paste reads the clipboard");
+            assert!(!app.composer_menu, "the composer's own menu closes for it");
+        });
+    }
+
+    #[test]
+    fn a_paste_that_missed_its_chat_removes_its_copy() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let source = tempfile::tempdir().unwrap();
+            let path = source.path().join("paste.png");
+            std::fs::write(&path, b"png").unwrap();
+            let stale = app.run_id.wrapping_add(1);
+            let _ = app.update_inner(Message::PastedImage(stale, true, Ok(Some(path.clone()))));
+            assert!(!path.exists(), "the copy leaves with the chat it was pasted into");
+        });
     }
 
     #[test]

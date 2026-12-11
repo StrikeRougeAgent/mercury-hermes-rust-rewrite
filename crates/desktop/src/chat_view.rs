@@ -464,7 +464,6 @@ impl Hermes {
             .or_else(|| self.library.as_ref()?.session(id).ok())
     }
     pub fn open_gateway_chat(&mut self, summary: SessionSummary) {
-        self.chat.thinking.clear();
         if self.draft_files.pending > 0 && self.current.as_ref().is_some_and(|current| current.id != summary.id) {
             self.note("Wait for the attachment to finish before opening another chat.");
             return;
@@ -542,6 +541,7 @@ impl Hermes {
         self.subagents.clear();
         self.session = None;
         self.history = History::default();
+        self.chat.thinking.clear();
         self.rebuild_markdown();
         self.session_menu = None;
         self.message_menu = None;
@@ -882,10 +882,11 @@ impl Hermes {
                     // `image.attach_bytes` is scoped to the socket's subscription, which a reconnect
                     // drops; `prompt.submit` repairs itself, an upload did not.
                     conn.attach_session(&sid).await?;
-                    let mut refs = Vec::with_capacity(files.len());
+                    let canonical = conn.is_stock();
+                    let mut staged = Vec::with_capacity(files.len());
                     for file in files {
                         let bytes = file.data(&directory).map_err(|e| format!("Could not stage {}: {e}", file.name))?;
-                        if conn.is_stock() {
+                        if canonical {
                             // A canonical gateway stages an uploaded image server-side and takes the
                             // handout path on the admission; it reads no other file kind from a client.
                             if !file.media_type.starts_with("image/") {
@@ -895,14 +896,17 @@ impl Hermes {
                                 "content_base64":STANDARD.encode(bytes), "filename":file.name})).await?;
                             let path = upload["path"].as_str().filter(|path| !path.is_empty())
                                 .ok_or("The gateway returned no staged image path")?;
-                            refs.push(json!({"path":path, "mime":upload["mime"].as_str().unwrap_or(&file.media_type)}));
+                            staged.push(json!({"path":path, "mime":upload["mime"].as_str().unwrap_or(&file.media_type)}));
                         } else {
+                            // A polling gateway's contract declares no `attachments` key: the array
+                            // would be dropped by the rewrite and the prompt would arrive without the
+                            // image, so its staged reference goes into the prompt text.
                             let upload = conn.request("file.attach", json!({"session_id":params["session_id"],
                                 "name":file.name, "data_url":format!("data:{};base64,{}", file.media_type, STANDARD.encode(bytes))})).await?;
-                            refs.push(upload.get("attachment").cloned().ok_or("Gateway returned no staged attachment reference")?);
+                            append_polled_attachment(&mut params, &upload)?;
                         }
                     }
-                    params["attachments"] = Value::Array(refs);
+                    if !staged.is_empty() { params["attachments"] = Value::Array(staged); }
                 }
                 if local { conn.submit_selected(&sid, params, &provider, &options, selection, explicit, text_only_endpoint.as_deref()).await }
                 else {
@@ -1564,6 +1568,53 @@ mod thinking_tests {
                 "a non-streaming provider's block is the same fold");
             assert!(matches!(&app.history.turns.last().unwrap().entries[..], [Entry::Assistant { .. }]),
                 "reasoning alone still opens the reply it belongs to");
+        });
+    }
+}
+
+/// A polling gateway stages an attachment with `file.attach` and hands back a `@file:` mention the
+/// prompt carries; it declares no `attachments` array for the rewrite to forward.
+fn append_polled_attachment(params: &mut Value, upload: &Value) -> Result<(), String> {
+    let reference = upload["ref_text"].as_str().filter(|reference| !reference.is_empty())
+        .ok_or("Gateway returned no staged attachment reference")?;
+    let text = params["text"].as_str().unwrap_or_default();
+    params["text"] = json!(format!("{text}\n{reference}"));
+    Ok(())
+}
+
+#[cfg(test)]
+mod open_and_attach_tests {
+    use super::*;
+    use crate::interaction_tests::isolated_ui_test;
+
+    #[test]
+    fn a_polled_attachment_lands_in_the_prompt_text() {
+        let mut params = json!({"text":"Summarize"});
+        assert!(append_polled_attachment(&mut params, &json!({"ref_text":""})).is_err(),
+            "a staged reference is required");
+        assert!(append_polled_attachment(&mut params, &json!({})).is_err());
+        assert_eq!(params["text"], "Summarize", "a refusal leaves the prompt alone");
+        append_polled_attachment(&mut params, &json!({"ref_text":"@file:one.png"})).unwrap();
+        assert_eq!(params["text"], "Summarize\n@file:one.png");
+    }
+
+    #[test]
+    fn renaming_the_open_chat_keeps_its_thinking() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let chat = app.library.as_ref().unwrap().create_session(None, Some("First")).unwrap();
+            app.open_gateway_chat(chat.clone());
+            app.chat.ready = true;
+            app.chat.thinking.insert((0, 0), "pondering the first turn".into());
+
+            // A rename re-opens the chat already on screen: nothing about it changes.
+            app.open_gateway_chat(chat.clone());
+            assert_eq!(app.chat.thinking.get(&(0, 0)).map(String::as_str), Some("pondering the first turn"),
+                "the open chat's thinking survives a rename");
+
+            let other = app.library.as_ref().unwrap().create_session(None, Some("Second")).unwrap();
+            app.open_gateway_chat(other);
+            assert!(app.chat.thinking.is_empty(), "another chat starts without the last one's thinking");
         });
     }
 }

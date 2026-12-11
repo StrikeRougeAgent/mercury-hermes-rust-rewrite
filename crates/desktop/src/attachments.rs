@@ -120,9 +120,11 @@ impl super::Hermes {
         let id = chat.id.clone();
         let directory = chat.directory.clone();
         let epoch = self.run_id;
-        if matches!(action, Action::Choose | Action::Drop(_))
+        if matches!(action, Action::Choose | Action::Drop(_) | Action::Pasted(_))
             && self.draft_files.archiving(&id, epoch)
         {
+            // A paste's copy is ours to remove: nothing will capture it now.
+            if let Action::Pasted(path) = &action { let _ = std::fs::remove_file(path); }
             self.note("Wait for this chat to finish archiving before adding an attachment.");
             return Task::none();
         }
@@ -177,6 +179,11 @@ impl super::Hermes {
             Action::Pasted(path) => {
                 if self.screen != super::Screen::Chat {
                     let _ = std::fs::remove_file(path);
+                    return Task::none();
+                }
+                if self.draft_files.files.len() + self.draft_files.pending >= 8 {
+                    let _ = std::fs::remove_file(path);
+                    self.error("Attach up to eight files per message");
                     return Task::none();
                 }
                 self.draft_files.pending += 1;
@@ -288,6 +295,23 @@ mod tests {
 
             let next = open_chat(&mut app, "Next chat");
             assert_eq!(app.current.as_ref().unwrap().id, next.id, "the finished capture cannot stall the next chat");
+        });
+    }
+
+    #[test]
+    fn a_paste_while_archiving_is_dropped_and_its_copy_removed() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Hermes::new();
+            let chat = open_chat(&mut app, "Paste while archiving");
+            app.draft_files.archive_pending = Some((chat.id.clone(), app.run_id));
+            let source = tempfile::tempdir().unwrap();
+            let path = source.path().join("paste.png");
+            fs::write(&path, b"png").unwrap();
+
+            let out = app.attachment_action(Action::Pasted(path.clone()));
+            assert!(iced_runtime::task::into_stream(out).is_none(), "no capture starts while the chat archives");
+            assert!(!path.exists(), "the paste's copy is removed");
+            assert_eq!(app.draft_files.pending, 0);
         });
     }
 

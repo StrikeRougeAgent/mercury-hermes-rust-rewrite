@@ -264,6 +264,20 @@ mod sidebar_click_tests {
     /// A listing that arrives without the open chat must not take the row away: the sidebar is the
     /// only way back to the chat the window shows.
     #[test]
+    fn a_fresh_local_draft_is_not_drawn_when_the_listing_omits_it() {
+        isolated_ui_test(|| {
+            let (mut app, _boot) = crate::Hermes::new();
+            let draft = app.library.as_ref().unwrap().create_session(None, Some("Draft row")).unwrap();
+            app.open_gateway_chat(draft);
+            app.fresh_draft = true;
+            app.sessions = vec![];
+            app.screen = Screen::Chat;
+            let shown = element_texts(app.portal_sidebar());
+            assert!(!shown.iter().any(|text| text == "Draft row"),
+                "an unsent local draft keeps its row hidden: {shown:?}");
+        });
+    }
+
     fn the_open_chat_is_listed_even_when_the_listing_omits_it() {
         isolated_ui_test(|| {
             let (mut app, route) = remote_app();
@@ -663,6 +677,7 @@ impl Hermes {
             && self.search.trim().is_empty()
             && let Some(current) = self.current.as_ref()
                 .filter(|current| current.roster_audience.is_none() && !visible.iter().any(|known| known.id == current.id))
+                .filter(|current| self.visible_session(current))
                 .filter(|current| match self.archive_filter {
                     ArchiveFilter::Active => !current.archived,
                     ArchiveFilter::Archived => current.archived,
