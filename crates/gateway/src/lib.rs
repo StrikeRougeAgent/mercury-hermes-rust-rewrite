@@ -148,6 +148,7 @@ pub const METHODS: &[&str] = &[
     "session.redirect",
     "clarify.respond",
     "catalog.session.set",
+    "catalog.session.move",
     "catalog.session.move_pin",
     "catalog.session.delete",
     "catalog.bot.delete",
@@ -1867,7 +1868,7 @@ impl Shared {
                 self.interrupt(params, peer, method == "prompt.cancel")
                     .await
             }
-            "catalog.session.set" | "catalog.session.move_pin" | "catalog.session.delete" | "catalog.archive_inactive" | "catalog.bot.delete" => self.catalog_edit(method,params,peer).await,
+            "catalog.session.set" | "catalog.session.move" | "catalog.session.move_pin" | "catalog.session.delete" | "catalog.archive_inactive" | "catalog.bot.delete" => self.catalog_edit(method,params,peer).await,
             "plugins.memory.sync" => self.sync_memory_plugin(peer).await,
             "plugins.memory.archive_search" => self.user_archive_search(params, peer).await,
             #[cfg(feature = "reliquary")]

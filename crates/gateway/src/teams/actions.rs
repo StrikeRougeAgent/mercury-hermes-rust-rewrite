@@ -88,6 +88,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
             (None, Some(archive)) if archive.is_boolean() => on(Session, &["archive_session"]),
             _ => return Err(UnknownAction),
         },
+        "catalog.session.move" => on(Session, &["rename_session"]),
         "catalog.archive_inactive" => on(BulkSessions, &["archive_session"]),
         "session.archive" => on(Session, &["archive_session"]),
         "catalog.session.delete" | "session.delete" => on(Session, &["delete_session"]),

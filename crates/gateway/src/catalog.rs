@@ -9,7 +9,7 @@ impl Shared {
         peer: &Peer,
     ) -> RpcResult {
         let scoped_member = peer.member.is_some()
-            && matches!(method, "catalog.session.set" | "catalog.session.delete");
+            && matches!(method, "catalog.session.set" | "catalog.session.move" | "catalog.session.delete");
         let protected_owner = method == "catalog.session.delete"
             && peer.verified_identity.as_ref().is_some_and(|login| self.auth.is_oauth_owner(login.identity()));
         if !(peer.local_native || scoped_member || protected_owner) {
@@ -142,6 +142,72 @@ impl Shared {
                 self.memory.wake.notify_one();
                 let memory_synced = self.deliver_memory_deletion(&id).await.unwrap_or(false);
                 Ok(json!({"deleted":true,"session_id":id,"memory_synced":memory_synced}))
+            }
+            "catalog.session.move" => {
+                let destination = match params.get("project_id") {
+                    Some(Value::String(project)) if !project.is_empty() => Some(project.clone()),
+                    Some(Value::Null) => None,
+                    Some(_) => return Err(RpcError::invalid("project_id must name a project or be null")),
+                    None => return Err(RpcError::invalid("project_id is required")),
+                };
+                let summary = self.library.session(&id).map_err(RpcError::internal)?;
+                if summary.project_id == destination {
+                    // Already where it was asked to go: no settings, context or memory change.
+                    return Ok(json!({"session":summary,"moved":false,"context_refreshed":false}));
+                }
+                let workspace = match &destination {
+                    Some(project) => Some(
+                        self.library.projects().map_err(RpcError::internal)?
+                            .into_iter().find(|candidate| &candidate.id == project)
+                            .ok_or_else(|| RpcError::new(4004, "not_found", "Project not found"))?
+                            .path,
+                    ),
+                    None => None,
+                };
+                // A chat's captured memory belongs to the project it lives in, so the destination
+                // scope is resolved against the destination before the catalog records the move.
+                let mut moved = summary.clone();
+                moved.project_id = destination.clone();
+                let binding = self.selected_memory_for(&moved).await.binding(&moved).map_err(RpcError::internal)?;
+                let owner = self.clone();
+                let member = peer.member;
+                let from = summary.project_id.clone();
+                let (summary, refreshed) = tokio::task::spawn_blocking(move || -> std::result::Result<(SessionSummary, bool), RpcError> {
+                    owner.member_create_publication(member, destination.as_deref(), || {
+                        // The engine holds this lock for as long as the chat is open, and its
+                        // workspace, tools and pinned prompt are bound at that moment: a chat can
+                        // only move while it is closed.
+                        let (writer, _) = ConversationWriter::open(&summary.directory).map_err(|_| {
+                            RpcError::new(4001, "session_busy", "Close this conversation before moving it to another project")
+                        })?;
+                        let mut saved = Settings::read(&summary.directory).map_err(RpcError::internal)?;
+                        if saved.memory_binding.is_some() {
+                            saved.memory_binding = Some(binding.ok_or_else(|| RpcError::new(
+                                4001, "memory_binding_unavailable", "Project memory is being prepared. Retry moving the conversation.",
+                            ))?);
+                        }
+                        if saved.source != "scheduled" {
+                            // A project supplies the workspace; without one the chat runs in its
+                            // own folder, which it creates on the next open.
+                            if let Some(policy) = &mut saved.shell_policy {
+                                policy.cwd = workspace.clone().unwrap_or_else(|| summary.directory.join("workspace"));
+                            }
+                            saved.cwd = workspace;
+                        }
+                        saved.metadata_revision += 1;
+                        let moved = owner.library.move_session(&id, destination.as_deref()).map_err(RpcError::internal)?;
+                        if let Err(error) = saved.save(&summary.directory) {
+                            // The destination settings never landed, so the chat goes back where it was.
+                            let _ = owner.library.move_session(&id, from.as_deref());
+                            return Err(RpcError::internal(error));
+                        }
+                        // The pinned prompt still names the old workspace's instruction files; the
+                        // next turn reads the destination's.
+                        let refreshed = writer.clear_prompt_snapshots().unwrap_or(false);
+                        Ok((moved, refreshed))
+                    })
+                }).await.map_err(RpcError::internal)??;
+                Ok(json!({"session":summary,"moved":true,"context_refreshed":refreshed}))
             }
             _ => unreachable!(),
         }

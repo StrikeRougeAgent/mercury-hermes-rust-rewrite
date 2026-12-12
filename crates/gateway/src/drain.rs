@@ -21,6 +21,7 @@ pub(super) fn starts_operation(method: &str, action: Option<&str>) -> bool {
         | "cron.chat"
         | "session.create"
         | "catalog.session.set"
+        | "catalog.session.move"
         | "catalog.session.delete"
         | "catalog.archive_inactive"
         | "catalog.bot.delete"

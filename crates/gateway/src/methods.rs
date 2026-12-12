@@ -1147,6 +1147,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn moving_a_chat_between_projects_follows_the_destination_and_refuses_an_open_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let (site, docs) = (dir.path().join("site"), dir.path().join("docs"));
+        fs::create_dir(&site).unwrap();
+        fs::create_dir(&docs).unwrap();
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let gateway = Gateway::start(GatewayConfig::new(dir.path().join("profile"), config)).await.unwrap();
+        let shared = gateway.shared.clone();
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+                let site_id = call("projects.create", json!({"primary_path":site,"name":"Site"})).await.unwrap()["project"]["id"].as_str().unwrap().to_owned();
+        let docs_id = call("projects.create", json!({"primary_path":docs,"name":"Docs"})).await.unwrap()["project"]["id"].as_str().unwrap().to_owned();
+        let created = call("session.create", json!({"title":"Plan","project_id":site_id})).await.unwrap();
+        let id = created["session_id"].as_str().unwrap().to_owned();
+        call("session.close", json!({"session_id":id})).await.unwrap();
+
+        // A destination that is not a project, and a missing one, are refused before anything moves.
+        assert_eq!(call("catalog.session.move", json!({"session_id":id})).await.unwrap_err().code, -32602);
+        assert_eq!(call("catalog.session.move", json!({"session_id":id,"project_id":"project-missing"})).await.unwrap_err().code, 4004);
+        assert_eq!(shared.library.session(&id).unwrap().project_id.as_deref(), Some(site_id.as_str()));
+
+        // The moved chat keeps its folder and files, and comes back in the destination workspace.
+        let moved = call("catalog.session.move", json!({"session_id":id,"project_id":docs_id})).await.unwrap();
+        assert_eq!(moved["session"]["project_id"], json!(docs_id));
+        assert_eq!(moved["session"]["directory"], json!(shared.library.session_dir(&id).unwrap().to_string_lossy()), "the chat keeps the folder it owns");
+        let resumed = call("session.resume", json!({"session_id":id})).await.unwrap();
+        assert_eq!(resumed["info"]["cwd"], json!(fs::canonicalize(&docs).unwrap().to_string_lossy()));
+        assert_eq!(resumed["info"]["project_id"], json!(docs_id));
+        let settings = Settings::read(&shared.library.session_dir(&id).unwrap()).unwrap();
+        assert_eq!(settings.cwd.as_deref(), Some(fs::canonicalize(&docs).unwrap().as_path()));
+
+        // A chat that is still open cannot move: its engine owns the workspace it opened with.
+        let busy = call("catalog.session.move", json!({"session_id":id,"project_id":site_id})).await.unwrap_err();
+        assert_eq!(busy.code, 4001);
+        assert!(busy.message.contains("Close this conversation"), "{}", busy.message);
+        assert_eq!(shared.library.session(&id).unwrap().project_id.as_deref(), Some(docs_id.as_str()));
+
+        // Moving out of every project returns it to its own folder.
+        call("session.close", json!({"session_id":id})).await.unwrap();
+        let loose = call("catalog.session.move", json!({"session_id":id,"project_id":Value::Null})).await.unwrap();
+        assert_eq!(loose["session"]["project_id"], Value::Null);
+        let resumed = call("session.resume", json!({"session_id":id})).await.unwrap();
+        assert_eq!(resumed["info"]["cwd"], json!(shared.library.session_dir(&id).unwrap().join("workspace").to_string_lossy()));
+        drop(shared);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cron_manage_keeps_the_limit_and_zone_it_is_given_and_never_guesses_a_name() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
