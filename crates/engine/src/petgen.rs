@@ -80,13 +80,17 @@ pub async fn generate_image(config: &Config, model: &str, prompt: &str, referenc
         let detail = body.pointer("/error/message").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| body.to_string().chars().take(300).collect());
         bail!("The image model refused the request (HTTP {status}): {detail}");
     }
-    let message = &body["choices"][0]["message"];
-    let url = message["images"].as_array().and_then(|i| i.first()).and_then(|i| i.pointer("/image_url/url").and_then(Value::as_str))
-        .or_else(|| message["content"].as_array().and_then(|parts| parts.iter().find_map(|p| p.pointer("/image_url/url").and_then(Value::as_str))))
-        .context("The image model returned no image (it may have declined the prompt)")?;
+    let url = reply_image_url(&body).context("The image model returned no image (it may have declined the prompt)")?;
     if let Some(data) = url.split_once("base64,").map(|(_, d)| d) { return Ok(base64::engine::general_purpose::STANDARD.decode(data.trim())?); }
     ensure!(url.starts_with("https://"), "The image model returned an unusable image link");
     Ok(client.get(url).send().await?.error_for_status()?.bytes().await?.to_vec())
+}
+
+/// The image a chat-completions image reply carries: an inline `data:` URL or a link.
+pub(crate) fn reply_image_url(reply: &Value) -> Option<&str> {
+    let message = &reply["choices"][0]["message"];
+    message["images"].as_array().and_then(|images| images.first()).and_then(|image| image.pointer("/image_url/url").and_then(Value::as_str))
+        .or_else(|| message["content"].as_array().and_then(|parts| parts.iter().find_map(|part| part.pointer("/image_url/url").and_then(Value::as_str))))
 }
 
 /// Resolve the user's Nous Portal sign-in into a chat endpoint for image models.

@@ -645,7 +645,7 @@ fn check_pagination(offset: usize, limit: usize) -> Result<()> {
     Ok(())
 }
 
-fn relative_path(context: &Context, raw: &str) -> Result<PathBuf> {
+pub(crate) fn relative_path(context: &Context, raw: &str) -> Result<PathBuf> {
     ensure!(
         !raw.is_empty() && raw.len() <= MAX_PATH_BYTES && !raw.chars().any(char::is_control),
         "path must contain 1 to {MAX_PATH_BYTES} printable bytes"
@@ -767,6 +767,31 @@ fn read_text(context: &Context, path: &Path) -> Result<String> {
         "Binary files are not supported; file contains a NUL byte"
     );
     String::from_utf8(bytes).context("File is not UTF-8 text")
+}
+
+/// The bytes of one regular workspace file, for a tool that sends media rather
+/// than text. Resolves the same workspace path a file tool accepts and keeps the
+/// same confinement and read bound as [`read_text`].
+pub(crate) fn read_attachment(context: &Context, raw: &str) -> Result<Vec<u8>> {
+    let path = relative_path(context, raw)?;
+    check_regular_file(context, &path)?;
+    let file = context
+        .dir
+        .open(&path)
+        .with_context(|| format!("Could not read {}", display(&path)))?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "Path changed; expected a regular file"
+    );
+    let mut bytes = Vec::new();
+    file.take((MAX_READ_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= MAX_READ_BYTES,
+        "File exceeds the 1 MiB read limit"
+    );
+    ensure!(!bytes.is_empty(), "File is empty");
+    Ok(bytes)
 }
 
 #[derive(Debug)]

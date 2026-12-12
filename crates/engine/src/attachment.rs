@@ -59,7 +59,7 @@ fn media_type(data: &[u8]) -> Result<&'static str> {
     );
     Ok("text/plain")
 }
-fn tool_type(data: &[u8]) -> Result<&'static str> {
+pub(crate) fn tool_type(data: &[u8]) -> Result<&'static str> {
     if data.starts_with(b"%PDF-") { return Ok("application/pdf"); }
     if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE") { return Ok("audio/wav"); }
     if data.starts_with(b"ID3") || (data.first() == Some(&0xff) && data.get(1).is_some_and(|b| b & 0xe0 == 0xe0 && b & 6 != 0)) {

@@ -9,6 +9,8 @@
 
 - [Use local voice](native-voice.md) with local Rust transcription and a custom wake phrase.
 
+- [Use web research, media and voice tools](web-and-media-tools.md) to search, read pages, ask about images and PDFs, generate images and speak text through a configured route.
+
 - [Use Warlock](warlock.md) to index a project, trace a refactor, and review architecture policy.
 
 ## References

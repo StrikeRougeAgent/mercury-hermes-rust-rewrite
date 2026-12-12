@@ -115,6 +115,18 @@ pub struct ProfileSettings {
     pub skill_tools: bool,
     pub memory_tool: bool,
     pub mcp_tools: bool,
+    /// Advertise the web research tools (`web_search` and `web_extract`).
+    pub web_tools: bool,
+    /// SearXNG base URL `web_search` queries; empty leaves the route unconfigured.
+    pub web_search_url: String,
+    /// Advertise the media tools (`vision_analyze`, `image_generate`, `text_to_speech`).
+    pub media_tools: bool,
+    /// Image model the entitled Nous Portal route draws with.
+    pub image_model: String,
+    /// OpenAI-compatible speech model; empty leaves `text_to_speech` unconfigured.
+    pub speech_model: String,
+    /// Voice the selected speech model speaks with.
+    pub speech_voice: String,
     /// Enables the linked Warlock plugin for this profile when present.
     pub warlock: Option<WarlockSettings>,
     /// Tool-call scheduling by canonical MCP endpoint URL in this profile.
@@ -221,6 +233,8 @@ impl Default for McpCallbackSettings {
 
 impl Default for ProfileSettings {
     fn default()->Self {Self {fallback_providers: None, delegation_fallback_providers: None, provider_routing: None, memory_provider: MemoryProvider::Auto, memory_provider_revision: 0, external_memory_connector: false, memory_embedding: None, memory_phy_perception_enabled: false, memory_ego_enabled: false, memory_persistent_agent: false, memory_shared_phylactery: None, memory_shared_project_rels: BTreeMap::new(), memory_context_enabled: true, checkpoints_enabled:false,checkpoint_max_snapshots:20,redact_secrets:true,clock_tools:true,terminal_tools:true,file_tools:true,skill_tools:true,memory_tool:true,mcp_tools:true, personality:"default".into(), timezone:String::new(), default_directory:None,
+        web_tools:true, web_search_url:String::new(), media_tools:true,
+        image_model:crate::petgen::DEFAULT_MODEL.into(), speech_model:String::new(), speech_voice:"alloy".into(),
         mcp_server_settings: BTreeMap::new(),
         warlock: None,
         memory_enabled:true,user_profile_enabled:true,memory_char_limit:crate::memory::DEFAULT_MEMORY_CHAR_LIMIT,
@@ -291,6 +305,15 @@ impl ProfileSettings {
         ensure!((512..=4_194_304).contains(&self.tool_output_bytes),"Tool output size must be between 512 bytes and 4 MiB");
         ensure!((1..=100_000).contains(&self.tool_output_lines) && (32..=1_000_000).contains(&self.tool_output_line_length),"Enter 1–100,000 output lines and 32–1,000,000 characters per line");
         ensure!((1..=36500).contains(&self.auto_archive_days),"Auto-archive requires a positive number of days (up to 36,500)");
+        if !self.web_search_url.trim().is_empty() {
+            let url = reqwest::Url::parse(self.web_search_url.trim()).context("web_search_url must be an http(s) URL")?;
+            ensure!(matches!(url.scheme(), "http" | "https") && url.host_str().is_some(), "web_search_url must be an http(s) URL");
+        }
+        for (name, model) in [("image_model", &self.image_model), ("speech_model", &self.speech_model)] {
+            ensure!(model.chars().count() <= 200 && !model.chars().any(char::is_control), "Enter a {name} of 200 characters or fewer");
+        }
+        ensure!(!self.speech_voice.is_empty() && self.speech_voice.chars().count() <= 64
+            && !self.speech_voice.chars().any(char::is_control), "Enter a speech voice of 1-64 characters");
         Ok(())
     }
     pub(crate) fn allows_parallel_mcp(&self, url: &reqwest::Url) -> bool {
@@ -434,6 +457,8 @@ impl ProfileSettings {
             "list_directory"|"read_file"|"write_file"|"search_files"|crate::channel_attachments::TOOL=>self.file_tools,
             "skills_list"|"skill_view"|"skill_manage"=>self.skill_tools,
             "memory"|"memory_query"|"refine_query"|"traverse_graph"|"archive_search"|"archive_read"|"echo_read"|"create_memory"|"memory_context_retrieval"|"memory_read"|"memory_traverse"|"list_pins"|"pin_anchor"|"modify_anchor"|"delete_anchor"=>self.memory_tool,
+            "web_search"|"web_extract"=>self.web_tools,
+            "vision_analyze"|"image_generate"|"text_to_speech"=>self.media_tools,
             "delegate_task"=>true,
             name if name.starts_with("warlock_") && self.warlock_available() => true,
             _=>self.mcp_tools,

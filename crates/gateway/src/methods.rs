@@ -566,7 +566,7 @@ impl Shared {
                 if wanted.is_none() { wanted = optional_string(params, "id")?; }
                 let wanted = wanted.map(str::to_owned);
                 let settings = blocking(move || ProfileSettings::load(library.root())).await?;
-                tool_show(&settings, wanted.as_deref())
+                tool_show(&settings, &self.provider(), wanted.as_deref())
             }
             "plugins.list" => {
                 let installed = blocking(move || plugin_records(library.root())).await?;
@@ -1039,11 +1039,13 @@ impl Shared {
 }
 
 fn toolsets(settings: &ProfileSettings) -> Vec<Value> {
-    let groups: [(&str, &str, &[&str]); 4] = [
+    let groups: [(&str, &str, &[&str]); 6] = [
         ("file", "Read and change files in the project folder", &["list_directory", "read_file", "write_file", "search_files"]),
         ("terminal", "Run commands", &["terminal", "process_manage"]),
         ("skills", "Read skills and propose managed changes", &["skills_list", "skill_view", "skill_manage"]),
         ("memory", "Remember across conversations", &["memory"]),
+        ("web", "Research the web through the configured search provider", &["web_search", "web_extract"]),
+        ("media", "Ask about images and PDFs, generate images and speech", &["vision_analyze", "image_generate", "text_to_speech"]),
     ];
     let groups = groups.iter().map(|(name, description, names)| json!({"name":name,"description":description,"tool_count":names.len(),
         "enabled":settings.tool_enabled(names[0]),"tools":names}));
@@ -1069,7 +1071,14 @@ fn shown_description(description: &str) -> String {
 
 /// The `/tools` listing grouped by toolset, with each tool's parameters and
 /// profile-enabled flag. A wanted name narrows the listing to that one tool.
-fn tool_show(settings: &ProfileSettings, wanted: Option<&str>) -> std::result::Result<Value, RpcError> {
+fn tool_show(settings: &ProfileSettings, provider: &hermes_engine::Config, wanted: Option<&str>) -> std::result::Result<Value, RpcError> {
+    // Each web and media tool publishes the route it runs on: provider, model,
+    // capability and entitlement, so a listing never advertises a route the
+    // profile cannot use.
+    let routes: std::collections::HashMap<&str, Value> = hermes_engine::media_tools::reports(settings, provider)
+        .iter()
+        .map(|report| (report.tool, report.to_json()))
+        .collect();
     let mut section_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for toolset in toolsets(settings) {
         let section = toolset["name"].as_str().unwrap_or_default().to_owned();
@@ -1081,8 +1090,12 @@ fn tool_show(settings: &ProfileSettings, wanted: Option<&str>) -> std::result::R
     }
     let row = |function: &Value| {
         let name = function["name"].as_str().unwrap_or_default();
-        json!({"name":name,"description":shown_description(function["description"].as_str().unwrap_or_default()),
-            "parameters":function["parameters"],"enabled":settings.tool_enabled(name)})
+        let mut row = json!({"name":name,"description":shown_description(function["description"].as_str().unwrap_or_default()),
+            "parameters":function["parameters"],"enabled":settings.tool_enabled(name)});
+        if let Some(route) = routes.get(name) {
+            row["route"] = route.clone();
+        }
+        row
     };
     let section = |name: &str| section_of.get(name).cloned().unwrap_or_else(|| "unknown".to_owned());
     let mut sections: std::collections::BTreeMap<String, Vec<Value>> = std::collections::BTreeMap::new();
@@ -1303,7 +1316,7 @@ mod tests {
         let local = peer(true);
         let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
         let shown = call("tools.show", json!({})).await.unwrap();
-        assert_eq!(shown["total"], 13);
+        assert_eq!(shown["total"], 18);
         for advertised in ["terminal", "process_manage", "memory", "delegate_task", "read_channel_attachment"] {
             assert!(shown["sections"].as_array().unwrap().iter()
                 .flat_map(|s| s["tools"].as_array().into_iter().flatten())
@@ -1314,6 +1327,27 @@ mod tests {
             assert_eq!(one["sections"][0]["tools"][0]["parameters"]["type"], "object", "{advertised}");
             assert_eq!(one["sections"][0]["tools"][0]["enabled"], true, "{advertised}");
         }
+        // Each web and media tool publishes the route it would run on.
+        let route = |name: &str| -> Value {
+            let section = shown["sections"].as_array().unwrap().iter()
+                .find(|section| section["tools"].as_array().unwrap().iter().any(|tool| tool["name"] == name))
+                .unwrap_or_else(|| panic!("{name} has no section"));
+            section["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == name).unwrap()["route"].clone()
+        };
+        let search = route("web_search");
+        assert_eq!(search["capability"], "web_search");
+        assert_eq!(search["provider"], "searxng");
+        assert_eq!(search["state"], "unconfigured", "no search instance is set in this profile");
+        assert!(search["detail"].as_str().unwrap().contains("web_search_url"));
+        assert_eq!(route("web_extract")["state"], "available");
+        assert_eq!(route("vision_analyze")["capability"], "vision");
+        assert_eq!(route("image_generate")["provider"], "nous-portal");
+        assert_eq!(route("image_generate")["model"], hermes_engine::petgen::DEFAULT_MODEL);
+        assert_eq!(route("text_to_speech")["state"], "unconfigured");
+        let web = shown["sections"].as_array().unwrap().iter().find(|s| s["name"] == "web").unwrap();
+        assert_eq!(web["tools"].as_array().unwrap().len(), 2);
+        let media = shown["sections"].as_array().unwrap().iter().find(|s| s["name"] == "media").unwrap();
+        assert_eq!(media["tools"].as_array().unwrap().len(), 3);
         let file = shown["sections"].as_array().unwrap().iter().find(|s| s["name"] == "file").unwrap();
         let read = file["tools"].as_array().unwrap().iter().find(|t| t["name"] == "read_file").unwrap();
         assert_eq!(read["description"], "Read a UTF-8 text file inside the workspace with line numbers and pagination.");

@@ -78,6 +78,9 @@ pub mod subagents;
 pub mod usage;
 pub mod prompt_cache;
 pub mod petgen;
+pub mod media_tools;
+mod tool_dispatch;
+use tool_dispatch::{ToolContract, handle_tool};
 
 pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_may_have_turns, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
 pub mod cliproxyapi;
@@ -836,6 +839,9 @@ impl Session {
             if self.processes.is_some() && self.settings.terminal_tools {
                 prompt_snapshot::add_tools(&mut live, "processes", processes::specs());
             }
+            // A web or media tool is advertised only for a route that can run now:
+            // its capability and entitlement are published by `media_tools::reports`.
+            prompt_snapshot::add_tools(&mut live, "media", media_tools::advertised(&self.settings, provider.config()));
             #[cfg(feature = "warlock")]
             if let Some(turn) = &warlock {
                 prompt_snapshot::add_tools(&mut live, "native-warlock", turn.tool_specs());
@@ -1439,8 +1445,9 @@ impl Session {
                         session_id,
                         skill_read: &mut skill_read,
                     };
-                    let (approved, output) = handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.settings, &self.profile_root, contract).await?;
-                    if approved && tool_media::has_media(&output) && mcp.iter().any(|server| server.contains(&call.name)) {
+                    let (approved, output) = handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.settings, &self.profile_root, provider.config(), contract).await?;
+                    if approved && tool_media::has_media(&output)
+                        && (media_tools::Capability::of(&call.name).is_some() || mcp.iter().any(|server| server.contains(&call.name))) {
                         media_result = Some(output);
                         (approved, String::new())
                     } else {
@@ -1519,16 +1526,6 @@ impl Session {
     }
 }
 
-struct ToolContract<'a> {
-    #[cfg(feature = "warlock")]
-    warlock: Option<&'a native_warlock::Turn>,
-    spec: &'a Value,
-    external_owner: Option<String>,
-    notes_config: &'a memory::MemoryConfig,
-    native_enrolled: bool,
-    session_id: Option<String>,
-    skill_read: &'a mut Option<managed_skills::SkillUse>,
-}
 
 fn unavailable_tool() -> Value {
     json!({"error":"Tool is unavailable for this turn"})
@@ -1574,143 +1571,6 @@ fn redact_system(system: &mut String, redact: bool, provider: &Config) {
     }
 }
 
-async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, context: &tools::Context, processes: Option<&mut processes::Registry>, memory: Option<&mut memory::MemoryStore>, mcp: &mut [mcp::Mcp], settings: &settings::ProfileSettings, profile: &Path, contract: ToolContract<'_>) -> Result<(bool, Value)> {
-    if !tool_enabled_now(profile, &call.name) { return Ok((false, unavailable_tool())); }
-    let args: Value = match serde_json::from_str(&call.arguments) {
-        Ok(Value::Object(map)) => Value::Object(map),
-        _ => return Ok((false, json!({"error":"Tool arguments must be a JSON object"}))),
-    };
-    // This is a native profile tool, never an MCP/plugin name. Its mutations
-    // only create immutable pending reviews; activation remains an operator
-    // action in the gateway.
-    if call.name == "skill_manage" {
-        // Proposing is read-like: Manual mode still confirms it, while Smart
-        // and Off only stage the durable review. Publication is always a
-        // distinct private-operator decision.
-        if settings.needs_approval(&call.name, false, false)
-            && !request_approval(call.clone(), events, settings.approval_timeout).await?
-        {
-            return Ok((false, denial_result()));
-        }
-        if !tool_enabled_now(profile, &call.name) {
-            return Ok((false, unavailable_tool()));
-        }
-        let value = managed_skill_tool::invoke(profile, &args, contract.session_id)
-            .unwrap_or_else(|error| json!({"error": format!("{error:#}")}));
-        return Ok((true, value));
-    }
-    if matches!(call.name.as_str(),"terminal"|"process_manage") && let Some(registry) = processes {
-        let mut request = match processes::Request::parse(&call.name,args.clone()) {
-            Ok(request) => request,
-            Err(error) => return Ok((false,json!({"error":error.to_string()}))),
-        };
-        let checkpoint = match registry.prepare_checkpoint(&mut request, context) {
-            Ok(checkpoint) => checkpoint,
-            Err(error) => return Ok((false, json!({"error":format!("{error:#}")}))),
-        };
-        if settings.needs_approval(&call.name,request.mutates(),false) {
-            let review = match &checkpoint {
-                Some(checkpoint) => ToolCall {
-                    arguments: checkpoint.approval_arguments(args).to_string(),
-                    ..call.clone()
-                },
-                None => call.clone(),
-            };
-            if !request_approval(review,events,settings.approval_timeout).await? {
-                return Ok((false, denial_result()));
-            }
-        }
-        let Ok(current) = settings::ProfileSettings::load(profile) else { return Ok((false, unavailable_tool())); };
-        let _effect = hosted_effects::enter()?;
-        registry.configure_output(&current);
-        let result = registry.invoke(request, index, &call.id, checkpoint.map(|plan| (plan, context)))
-            .await.unwrap_or_else(|e|json!({"error":format!("{e:#}")}));
-        return Ok((true,result));
-    }
-    if call.name == "memory" && let Some(memory) = memory {
-        let prepared = match memory.prepare(&args) {
-            Ok(prepared) => prepared,
-            Err(error) => return Ok((false, memory::error_result(&error))),
-        };
-        let review = ToolCall { arguments: serde_json::to_string(prepared.review_payload())?, ..call.clone() };
-        if !request_approval(review, events, settings.approval_timeout).await? { return Ok((false, denial_result())); }
-        if !settings::ProfileSettings::load(profile).is_ok_and(|current| {
-            current.memory_tool && current.memory_config(false, contract.native_enrolled) == *contract.notes_config
-        }) {
-            return Ok((false, unavailable_tool()));
-        }
-        let _effect = hosted_effects::enter()?;
-        let value = memory.apply_approved(prepared).unwrap_or_else(|error| memory::error_result(&error));
-        return Ok((true, value));
-    }
-    let external = if let Some(owner) = contract.external_owner.as_deref() {
-        let Some(server) = mcp.iter_mut().find(|server| server.owner() == Some(owner) && server.contains(&call.name)) else {
-            return Ok((false, unavailable_tool()));
-        };
-        Some(server)
-    } else {
-        None
-    };
-    let mutates = if external.is_none() {
-        match tools::validate(&call.name, &args, context) {
-            Ok(approval) => approval.mutates_workspace,
-            Err(error) => return Ok((false, json!({"error":format!("{error:#}")}))),
-        }
-    } else { false };
-    if settings.needs_approval(&call.name, mutates, external.is_some()) && !request_approval(call.clone(), events, settings.approval_timeout).await? { return Ok((false, denial_result())); }
-    // Local operations are bounded and have one atomic commit. Execute synchronously once
-    // approved so cancelling the model future cannot detach an in-flight filesystem write.
-    let Ok(current) = settings::ProfileSettings::load(profile) else { return Ok((false, unavailable_tool())); };
-    if !current.tool_enabled(&call.name) { return Ok((false, unavailable_tool())); }
-    let mut value = match external {
-        Some(mcp) => {
-            if !mcp.current(profile, &current) || !mcp.matches_spec(&call.name, contract.spec)
-                || mcp.refresh_tools().await.is_err()
-                || !settings::ProfileSettings::load(profile).is_ok_and(|settings| mcp.current(profile, &settings))
-                || !mcp.matches_spec(&call.name, contract.spec)
-            {
-                return Ok((false, unavailable_tool()));
-            }
-            let _effect = hosted_effects::enter()?;
-            mcp.call(&call.name, &args).await
-        }
-        None => {
-            hosted_effects::check()?;
-            let mut context = context.with_write_approval(mutates);
-            context.configure(&current);
-            #[cfg(feature = "warlock")]
-            if call.name == "skill_view" && contract.warlock.is_some_and(|turn| turn.allowed(&current))
-                && let Some(skill) = native_warlock::skill_view(&args)
-            {
-                return Ok((true, skill.unwrap_or_else(|error| json!({"error":error.to_string()}))));
-            }
-            let local = tools::invoke(&call.name, &args, &context);
-            if matches!(call.name.as_str(),"skills_list"|"skill_view"){
-                merge_skills(profile, &call.name, &args, local).map(|mut value| {
-                    #[cfg(feature = "warlock")]
-                    if call.name == "skills_list" && contract.warlock.is_some_and(|turn| turn.allowed(&current)) {
-                        native_warlock::add_skills(profile, &args, &mut value);
-                    }
-                    // Capture native provenance before plugin hooks see or transform the public page.
-                    if call.name == "skill_view" {
-                        *contract.skill_read = skill_use(&mut value);
-                    }
-                    value
-                })
-            }else{local}
-        },
-    }.unwrap_or_else(|error| json!({"error":format!("{error:#}")}));
-    if call.name=="get_current_time" && let Some(utc)=value["utc"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()) {
-        let (time,zone)=if let Ok(zone)=settings.timezone.parse::<chrono_tz::Tz>() {
-            (utc.with_timezone(&zone).to_rfc3339(),zone.to_string())
-        } else {
-            let local=utc.with_timezone(&chrono::Local);
-            (local.to_rfc3339(),local.format("%:z").to_string())
-        };
-        value["local"]=json!(time); value["timezone"]=json!(zone);
-    }
-    Ok((true, value))
-}
 
 /// Combine bounded workspace discovery, the existing catalog, and profile-owned
 /// managed skills at the one service boundary used by every engine caller.
