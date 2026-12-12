@@ -1499,13 +1499,26 @@ mod tests {
                 rusqlite::params![conversation, "native", serde_json::to_string(&json!({"system":"source workspace instructions","tools":[]})).unwrap()],
             ).unwrap();
         }
-        let snapshot_rows = || -> i64 {
+        let snapshot_rows = |conversation: &str| -> i64 {
             Connection::open(&db_path).unwrap().query_row(
                 "SELECT count(*) FROM conversation_prompt_snapshots WHERE conversation = ?1",
-                [&conversation], |row| row.get(0),
+                [conversation], |row| row.get(0),
             ).unwrap()
         };
-        assert_eq!(snapshot_rows(), 1, "the source snapshot must be pinned before the move");
+        assert_eq!(snapshot_rows(&conversation), 1, "the source snapshot must be pinned before the move");
+
+        // A bot belongs to its roster. Reject a move without invalidating its pinned instructions.
+        let bot = shared.library.create_bot("Ada", "", "", "").unwrap();
+        let chat = shared.library.bot_chat(&bot.name).unwrap();
+        let bot_conversation = format!("sessions/{}", chat.id);
+        Connection::open(&db_path).unwrap().execute(
+            "INSERT INTO conversation_prompt_snapshots (conversation, scope, body)
+             SELECT ?1, scope, body FROM conversation_prompt_snapshots WHERE conversation = ?2",
+            [&bot_conversation, &conversation],
+        ).unwrap();
+        assert_eq!(snapshot_rows(&bot_conversation), 1);
+        assert_eq!(call("catalog.session.move", json!({"session_id":chat.id,"project_id":docs_id})).await.unwrap_err().code, -32602);
+        assert_eq!(snapshot_rows(&bot_conversation), 1, "a refused move cleared the bot's prompt");
         let before_cwd = Settings::read(&session_dir).unwrap().cwd;
 
         // Fail only the snapshot clear: the trigger aborts its DELETE while catalog and settings
@@ -1521,7 +1534,7 @@ mod tests {
         assert_eq!(failed.code, -32603, "{failed:?}");
         assert_eq!(shared.library.session(&id).unwrap().project_id.as_deref(), Some(site_id.as_str()), "a failed refresh must not publish the destination");
         assert_eq!(Settings::read(&session_dir).unwrap().cwd, before_cwd, "settings must not change on a failed refresh");
-        assert_eq!(snapshot_rows(), 1, "the stale source snapshot must survive for the retry");
+        assert_eq!(snapshot_rows(&conversation), 1, "the stale source snapshot must survive for the retry");
 
         // Drop the fixture and retry: the move clears the snapshot and lands in the destination.
         {
@@ -1532,7 +1545,7 @@ mod tests {
         assert_eq!(moved["moved"], json!(true));
         assert_eq!(moved["context_refreshed"], json!(true));
         assert_eq!(moved["session"]["project_id"], json!(docs_id));
-        assert_eq!(snapshot_rows(), 0, "the retry repaired the stale source snapshot");
+        assert_eq!(snapshot_rows(&conversation), 0, "the retry repaired the stale source snapshot");
         assert_ne!(Settings::read(&session_dir).unwrap().cwd, before_cwd);
 
         drop(shared);

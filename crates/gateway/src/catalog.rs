@@ -155,6 +155,9 @@ impl Shared {
                     // Already where it was asked to go: no settings, context or memory change.
                     return Ok(json!({"session":summary,"moved":false,"context_refreshed":false}));
                 }
+                if summary.bot.is_some() {
+                    return Err(RpcError::invalid("Bot chats belong to their roster and cannot move to a project"));
+                }
                 let workspace = match &destination {
                     Some(project) => Some(
                         self.library.projects().map_err(RpcError::internal)?
