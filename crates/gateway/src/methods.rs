@@ -1165,6 +1165,7 @@ mod tests {
 
         // A destination that is not a project, and a missing one, are refused before anything moves.
         assert_eq!(call("catalog.session.move", json!({"session_id":id})).await.unwrap_err().code, -32602);
+        assert_eq!(call("catalog.session.move", json!({"session_id":id,"project_id":""})).await.unwrap_err().code, -32602);
         assert_eq!(call("catalog.session.move", json!({"session_id":id,"project_id":"project-missing"})).await.unwrap_err().code, 4004);
         assert_eq!(shared.library.session(&id).unwrap().project_id.as_deref(), Some(site_id.as_str()));
 

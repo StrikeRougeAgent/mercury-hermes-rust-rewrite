@@ -181,20 +181,7 @@ impl Shared {
                             RpcError::new(4001, "session_busy", "Close this conversation before moving it to another project")
                         })?;
                         let mut saved = Settings::read(&summary.directory).map_err(RpcError::internal)?;
-                        if saved.memory_binding.is_some() {
-                            saved.memory_binding = Some(binding.ok_or_else(|| RpcError::new(
-                                4001, "memory_binding_unavailable", "Project memory is being prepared. Retry moving the conversation.",
-                            ))?);
-                        }
-                        if saved.source != "scheduled" {
-                            // A project supplies the workspace; without one the chat runs in its
-                            // own folder, which it creates on the next open.
-                            if let Some(policy) = &mut saved.shell_policy {
-                                policy.cwd = workspace.clone().unwrap_or_else(|| summary.directory.join("workspace"));
-                            }
-                            saved.cwd = workspace;
-                        }
-                        saved.metadata_revision += 1;
+                        moved_settings(&mut saved, workspace, binding, &summary.directory)?;
                         let moved = owner.library.move_session(&id, destination.as_deref()).map_err(RpcError::internal)?;
                         if let Err(error) = saved.save(&summary.directory) {
                             // The destination settings never landed, so the chat goes back where it was.
@@ -211,6 +198,114 @@ impl Shared {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+/// The chat's own settings after a move: the destination workspace, the memory scope of the
+/// destination project, and a bumped metadata revision.
+///
+/// A scheduled chat keeps the working directory its job named. Without a project the chat runs in
+/// its own folder, which it creates on the next open, so `cwd` is cleared rather than pointed at a
+/// folder that may not exist yet.
+fn moved_settings(
+    saved: &mut Settings,
+    workspace: Option<PathBuf>,
+    binding: Option<CaptureBinding>,
+    directory: &Path,
+) -> std::result::Result<(), RpcError> {
+    if saved.memory_binding.is_some() {
+        saved.memory_binding = Some(binding.ok_or_else(|| RpcError::new(
+            4001, "memory_binding_unavailable", "Project memory is being prepared. Retry moving the conversation.",
+        ))?);
+    }
+    if saved.source != "scheduled" {
+        if let Some(policy) = &mut saved.shell_policy {
+            policy.cwd = workspace.clone().unwrap_or_else(|| directory.join("workspace"));
+        }
+        saved.cwd = workspace;
+    }
+    saved.metadata_revision += 1;
+    Ok(())
+}
+
+#[cfg(test)]
+mod move_settings_tests {
+    use super::*;
+
+    fn settings(source: &str, cwd: Option<PathBuf>, memory: bool) -> Settings {
+        Settings {
+            source: source.into(),
+            cwd,
+            memory_binding: memory.then(|| CaptureBinding {
+                profile_id: "profile".into(),
+                principal_id: "principal".into(),
+                project_id: Some("project-source".into()),
+                rel_id: "rel-source".into(),
+                phy_id: "phy".into(),
+            }),
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn a_project_destination_sets_the_workspace_and_a_missing_one_clears_it() {
+        let directory = PathBuf::from("/chat");
+        let workspace = PathBuf::from("/project");
+        let mut project = settings("rust", Some(PathBuf::from("/old")), false);
+        moved_settings(&mut project, Some(workspace.clone()), None, &directory).unwrap();
+        assert_eq!(project.cwd, Some(workspace));
+        assert_eq!(project.metadata_revision, 1);
+
+        let mut loose = settings("rust", Some(PathBuf::from("/old")), false);
+        moved_settings(&mut loose, None, None, &directory).unwrap();
+        assert_eq!(loose.cwd, None, "an unprojected chat runs in its own folder");
+    }
+
+    #[test]
+    fn the_local_shell_policy_follows_the_workspace_it_will_run_in() {
+        let directory = PathBuf::from("/chat");
+        let mut moved = settings("rust", None, false);
+        moved.shell_policy = Some(shell_exec::Policy { cwd: PathBuf::from("/old"), backend: shell_exec::backend(&directory) });
+        moved_settings(&mut moved, Some(PathBuf::from("/project")), None, &directory).unwrap();
+        assert_eq!(moved.shell_policy.as_ref().unwrap().cwd, PathBuf::from("/project"));
+
+        let mut loose = settings("rust", None, false);
+        loose.shell_policy = Some(shell_exec::Policy { cwd: PathBuf::from("/old"), backend: shell_exec::backend(&directory) });
+        moved_settings(&mut loose, None, None, &directory).unwrap();
+        assert_eq!(loose.shell_policy.as_ref().unwrap().cwd, directory.join("workspace"));
+    }
+
+    #[test]
+    fn a_scheduled_chat_keeps_the_working_directory_its_job_named() {
+        let mut scheduled = settings("scheduled", Some(PathBuf::from("/job")), false);
+        moved_settings(&mut scheduled, Some(PathBuf::from("/project")), None, &PathBuf::from("/chat")).unwrap();
+        assert_eq!(scheduled.cwd, Some(PathBuf::from("/job")));
+        assert_eq!(scheduled.metadata_revision, 1);
+    }
+
+    #[test]
+    fn a_bound_chat_takes_the_destination_binding_and_an_unbound_one_stays_unbound() {
+        let directory = PathBuf::from("/chat");
+        let rebind = CaptureBinding {
+            profile_id: "profile".into(),
+            principal_id: "principal".into(),
+            project_id: Some("project-destination".into()),
+            rel_id: "rel-destination".into(),
+            phy_id: "phy".into(),
+        };
+        let mut bound = settings("rust", None, true);
+        moved_settings(&mut bound, None, Some(rebind.clone()), &directory).unwrap();
+        assert_eq!(bound.memory_binding, Some(rebind));
+
+        // A store that cannot name the destination refuses the move instead of keeping the source scope.
+        let mut refused = settings("rust", None, true);
+        let error = moved_settings(&mut refused, None, None, &directory).unwrap_err();
+        assert_eq!(error.code, 4001);
+        assert_eq!(refused.memory_binding.as_ref().unwrap().project_id.as_deref(), Some("project-source"));
+
+        let mut unbound = settings("rust", None, false);
+        moved_settings(&mut unbound, None, Some(CaptureBinding { profile_id: "p".into(), principal_id: "q".into(), project_id: None, rel_id: "r".into(), phy_id: "y".into() }), &directory).unwrap();
+        assert_eq!(unbound.memory_binding, None, "a chat that captured nothing gains no binding");
     }
 }
 
