@@ -22,6 +22,8 @@ display:
   personality: ''
 tool_output:
   max_bytes: 100
+prompt_caching:
+  cache_ttl: 1h
 security:
   redact_secrets: null
 ";
@@ -58,6 +60,7 @@ fn supported_settings_carry_over_and_mercury_keeps_its_own_choices() {
         "Mercury's own choice is kept"
     );
     assert!(settings.checkpoints_enabled);
+    assert_eq!(settings.prompt_cache_ttl, "1h");
     assert_eq!(
         (
             settings.checkpoint_max_snapshots,

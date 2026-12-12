@@ -185,7 +185,7 @@ async fn run_child(
                     live.updated_at = now();
                     if let Some(events) = &events { let _ = events.send(Event::Subagent(live.clone())).await; }
                 },
-                Event::Text(_) | Event::Warning(_) | Event::Subagent(_) | Event::MemoryRecall(_) | Event::Clarification { .. } | Event::Correction { .. } => {}
+                Event::Text(_) | Event::Warning(_) | Event::Subagent(_) | Event::MemoryRecall(_) | Event::Usage(_) | Event::Clarification { .. } | Event::Correction { .. } => {}
             }
         }
     });

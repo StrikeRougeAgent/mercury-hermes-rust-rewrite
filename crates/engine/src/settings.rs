@@ -140,6 +140,8 @@ pub struct ProfileSettings {
     pub keep_awake: bool,
     /// Refresh the plugin catalog at launch and daily, and move installed plugins to its newest pins.
     pub plugin_auto_update: bool,
+    /// `auto`, `5m` or `1h`: how long prompt cache marks ask the provider to keep the prefix.
+    pub prompt_cache_ttl: String,
     /// Which defaults the saved file was written with. Not a user setting.
     pub settings_version: u32,
 }
@@ -225,7 +227,7 @@ impl Default for ProfileSettings {
         user_char_limit:crate::memory::DEFAULT_USER_CHAR_LIMIT, approval_timeout:300, approval_mode:"smart".into(), max_turns:DEFAULT_MAX_TURNS, settings_version:SETTINGS_VERSION,
         file_read_max_chars:100_000,tool_output_bytes:50000,tool_output_lines:2000,tool_output_line_length:2000,
         delegation: crate::subagents::DelegationSettings::default(),
-        auto_archive:false,auto_archive_days:3,keep_awake:false,plugin_auto_update:true }}
+        auto_archive:false,auto_archive_days:3,keep_awake:false,plugin_auto_update:true, prompt_cache_ttl:"auto".into() }}
 }
 // A typed setting may add defaults. No requested field may disappear,
 // including fields inside map entries or lists of objects.
@@ -282,6 +284,7 @@ impl ProfileSettings {
         if let Some(dir)=&self.default_directory {ensure!(dir.is_absolute(),"The default project folder must be an absolute path");}
         ensure!((1..=1_000_000).contains(&self.memory_char_limit) && (1..=1_000_000).contains(&self.user_char_limit),"Memory limits must be between 1 and 1,000,000 characters");
         ensure!(["manual","smart","off"].contains(&self.approval_mode.as_str()),"Approval mode must be manual, smart or off");
+        ensure!(crate::prompt_cache::SETTINGS.contains(&self.prompt_cache_ttl.as_str()),"Prompt cache lifetime must be auto, 5m or 1h");
         ensure!((1..=86400).contains(&self.approval_timeout),"Approval timeout must be between 1 and 86,400 seconds");
         ensure!((1..=1000).contains(&self.max_turns),"Maximum iterations must be between 1 and 1,000");
         ensure!((1..=1_000_000).contains(&self.file_read_max_chars),"File read limit must be between 1 and 1,000,000 characters");

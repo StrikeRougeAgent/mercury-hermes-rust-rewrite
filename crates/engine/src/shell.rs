@@ -7,6 +7,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 mod environment;
+pub use environment::dotenv_values;
 #[cfg(windows)]
 mod findstr;
 mod policy;

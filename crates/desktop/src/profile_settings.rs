@@ -36,6 +36,7 @@ const FIELDS:&[Field]=&[
     field(View::Advanced,"mcp_tools","MCP tools","Connect to the configured MCP server and offer its tools to Hermes.",Kind::Check),
     field(View::Advanced,"plugin_auto_update","Update plugins automatically","Each time Hermes starts and once a day, refresh the plugin catalog, show newly published plugins and move installed plugins to the newest versions in the catalog. Plugins you switched off stay off.",Kind::Check),
     field(View::Advanced,"max_turns","Maximum iterations","Maximum tool-call rounds per agent turn.",Kind::Count),
+    field(View::Advanced,"prompt_cache_ttl","Prompt cache lifetime","auto, 5m or 1h. Auto keeps routines on 5 minutes and moves a chat to 1 hour after its first pause longer than 5 minutes.",Kind::Text),
     field(View::Advanced,"tool_output_bytes","Maximum output bytes","Size limit for each tool result.",Kind::Count),
     field(View::Advanced,"tool_output_lines","Maximum output lines","Line limit for tool output.",Kind::Count),
     field(View::Advanced,"tool_output_line_length","Maximum line length","Character limit for each line of tool output.",Kind::Count),

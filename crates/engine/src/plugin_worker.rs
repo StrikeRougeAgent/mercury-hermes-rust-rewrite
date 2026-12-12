@@ -272,7 +272,7 @@ async fn exchange(
                     let _ = request.reply.send(Err(error));
                     continue;
                 }
-                let tool = request.method == "tools/call";
+                let tool = crate::mcp::is_tool_method(&request.method);
                 let effect = tool
                     || request.method == "hermes/hook"
                     || (request.method == "hermes/memory.call" && frame["params"]["method"] == "handle_tool_call");

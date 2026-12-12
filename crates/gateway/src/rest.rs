@@ -443,6 +443,8 @@ pub(super) struct HistoryQuery {
     limit: Option<usize>,
     offset: Option<usize>,
     order: Option<String>,
+    before_cursor: Option<String>,
+    include_compacted: Option<bool>,
 }
 
 pub(super) async fn history(
@@ -509,13 +511,27 @@ pub(super) async fn history(
     };
     let limit = query.limit.unwrap_or(500).min(500);
     let offset = query.offset.unwrap_or(0);
-    let (start, end) = if order == "latest" {
-        let end = messages.len().saturating_sub(offset);
-        (end.saturating_sub(limit), end)
-    } else {
-        let start = offset.min(messages.len());
-        (start, start.saturating_add(limit).min(messages.len()))
+    let scope = transcript_page::Scope {
+        profile: &shared.profile_name,
+        session: &id,
+        // Reads without a view flag have always included compacted rows.
+        view: transcript_page::View::from_include_compacted(query.include_compacted.unwrap_or(true)),
     };
+    let mut messages = messages;
+    if scope.view == transcript_page::View::Active {
+        messages.retain(|row| row["compacted"] == 0);
+    }
+    let request = transcript_page::Request {
+        latest: order == "latest",
+        limit,
+        offset,
+        before_cursor: query.before_cursor.as_deref(),
+    };
+    let transcript_page::Window { start, end, has_more, next_cursor } =
+        match transcript_page::window(&messages, scope, request) {
+            Ok(window) => window,
+            Err(detail) => return error(StatusCode::BAD_REQUEST, detail),
+        };
     let page: Vec<_> = messages
         .into_iter()
         .skip(start)
@@ -536,7 +552,8 @@ pub(super) async fn history(
         .collect();
     protected_read(
         &shared, member, revision, json!({"session_id":id,"profile":shared.profile_name,"messages":page,
-        "pagination":{"limit":limit,"offset":offset,"order":order,"returned":end-start}}),
+        "pagination":{"limit":limit,"offset":offset,"order":order,"returned":end-start,
+            "has_more":has_more,"next_cursor":next_cursor}}),
     )
 }
 
@@ -564,6 +581,13 @@ mod listing_tests {
         let rows = get(&format!("/api/sessions/{}/messages",good.id)).await;
         assert_eq!(rows["messages"].as_array().unwrap().len(),4);
         assert_eq!(rows["messages"].as_array().unwrap().iter().filter(|row|row["compacted"]==1).count(),2);
+        let active = format!("/api/sessions/{}/messages?limit=1&order=latest&include_compacted=false", good.id);
+        let newest = get(&active).await;
+        let cursor = newest["pagination"]["next_cursor"].as_str().unwrap();
+        let earlier = get(&format!("{active}&before_cursor={cursor}")).await;
+        assert_eq!(earlier["messages"][0]["row_id"], 3);
+        assert_eq!(earlier["pagination"]["has_more"], false);
+        assert_eq!(get(&format!("{active}&offset=2")).await["messages"], json!([]));
         let db=hermes_engine::db::open(root.path()).unwrap();
         let key = format!("sessions/{}",later.id);
         assert_eq!(db.execute("UPDATE conversations SET summary='{' WHERE id=?1",[key]).unwrap(),1);
@@ -658,6 +682,52 @@ mod listing_tests {
         let rows = reqwest::Client::new().get(url).bearer_auth(gateway.token()).send().await.unwrap().json::<Value>().await.unwrap();
         let times: Vec<_> = rows["messages"].as_array().unwrap().iter().map(|row| row["timestamp"].as_f64().unwrap()).collect();
         assert_eq!(times, [1_600_000_000.0, 1_600_000_000.0, 1_700_000_000.0, 1_700_000_000.0], "{rows}");
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stock_clients_page_a_stored_chat_backward_by_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path()).unwrap();
+        let store = |directory: &Path, turns: usize, prefix: &str| {
+            let mut history = History::default();
+            history.turns.extend((0..turns).map(|n| turn(&format!("{prefix} {n}"))));
+            hermes_engine::restore_conversation(directory, serde_json::to_value(&history).unwrap()).unwrap();
+        };
+        let chat = library.create_session(None, Some("Long")).unwrap();
+        store(&chat.directory, 4, "prompt");
+        let other = library.create_session(None, Some("Other")).unwrap();
+        store(&other.directory, 4, "prompt");
+        let gateway = Gateway::start(GatewayConfig::new(dir.path(), Config {
+            base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(),
+            ..Default::default()
+        })).await.unwrap();
+        let read = async |session: &str, query: &str| {
+            let url = format!("{}/api/sessions/{session}/messages?limit=3&order=latest&include_compacted=true{query}", gateway.http_url());
+            let response = reqwest::Client::new().get(url).bearer_auth(gateway.token()).send().await.unwrap();
+            (response.status(), response.json::<Value>().await.unwrap())
+        };
+        let texts = |page: &Value| page["messages"].as_array().unwrap().iter()
+            .map(|row| row["content"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let (_, newest) = read(&chat.id, "").await;
+        assert_eq!(texts(&newest), ["re: prompt 2", "prompt 3", "re: prompt 3"], "{newest}");
+        assert_eq!(newest["pagination"]["has_more"], true);
+        let cursor = newest["pagination"]["next_cursor"].as_str().unwrap().to_owned();
+        store(&chat.directory, 5, "prompt");
+        let (_, middle) = read(&chat.id, &format!("&before_cursor={cursor}")).await;
+        assert_eq!(texts(&middle), ["prompt 1", "re: prompt 1", "prompt 2"], "{middle}");
+        let cursor = middle["pagination"]["next_cursor"].as_str().unwrap().to_owned();
+        let (_, oldest) = read(&chat.id, &format!("&before_cursor={cursor}")).await;
+        assert_eq!(texts(&oldest), ["prompt 0", "re: prompt 0"]);
+        assert_eq!(oldest["pagination"]["has_more"], false);
+        assert_eq!(oldest["pagination"]["next_cursor"], Value::Null);
+        let (status, refused) = read(&other.id, &format!("&before_cursor={cursor}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        store(&chat.directory, 5, "replacement");
+        let (status, _) = read(&chat.id, &format!("&before_cursor={cursor}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "same positions can hold rewritten turns");
+        let (status, _) = read(&chat.id, "&offset=3").await;
+        assert_eq!(status, StatusCode::OK, "offset paging still works for clients without cursors");
         gateway.shutdown().await.unwrap();
     }
 

@@ -57,6 +57,12 @@ Under the same `mcp_server_settings` entry for the profile's MCP server, `tools`
 
 A filtered tool is left out of the next turn's tool list, and a call to it fails as an unknown tool. Changing the filter during a turn invalidates the old connection for subsequent tool calls.
 
+### MCP resources and prompts
+
+Mercury offers `list_resources` and `read_resource` on servers that advertise resources. Servers that advertise prompts get `list_prompts` and `get_prompt`. A server can offer either without a tools service. Use the returned `nextCursor` as `cursor` to request another page.
+
+These tools use the server prefix, approvals and filters above. For example, exclude `read_resource` to keep that tool out of the profile. A server's own named tools take priority on name collisions and count first toward the 128-tool limit.
+
 ## Diagnose a gateway startup failure
 
 Open **Settings → Gateways** and select the **Local** connection. If **Start** fails, check whether the profile directory and owner lock are accessible. The launcher waits up to 15 seconds for the control endpoint. Check for an existing owner of the same profile before retrying.

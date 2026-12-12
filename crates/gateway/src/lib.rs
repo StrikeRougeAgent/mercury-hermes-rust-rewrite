@@ -43,6 +43,7 @@ mod teams;
 mod roster_sessions;
 mod shell_exec;
 mod workspace_recovery;
+mod transcript_page;
 mod upload;
 mod webhooks;
 mod terminal;
@@ -128,27 +129,38 @@ pub const METHODS: &[&str] = &[
     "peer.result",
     "session.resume",
     "session.activate",
+    "session.branch",
+    "session.branch_whole",
     "session.list",
     "session.active_list",
     "session.history",
     "session.info",
     "session.status",
     "session.export",
+    "session.transcript",
+    "session.stats",
     "session.events.since",
+    "session.events.stats",
     "session.interrupt",
     "session.close",
+    "session.detach",
+    "session.account_usage",
     "session.title",
     "session.mutate",
+    "session.cwd.set",
     "session.rewind.preview",
     "cron.chat",
     "cron.trigger",
     "prompt.submit",
+    "prompt.background",
     "prompt.receipt",
     "prompt.cancel",
     "prompt.replace_queued",
     "session.steer",
     "session.redirect",
     "clarify.respond",
+    "session.control",
+    "session.control.read",
     "catalog.session.set",
     "catalog.session.move",
     "catalog.session.move_pin",
@@ -171,6 +183,7 @@ pub const METHODS: &[&str] = &[
     "delegation.cancel",
     "prompt.resolve_unknown",
     "prompt.resume_parked",
+    "prompt.steer_queued",
     "file.attach",
     "shell.exec",
     "approval.pending",
@@ -549,7 +562,9 @@ impl Gateway {
             messaging,
             creates: Mutex::new(HashMap::new()),
             catalog_edits: Mutex::new(()),
+            dotenv_fingerprints: Mutex::new(HashMap::new()),
             admissions: StdMutex::new(()),
+            active_cron_runs: StdMutex::new(std::collections::HashSet::new()),
             turns: StdMutex::new(Vec::new()),
             connections: AtomicUsize::new(0),
             gateway_tasks: tokio_util::task::TaskTracker::new(),
@@ -687,6 +702,16 @@ async fn restore_authority_host(
 fn new_id() -> String {
     Uuid::new_v4().simple().to_string()
 }
+/// Token counts under the names stock Hermes uses in `usage`. `prompt` counts every prompt token,
+/// and `cache_hit_pct` is left out when nothing was read from the cache, as Hermes does.
+fn usage_fields(model: &str, usage: &hermes_engine::usage::Usage) -> Value {
+    let mut fields = json!({"model":model,"input":usage.input,"output":usage.output,"cache_read":usage.cache_read,
+        "cache_write":usage.cache_write,"prompt":usage.prompt(),"completion":usage.output,"total":usage.prompt().saturating_add(usage.output)});
+    if let Some(percent) = usage.cache_hit_percent() {
+        fields["cache_hit_pct"] = json!(percent);
+    }
+    fields
+}
 fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -753,8 +778,12 @@ struct Shared {
     messaging: messaging::Host,
     creates: Mutex<HashMap<String, (String, String)>>,
     catalog_edits: Mutex<()>,
+    dotenv_fingerprints: Mutex<HashMap<String, ring::digest::Digest>>,
     // Serialize admission with drain, provider restart, and idle-only profile operations.
     admissions: StdMutex<()>,
+    // Cron runs this process's scheduler tasks are executing right now;
+    // recovery scans must never settle these as abandoned.
+    active_cron_runs: StdMutex<std::collections::HashSet<String>>,
     turns: StdMutex<Vec<JoinHandle<()>>>,
     connections: AtomicUsize,
     gateway_tasks: tokio_util::task::TaskTracker,
@@ -883,6 +912,10 @@ struct Settings {
     model_endpoint: Option<provider_catalog::ModelEndpoint>,
     #[serde(default)]
     cwd: Option<PathBuf>,
+    /// A deliberate `session.cwd.set` choice. On reopen it wins over the
+    /// project workspace, matching upstream's pinned session cwd.
+    #[serde(default)]
+    cwd_explicit: bool,
     #[serde(default)]
     creation_key: Option<String>,
     #[serde(default)]
@@ -1381,8 +1414,17 @@ impl Shared {
         }
         // A scheduled job names its own working directory; a project the chat belongs to must not
         // move its tools somewhere else.
-        let workspace = match settings.cwd.clone().filter(|_| settings.source == "scheduled") {
-            Some(cwd) => Some(cwd),
+        let workspace = match settings.cwd.clone().filter(|_| settings.source == "scheduled" || settings.cwd_explicit) {
+            // Heal a deleted explicit cwd to its nearest existing ancestor so
+            // resume never bricks; recreating the directory restores it.
+            // Scheduled sessions are exempt: their uncertain-admission
+            // recovery must keep failing to open on a missing workdir rather
+            // than resubmit against the wrong directory.
+            Some(cwd) => Some(if settings.source == "scheduled" {
+                cwd
+            } else {
+                cwd.ancestors().find(|a| a.is_dir()).map(std::path::Path::to_path_buf).unwrap_or(cwd)
+            }),
             None => self.library.workspace_for_session(id).map_err(RpcError::internal)?.or_else(|| settings.cwd.clone()),
         };
         let actual_workspace = workspace.clone().unwrap_or_else(|| dir.join("workspace"));
@@ -1423,6 +1465,12 @@ impl Shared {
         }
         if !settings.is_telegram_session() {
             engine.set_plugin_runtime(self.plugin_runtime(&profile).await);
+        }
+        // Canonical Bot Chat: roster protocol + message_agent DM tool gate.
+        if summary.title == hermes_library::BOT_CHAT_TITLE
+            && let Some(name) = summary.bot.as_deref().filter(|name| !name.starts_with("group:"))
+        {
+            engine.set_bot_chat(name.to_owned());
         }
         settings.cwd = Some(actual_workspace);
         if settings.source.is_empty() {
@@ -1738,8 +1786,14 @@ impl Shared {
         let label = optional_string(params, "profile")?;
         let explicit = optional_string(params, "profile_id")?;
         let nested = optional_string(&params["ref"], "profile_id")?;
-        if label.is_some_and(|p| p != self.profile_name && p != self.profile_id)
-            || [explicit, nested].into_iter().flatten().any(|p| p != self.profile_id)
+        // bot_relay.deliver names its target profile and bot_delivery.list its
+        // sender profile; bot_relay.cancel/settle name the target home the
+        // receipt lives under. None is this gateway's routing label, so the
+        // label check would refuse every cross-profile relay call before its
+        // handler resolves the name (unknown names still answer 4092 there).
+        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list" | "bot_relay.cancel" | "bot_relay.settle")
+            && (label.is_some_and(|p| p != self.profile_name && p != self.profile_id)
+                || [explicit, nested].into_iter().flatten().any(|p| p != self.profile_id))
         {
             return Err(RpcError::new(4001, "unsupported_profile", "This gateway serves a different profile"));
         }
@@ -1822,6 +1876,8 @@ impl Shared {
                     .await
             }
             "session.resume" | "session.activate" => self.resume(params, peer).await,
+            "session.branch" => self.branch(params, peer, false).await,
+            "session.branch_whole" => self.branch(params, peer, true).await,
             "session.history" => {
                 let session = self.resolve(params).await?;
                 let sid = lock(&session.summary).id.clone();
@@ -1868,14 +1924,41 @@ impl Shared {
                 Ok(json!({"session_id":sid,"format":format.normalized(),"filename":filename,
                     "content":content,"message_count":document["message_count"]}))
             }
+            "session.transcript" => {
+                let session = self.resolve(params).await?;
+                let sid = lock(&session.summary).id.clone();
+                let messages = {
+                    let view = lock(&session.view);
+                    transcript(&sid, &view.history, Some(&view.authority))
+                };
+                stored_transcript_page(&sid, params, messages)
+            }
+            "session.stats" => {
+                let session = self.resolve(params).await?;
+                let info = self.info(&session);
+                let sid = lock(&session.summary).id.clone();
+                let (messages, turn_count, compression_count) = {
+                    let view = lock(&session.view);
+                    (
+                        transcript(&sid, &view.history, Some(&view.authority)),
+                        view.history.turns.len(),
+                        view.history.active_summary().map_or(0, |summary| summary.compressions),
+                    )
+                };
+                Ok(session_stats_document(&sid, &info, messages, turn_count, compression_count))
+            }
             "session.events.since" => self.replay(params, peer).await,
+            "session.events.stats" => self.events_stats().await,
             "file.attach" => self.attach_file(params,peer).await,
             "prompt.submit" => self.submit(params, peer).await,
+            "prompt.background" => self.submit_background_rpc(params, peer).await,
             "prompt.resume_parked" => self.resume_parked(params, peer).await,
             "prompt.resolve_unknown" => self.resolve_unknown(params, peer).await,
-            "prompt.replace_queued" | "session.steer" | "session.redirect" | "clarify.respond" => {
+            "prompt.replace_queued" | "prompt.steer_queued" | "session.steer" | "session.redirect" | "clarify.respond" => {
                 self.native_turn_control(method, params, peer).await
             }
+            "session.control" => self.session_control(params, peer).await,
+            "session.control.read" => self.session_control_read(params, peer).await,
             "prompt.receipt" => {
                 let session = self.attached(params, peer).await?;
                 let id = required_string(params, "admission_id")?;
@@ -2155,6 +2238,7 @@ impl Shared {
             "session.title" | "session.mutate" => {
                 self.mutate(params, peer, method == "session.mutate").await
             }
+            "session.cwd.set" => self.set_session_cwd(params, peer).await,
             "session.rewind.preview" => {
                 require_recovery_owner(peer)?;
                 let session = self.attached(params, peer).await?;
@@ -2170,6 +2254,8 @@ impl Shared {
                 }
                 Ok(json!({"closed":true}))
             }
+            "session.detach" => self.detach_session(params, peer).await,
+            "session.account_usage" => self.account_usage(params).await,
             _ => {
                 let Some((adapter, operation)) = self.messaging.stock_method(method) else {
                     return self.profile_method(method, params, peer).await;
@@ -2308,6 +2394,88 @@ impl Shared {
             ));
         }
         Ok(session)
+    }
+
+    /// `session.detach {session_id, subscription_id, end_reason?}`: this peer hands the
+    /// session back without closing it. A subscription this peer does not hold answers
+    /// `detached:false` (upstream's mismatch verdict, never an error); a held one is
+    /// dropped, so the peer can no longer submit, while the session keeps running for
+    /// its other viewers or the next peer to resume it. With `end_reason` (a short
+    /// snake_case label, as upstream stamps on the row) and no viewer left, an idle
+    /// session is evicted like `session.close` — its stored row stays resumable.
+    async fn detach_session(&self, params: &Value, peer: &Peer) -> RpcResult {
+        let id = required_string(params, "session_id")?.to_owned();
+        let subscription_id = required_string(params, "subscription_id")?.to_owned();
+        let end_reason = optional_string(params, "end_reason")?;
+        if let Some(reason) = end_reason {
+            let valid = reason.len() <= 32
+                && reason.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                && reason.chars().all(|c| c.is_ascii_lowercase() || c == '_');
+            if !valid {
+                return Err(RpcError::invalid("end_reason must be a short snake_case label"));
+            }
+        }
+        let refused = json!({"session_id":id,"subscription_id":subscription_id,"detached":false});
+        // Hold the session-table lock across the subscription check, the
+        // unsubscribe, and the idle check + removal (as `session.close`
+        // does). `session.resume` opens sessions under the same lock, so
+        // another client cannot resume the session between the idle check
+        // and the removal and then lose its live object to the eviction.
+        let mut sessions = self.sessions.lock().await;
+        let Some(session) = sessions.get(&id).cloned() else {
+            return Ok(refused);
+        };
+        if subscription_id != format!("{}:{id}", peer.id)
+            || !lock(&session.peers).contains_key(&peer.id)
+        {
+            return Ok(refused);
+        }
+        peer.unsubscribe(&session, &id);
+        if end_reason.is_some()
+            && Arc::strong_count(&session) == 2
+            && Self::detached_idle(&session)
+        {
+            sessions.remove(&id);
+        }
+        Ok(json!({"session_id":id,"subscription_id":subscription_id,"detached":true}))
+    }
+
+    /// `session.account_usage {session_id}`: the account blocks for the route this
+    /// session runs, in upstream's `SessionAccountUsage` shape. Mercury tracks no
+    /// per-session provider usage and has no Nous account view, so only fields the
+    /// session's own route can source are filled: OpenCode Go window lines when the
+    /// route is OpenCode Go, and `nous_route` from the route itself (a `nous/` model
+    /// or the Nous inference host, upstream's rule). Everything else stays empty or
+    /// null rather than a fabricated zero.
+    async fn account_usage(&self, params: &Value) -> RpcResult {
+        let session = self.resolve(params).await?;
+        let config = lock(&session.config).clone();
+        let nous_route = config.model.starts_with("nous/")
+            || config.base_url.to_ascii_lowercase().contains("inference-api.nousresearch.com");
+        let mut lines = Vec::new();
+        if config.kind.is_opencode_go()
+            && let Ok(usage) = hermes_engine::models::opencode_go_usage(config).await
+        {
+            for (label, window) in [
+                ("Rolling", usage.rolling),
+                ("Weekly", usage.weekly),
+                ("Monthly", usage.monthly),
+            ] {
+                if let Some(window) = window {
+                    let mut line = format!("{label} window");
+                    if let Some(percent) = window.percent {
+                        line.push_str(&format!(": {percent:.0}% used"));
+                    }
+                    if let Some(resets_at) = &window.resets_at {
+                        line.push_str(&format!(" (resets {resets_at})"));
+                    }
+                    if window.percent.is_some() || window.resets_at.is_some() {
+                        lines.push(line);
+                    }
+                }
+            }
+        }
+        Ok(json!({"lines":lines,"nous_lines":[],"nous_route":nous_route,"nous_usage":Value::Null}))
     }
 
     async fn create(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
@@ -2484,7 +2652,7 @@ impl Shared {
             }
             let model = model.or_else(|| provider.endpoint.as_ref().map(|_| provider.config.model));
             let mut prepared = Settings {
-                source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, creation_key: key.clone(),
+                source: source.into(), channel_route: None, model, model_endpoint: provider.endpoint, cwd, cwd_explicit: false, creation_key: key.clone(),
                 creation_fingerprint: Some(fingerprint.clone()), metadata_revision: 0,
                 execution_generation: 0, generation_options: options, memory_binding: None, governed_memory: None, shell_policy: None,
             };
@@ -2544,6 +2712,98 @@ impl Shared {
         let snapshot = self.snapshot(&session, peer, false);
         drop(sessions);
         Ok(snapshot)
+    }
+
+    /// `session.branch` (and `session.branch_whole` with `omit_messages`):
+    /// fork a live session into a stored child that shares the parent's
+    /// transcript so far. The result is the child's snapshot plus the
+    /// upstream `title` and `parent` (the source session id) fields.
+    async fn branch(self: &Arc<Self>, params: &Value, peer: &Peer, omit_messages: bool) -> RpcResult {
+        let source_id = required_string(params, "session_id")?;
+        let name = optional_string(params, "name")?.filter(|s| !s.trim().is_empty());
+        if name.is_some_and(|name| name.chars().count() > 200) {
+            return Err(RpcError::invalid("name is limited to 200 characters"));
+        }
+        // Upstream counts visible history rows; Mercury's transcript unit is
+        // the turn, so `count` keeps the first `count` turns. A count of 0
+        // copies the whole history, exactly as upstream treats it.
+        let count = if omit_messages {
+            None
+        } else {
+            match params.get("count") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .ok_or_else(|| RpcError::invalid("count must be a positive integer"))?,
+                ),
+            }
+        };
+        let key = optional_string(params, "idempotency_key")?.map(str::to_owned);
+        if matches!(&key, Some(k) if k.is_empty() || k.len() > 256) {
+            return Err(RpcError::invalid(
+                "request identity must contain 1-256 bytes",
+            ));
+        }
+        let source = self.resolve(params).await?;
+        if let Some(actor) = peer.member {
+            let summary = lock(&source.summary).clone();
+            self.authorize_member_session(&actor, &summary, &["view_session"])?;
+        }
+        if lock(&source.view).history.turns.is_empty() {
+            return Err(RpcError::new(
+                4008,
+                "nothing_to_branch",
+                "nothing to branch — send a message first",
+            ));
+        }
+        if !Self::has_session_capacity(&mut *self.sessions.lock().await) {
+            return Err(RpcError::new(
+                4001,
+                "session_limit",
+                "Close an idle session before creating another",
+            ));
+        }
+        let key = peer.member.zip(key.as_deref()).map_or(key.clone(), |(actor, key)| {
+            Some(format!("teams:{}:{key}", actor.member()))
+        });
+        let summary = self
+            .library
+            .branch_session_keyed(
+                source_id,
+                name,
+                count.map(|count| count as usize),
+                key.as_deref(),
+            )
+            .map_err(RpcError::internal)?;
+        if !summary.directory.join("gateway.json").exists() {
+            // The child inherits the parent's route and workspace; its
+            // creation identity and memory binding stay its own.
+            let mut settings = lock(&source.settings).clone();
+            settings.creation_key = None;
+            settings.creation_fingerprint = None;
+            settings.memory_binding = None;
+            settings.governed_memory = None;
+            settings.metadata_revision = 0;
+            settings.execution_generation = 0;
+            settings.save(&summary.directory).map_err(RpcError::internal)?;
+        }
+        let session = self.session(&summary.id).await?;
+        // Keep registry membership through the first subscription, as create does.
+        let sessions = self.sessions.lock().await;
+        if !sessions.get(&summary.id).is_some_and(|live| Arc::ptr_eq(live, &session)) {
+            return Err(RpcError::new(4004, "not_found", "The conversation was removed while opening it"));
+        }
+        if let Some(actor) = peer.member {
+            let child = lock(&session.summary).clone();
+            self.authorize_member_session(&actor, &child, &["view_session"])?;
+        }
+        peer.subscribe(&session, &summary.id);
+        let mut result = self.snapshot(&session, peer, omit_messages);
+        drop(sessions);
+        result["title"] = json!(summary.title);
+        result["parent"] = json!(source_id);
+        Ok(result)
     }
 
     async fn list(self: &Arc<Self>, params: &Value, peer: &Peer, active: bool) -> RpcResult {
@@ -2710,6 +2970,25 @@ impl Shared {
             self.authorize_member_session(&actor, summary, &["view_approvals"]).is_ok()
         })
     }
+    async fn events_stats(&self) -> RpcResult {
+        // Stock ``event_replay.replay_stats``: process-wide replay-buffer
+        // occupancy. Mercury has no separate process cap; the process bound
+        // is the per-session cap times the session cap.
+        let sessions: Vec<_> = self.sessions.lock().await.values().cloned().collect();
+        let (mut counted, mut events, mut bytes) = (0usize, 0usize, 0usize);
+        for session in &sessions {
+            let view = lock(&session.view);
+            if view.sequence > 0 {
+                counted += 1;
+            }
+            events += view.replay.len();
+            bytes += view.replay_bytes;
+        }
+        Ok(json!({"sessions":counted,"events":events,"bytes":bytes,
+            "max_per_session":MAX_REPLAY_EVENTS,"max_bytes_per_session":MAX_REPLAY_BYTES,
+            "max_bytes_process":MAX_SESSIONS * MAX_REPLAY_BYTES}))
+    }
+
     async fn replay(&self, params: &Value, peer: &Peer) -> RpcResult {
         // Like the upstream shared client, reconnect replay can precede resume.
         let session = self.resolve(params).await?;
@@ -3136,6 +3415,104 @@ impl Shared {
         self.emit(&session, "session.updated", receipt.clone());
         self.emit(&session, "session.info", self.info(&session));
         Ok(receipt)
+    }
+
+    /// `session.cwd.set`: re-root an idle session's file tools at a new
+    /// directory. The live engine (and cached member variants) move first,
+    /// then the persisted settings, so tools never run from a directory the
+    /// saved session does not name. Refresh the `session.info` view after.
+    async fn set_session_cwd(&self, params: &Value, peer: &Peer) -> RpcResult {
+        let raw = required_string(params, "cwd")?;
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err(RpcError::invalid("cwd required"));
+        }
+        let expanded = if raw == "~" {
+            std::env::var_os("HOME").map(std::path::PathBuf::from)
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(rest))
+        } else {
+            Some(std::path::PathBuf::from(raw))
+        };
+        let Some(candidate) = expanded else {
+            return Err(RpcError::invalid("cwd home directory is not available"));
+        };
+        if !candidate.is_absolute() {
+            return Err(RpcError::invalid("cwd must be an absolute path"));
+        }
+        let target = fs::canonicalize(&candidate)
+            .map_err(|error| RpcError::invalid(format!("cwd cannot be opened: {error}")))?;
+        if !target.is_dir() {
+            return Err(RpcError::invalid("cwd must be an existing directory"));
+        }
+        let session = self.attached(params, peer).await?;
+        self.require_admission()?;
+        {
+            let view = lock(&session.view);
+            if view.running {
+                return Err(RpcError::fenced(
+                    "session_busy",
+                    "Change the working directory after the turn finishes",
+                    &view,
+                ));
+            }
+        }
+        let previous = lock(&session.settings).cwd.clone();
+        {
+            // Lock order matches run_turn: engine, then member engines, then
+            // view. A turn admitted in the gap is refused here, before tools
+            // move, instead of running from the old root.
+            let mut engine = session.engine.lock().await;
+            {
+                let view = lock(&session.view);
+                if view.running {
+                    return Err(RpcError::fenced(
+                        "session_busy",
+                        "Change the working directory after the turn finishes",
+                        &view,
+                    ));
+                }
+            }
+            engine.set_workspace_root(&target).map_err(RpcError::internal)?;
+            let mut members = session.member_engines.lock().await;
+            for variant in members.values_mut() {
+                variant.set_workspace_root(&target).map_err(RpcError::internal)?;
+            }
+        }
+        // The lock order is shared with info(): summary, settings, config, view.
+        let save_result = {
+            let _summary = lock(&session.summary);
+            let mut settings = lock(&session.settings);
+            let _config = lock(&session.config);
+            let mut view = lock(&session.view);
+            let mut saved = settings.clone();
+            saved.cwd = Some(target.clone());
+            saved.cwd_explicit = true;
+            saved.metadata_revision += 1;
+            if let Some(policy) = &mut saved.shell_policy {
+                policy.cwd = target.clone();
+            }
+            let result = saved.save(&session.dir);
+            if result.is_ok() {
+                *settings = saved;
+                view.revision += 1;
+            }
+            result
+        };
+        if let Err(error) = save_result {
+            if let Some(previous) = previous {
+                let mut engine = session.engine.lock().await;
+                let _ = engine.set_workspace_root(&previous);
+                let mut members = session.member_engines.lock().await;
+                for variant in members.values_mut() {
+                    let _ = variant.set_workspace_root(&previous);
+                }
+            }
+            return Err(RpcError::internal(error));
+        }
+        let info = self.info(&session);
+        self.emit(&session, "session.info", info.clone());
+        Ok(info)
     }
 
     fn hold_hosted_turn_unknown(
@@ -3674,6 +4051,14 @@ impl Shared {
         match event {
             Event::Subagent(progress) => self.emit(session, "subagent.progress", serde_json::to_value(&progress).unwrap_or_default()),
             Event::MemoryRecall(status) => self.emit(session, "memory.recall", serde_json::to_value(status).unwrap_or_default()),
+            // Stock Hermes sends `session.usage` with a `usage` object; this one describes the latest request.
+            Event::Usage(record) => {
+                let mut usage = usage_fields(&record.model, &record.usage);
+                if let Some(tier) = record.cache_ttl {
+                    usage["cache_ttl"] = json!(tier);
+                }
+                self.emit(session, "session.usage", json!({"usage": usage, "latest": true}))
+            }
             Event::Warning(message) => self.emit(session, "message.warning", json!({"message":message})),
             Event::Clarification { question, choices, answer } => {
                 if stream.unattended {
@@ -4027,6 +4412,133 @@ fn export_filename(session_id: &str, format: ExportFormat) -> String {
 fn session_export_document(session_id: &str, info: &Value, messages: Vec<Value>) -> Value {
     json!({"id":session_id,"title":info["title"],"source":info["source"],"model":info["model"],
         "started_at":info["started_at"],"message_count":messages.len(),"messages":messages})
+}
+
+/// One page of the live transcript in the upstream `StoredTranscriptResult` shape.
+/// Mercury pages its in-memory transcript by decimal-offset cursor (upstream cursors are
+/// opaque lineage cursors); `reset` stays false because this live view has no rotated
+/// segment. A `subagent_id` names a child this verb does not read here, so it answers
+/// `available: false` with no rows, as upstream does for a foreign child.
+fn stored_transcript_page(
+    session_id: &str,
+    params: &Value,
+    messages: Vec<Value>,
+) -> std::result::Result<Value, RpcError> {
+    let limit = match params.get("limit") {
+        None | Some(Value::Null) => 100usize,
+        Some(value) => {
+            let limit = value
+                .as_u64()
+                .ok_or_else(|| RpcError::invalid("limit must be an integer"))?;
+            usize::try_from(limit)
+                .ok()
+                .filter(|limit| (1..=500).contains(limit))
+                .ok_or_else(|| RpcError::invalid("limit must be between 1 and 500"))?
+        }
+    };
+    let order = match params.get("order") {
+        None | Some(Value::Null) => "oldest",
+        Some(value) => match value.as_str() {
+            Some(order @ ("oldest" | "latest")) => order,
+            _ => return Err(RpcError::invalid("order must be oldest or latest")),
+        },
+    };
+    if let Some(inline) = params.get("inline_images")
+        && !inline.is_null()
+        && !inline.is_boolean()
+    {
+        return Err(RpcError::invalid("inline_images must be a boolean"));
+    }
+    if let Some(subagent_id) = optional_string(params, "subagent_id")? {
+        return Ok(json!({"session_id":session_id,"rows":[],"messages":[],"count":0,
+            "next_cursor":null,"reset":false,"subagent_id":subagent_id,"available":false}));
+    }
+    let offset = match optional_string(params, "cursor")? {
+        None => 0usize,
+        Some(cursor) => cursor
+            .parse::<usize>()
+            .map_err(|_| RpcError::invalid("cursor was not issued by this read"))?,
+    };
+    if offset > messages.len() {
+        return Err(RpcError::invalid("cursor was not issued by this read"));
+    }
+    let mut ordered = messages;
+    if order == "latest" {
+        ordered.reverse();
+    }
+    let end = offset.saturating_add(limit).min(ordered.len());
+    let rows: Vec<Value> = ordered[offset..end]
+        .iter()
+        .map(|message| {
+            let mut row = message.clone();
+            row["row_kind"] = json!("message");
+            row
+        })
+        .collect();
+    let next_cursor = (end < ordered.len()).then(|| end.to_string());
+    let count = rows.len();
+    Ok(json!({"session_id":session_id,"rows":rows.clone(),"messages":rows,"count":count,
+        "next_cursor":next_cursor,"reset":false}))
+}
+
+/// Session counters derived only from the live transcript and `session.info`.
+/// Token counters stay zero: the gateway records no provider usage per session
+/// (upstream also answers zeros before an agent has run).
+fn session_stats_document(
+    session_id: &str,
+    info: &Value,
+    messages: Vec<Value>,
+    turn_count: usize,
+    compression_count: u32,
+) -> Value {
+    let mut counts_by_role: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut tool_call_count = 0usize;
+    let mut first_timestamp: Option<f64> = None;
+    let mut last_timestamp: Option<f64> = None;
+    for message in &messages {
+        if let Some(role) = message["role"].as_str() {
+            *counts_by_role.entry(role).or_default() += 1;
+        }
+        if let Some(calls) = message["tool_calls"].as_array() {
+            tool_call_count += calls.len();
+        }
+        if let Some(timestamp) = message["timestamp"].as_f64().filter(|value| value.is_finite()) {
+            first_timestamp = Some(first_timestamp.map_or(timestamp, |first| first.min(timestamp)));
+            last_timestamp = Some(last_timestamp.map_or(timestamp, |last| last.max(timestamp)));
+        }
+    }
+    json!({
+        "session_id": session_id,
+        "message_count": messages.len(),
+        "counts_by_role": counts_by_role,
+        "turn_count": turn_count,
+        "tool_call_count": tool_call_count,
+        "first_timestamp": first_timestamp,
+        "last_timestamp": last_timestamp,
+        "started_at": info["started_at"],
+        "model": info["model"],
+        "provider": info["provider"],
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "reasoning_tokens": 0,
+        "api_calls": 0,
+        "last_prompt_tokens": 0,
+        "context_tokens": 0,
+        "context_length": null,
+        "config_context_length": null,
+        "context_source": null,
+        "compression_count": compression_count,
+        "avg_latency_s": null,
+        "tokens_per_s": null,
+        "last_turn_tokens": 0,
+        "rate_limit": null,
+        "active_subagents": 0,
+    })
 }
 
 /// Whether a settings/object key names a credential, so its string value

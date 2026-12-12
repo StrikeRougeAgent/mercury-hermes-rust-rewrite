@@ -7,7 +7,7 @@ use hermes_engine::settings::ProfileSettings;
 
 /// Where each supported setting lives in `config.yaml`, and its Mercury name. The first path
 /// found wins, so `agent.max_turns` is read before the older top-level `max_turns`.
-const SETTINGS: [(&[&str], &str); 17] = [
+const SETTINGS: [(&[&str], &str); 18] = [
     (&["timezone"], "timezone"),
     (&["agent", "max_turns"], "max_turns"),
     (&["max_turns"], "max_turns"),
@@ -31,6 +31,7 @@ const SETTINGS: [(&[&str], &str); 17] = [
         &["tool_output", "max_line_length"],
         "tool_output_line_length",
     ),
+    (&["prompt_caching", "cache_ttl"], "prompt_cache_ttl"),
 ];
 
 impl Library {

@@ -340,6 +340,7 @@ async fn completion(
     let body = concat!(
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":400,\"completion_tokens\":9,\"prompt_tokens_details\":{\"cached_tokens\":300}}}\n\n",
         "data: [DONE]\n\n",
     );
     (
@@ -452,18 +453,36 @@ async fn the_next_turn_uses_the_provider_saved_over_the_gateway_rpc() {
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
+    let reported = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut reported = None;
         loop {
             let Ok(ClientMessage::Event(event)) = events.recv().await else {
                 continue;
             };
+            let event = event.get("params").unwrap_or(&event).clone();
+            if event["type"] == "session.usage" {
+                reported = Some(event["payload"].clone());
+            }
             if event["type"] == "message.complete" {
-                break;
+                break reported;
             }
         }
     })
     .await
-    .unwrap();
+    .unwrap()
+    .expect("the reply's usage reaches the client before it completes");
+    let usage = &reported["usage"];
+    assert_eq!(reported["latest"], true);
+    assert_eq!(
+        (&usage["model"], &usage["input"], &usage["output"], &usage["cache_read"]),
+        (&json!("saved-model"), &json!(100), &json!(9), &json!(300))
+    );
+    assert_eq!((&usage["prompt"], &usage["cache_hit_pct"]), (&json!(400), &json!(75)));
+    let totals = gateway_client
+        .request("session.usage", json!({"session_id":sid}))
+        .await
+        .unwrap();
+    assert_eq!((&totals["prompt"], &totals["cache_hit_pct"]), (&json!(400), &json!(75)));
 
     assert_eq!(
         provider.authorization.lock().unwrap().as_deref(),

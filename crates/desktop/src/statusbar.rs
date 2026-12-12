@@ -48,7 +48,35 @@ pub(super) struct State {
     pub turn_started: Option<Instant>, stream_started: Option<Instant>, last_text: Option<Instant>, stream_bytes: usize,
     /// Output rate of the latest reply, estimated from streamed text (about 4 bytes per token).
     pub tokens_per_second: Option<f64>,
+    pub cache: Cache,
     pub opened: Option<Instant>,
+}
+
+/// What the gateway last reported about the prompt cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Cache {
+    #[default]
+    Unreported,
+    /// Usage arrived, and nothing was read from the cache.
+    Missed,
+    /// The share of the prompt read from the cache, in percent.
+    Hit(u64),
+}
+
+impl Cache {
+    pub fn label(self) -> String {
+        match self {
+            Self::Hit(percent) => format!("{percent}%"),
+            Self::Unreported | Self::Missed => "—".into(),
+        }
+    }
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            Self::Unreported => "Prompt cache hit rate (not reported by this provider)",
+            Self::Missed => "Nothing was read from the prompt cache",
+            Self::Hit(_) => "Share of the prompt read from the prompt cache",
+        }
+    }
 }
 impl State {
     pub fn load(root: &Path) -> Self {
@@ -56,6 +84,12 @@ impl State {
             opened: Some(Instant::now()), ..Default::default() }
     }
     pub fn shows(&self, id: &str) -> bool { !self.preferences.hidden.contains(id) }
+    /// Reads a `usage` object from `session.usage`. Hermes leaves `cache_hit_pct` out when nothing was read.
+    pub fn usage_reported(&mut self, usage: &serde_json::Value) {
+        if usage.get("prompt").and_then(serde_json::Value::as_u64).is_some_and(|prompt| prompt > 0) {
+            self.cache = usage["cache_hit_pct"].as_u64().map_or(Cache::Missed, Cache::Hit);
+        }
+    }
     pub fn turn_started(&mut self) { self.turn_started = Some(Instant::now()); self.stream_started = None; self.last_text = None; self.stream_bytes = 0; }
     #[cfg(test)]
     pub fn streamed_bytes(&self) -> usize { self.stream_bytes }

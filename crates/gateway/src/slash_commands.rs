@@ -365,6 +365,47 @@ impl Shared {
         Ok(json!({"items":items}))
     }
 
+    /// Stock `complete.slash` (upstream `CompleteSlashParams`/`CompleteSlashResult`):
+    /// the composer `text` token filtered over the same catalog as `command.complete`,
+    /// returned as stock `CompletionItem` rows (`text`/`display`/`meta`/`kind`) carrying
+    /// the Mercury-native `canonical`/`description` fields, plus `replace_from`.
+    /// `session_id`/`profile` scope the catalog through `command_catalog` unchanged.
+    pub(super) async fn complete_slash(&self, params: &Value, peer: &Peer) -> RpcResult {
+        native_command(peer)?;
+        // Stock callers send the composer `text`; a Mercury-native caller may send the
+        // bare `prefix` `command.complete` accepts. Stock semantics: a `text` that does
+        // not start with `/` completes nothing.
+        let raw = match optional_string(params, "text")? {
+            Some(text) if text.starts_with('/') => text.to_owned(),
+            Some(_) => return Ok(json!({"items": []})),
+            None => match optional_string(params, "prefix")? {
+                Some(prefix) => format!("/{prefix}"),
+                None => return Ok(json!({"items": []})),
+            },
+        };
+        let mut prefix = format!("/{}", normalized_path(&raw));
+        if prefix.len() > 1 && raw.ends_with(char::is_whitespace) {
+            prefix.push(' ');
+        }
+        let catalog = self.command_catalog(params, peer).await?;
+        let items: Vec<_> = catalog
+            .canon
+            .iter()
+            .filter(|(path, _)| path.starts_with(&prefix))
+            .map(|(path, canonical)| {
+                let description = &catalog.commands[canonical].description;
+                json!({"text":path,"display":path,"meta":description,"kind":"command",
+                "canonical":canonical,"description":description})
+            })
+            .collect();
+        // Upstream counts columns in characters: the accepted item replaces from after
+        // the last space, or after the leading `/` for a bare command token.
+        let replace_from = raw
+            .rfind(' ')
+            .map_or(1, |space| raw[..space].chars().count() + 1);
+        Ok(json!({"items":items,"replace_from":replace_from}))
+    }
+
     async fn command_help(&self, args: &str, params: &Value, peer: &Peer) -> RpcResult {
         let catalog = self.command_catalog(params, peer).await?;
         if !args.trim().is_empty() {
@@ -624,6 +665,105 @@ mod tests {
             contributions: Vec::new(),
             handle: None,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn complete_slash_returns_stock_shaped_matches_for_slash_text() {
+        let home = TempDir::new().unwrap();
+        let config = Config {
+            kind: Default::default(),
+            commandcode_env_zdr: None,
+            cliproxyapi: None,
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "fixture-model".into(),
+            api_key: String::new(),
+        };
+        let gateway = Gateway::start(GatewayConfig::new(home.path(), config))
+            .await
+            .unwrap();
+        let peer = local_peer();
+        let texts = |result: &Value| {
+            result["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["text"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        // A bare `/` browses the catalog; a token filters it exactly like
+        // `command.complete` filters by `prefix`.
+        let slash = rpc(
+            &gateway.shared,
+            &peer,
+            "complete.slash",
+            json!({"text": "/st"}),
+        )
+        .await
+        .unwrap();
+        let native = rpc(
+            &gateway.shared,
+            &peer,
+            "command.complete",
+            json!({"prefix": "st"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(texts(&slash), texts(&native));
+        assert!(texts(&slash).contains(&"/status".to_owned()));
+        assert_eq!(slash["replace_from"], 1);
+        let first = &slash["items"][0];
+        assert_eq!(first["display"], first["text"]);
+        assert_eq!(first["kind"], "command");
+        assert_eq!(first["meta"], first["description"]);
+        assert!(first["canonical"].as_str().is_some_and(|name| !name.is_empty()));
+
+        // Stock params accept session/profile scoping without changing the shape.
+        let scoped = rpc(
+            &gateway.shared,
+            &peer,
+            "complete.slash",
+            json!({"text": "/st", "session_id": null, "profile": null}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(texts(&scoped), texts(&slash));
+
+        // No leading slash: stock completes nothing and reports no replace column.
+        let plain = rpc(
+            &gateway.shared,
+            &peer,
+            "complete.slash",
+            json!({"text": "st"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(plain["items"], json!([]));
+        assert!(plain["replace_from"].is_null());
+
+        // Unknown token: empty items, replace column after the `/`.
+        let missing = rpc(
+            &gateway.shared,
+            &peer,
+            "complete.slash",
+            json!({"text": "/no-such-command-xyz"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(missing["items"], json!([]));
+        assert_eq!(missing["replace_from"], 1);
+
+        // After a space the accepted item replaces from the next column.
+        let argument = rpc(
+            &gateway.shared,
+            &peer,
+            "complete.slash",
+            json!({"text": "/status "}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(argument["replace_from"], 8);
+        gateway.shutdown().await.unwrap();
     }
 
     #[test]

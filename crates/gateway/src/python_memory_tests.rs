@@ -123,7 +123,7 @@ async fn create(owner: &Arc<Shared>, peer: &Peer) -> String {
         .as_str()
         .or_else(|| response["stored_session_id"].as_str())
         .or_else(|| response["session"]["session_id"].as_str())
-        .unwrap_or_else(|| panic!("session identity missing: {response}"))
+        .expect("session identity missing")
         .to_owned()
 }
 
@@ -487,7 +487,7 @@ async fn restart_delivers_a_committed_pending_handoff_once() {
         }
         assert!(
             Instant::now() < limit,
-            "handoff was never acknowledged: {receipt}"
+            "handoff was never acknowledged"
         );
         sleep(Duration::from_millis(15)).await;
     }

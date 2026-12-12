@@ -509,9 +509,22 @@ async fn stock_history_pages_are_read_only_and_use_canonical_rows() {
     )
     .await;
     let oldest = value(get(&format!("{messages}?limit=1")).send().await.unwrap()).await;
+    let cursor = latest["pagination"]["next_cursor"].as_str().unwrap();
     assert_eq!(
         latest["pagination"],
-        json!({"limit":2,"offset":0,"order":"latest","returned":2})
+        json!({"limit":2,"offset":0,"order":"latest","returned":2,"has_more":true,"next_cursor":cursor})
+    );
+    let previous = value(
+        get(&format!("{messages}?order=latest&limit=2&before_cursor={cursor}"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(previous["messages"], older["messages"]);
+    assert_eq!(
+        previous["pagination"],
+        json!({"limit":2,"offset":0,"order":"latest","returned":1,"has_more":false,"next_cursor":null})
     );
     assert_eq!(latest["messages"][0]["content"], "Second");
     assert_eq!(latest["messages"][1]["tool_name"], "fixture_tool");

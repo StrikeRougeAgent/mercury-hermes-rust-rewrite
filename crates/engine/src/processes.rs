@@ -553,6 +553,12 @@ impl Registry {
 
     pub fn controls(&self) -> ProcessControls { self.controls.clone() }
 
+    /// Default directory for new launches. Jobs already running keep the
+    /// directory they were launched from.
+    pub(crate) fn set_cwd(&mut self, cwd: &Path) {
+        self.cwd = cwd.into();
+    }
+
     pub(crate) fn allow_checkpoints(&mut self, session_id: &str) {
         self.checkpoint_owner = Some(session_id.into());
     }
@@ -1072,6 +1078,25 @@ fn load_state(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_directory_changes_the_default_for_new_launches() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let next = home.path().join("next");
+        std::fs::create_dir(&next)?;
+        let mut session = crate::Session::open_in(home.path(), home.path())?;
+        session.enable_local_processes("cwd-test")?;
+        session.set_workspace_root(&next)?;
+        assert_eq!(session.workspace_root(), next.canonicalize()?);
+        assert!(session.set_workspace_root(&next.join("missing")).is_err());
+        assert_eq!(session.workspace_root(), next.canonicalize()?);
+        let registry = session.processes.as_ref().unwrap();
+        let mut launch: Launch = serde_json::from_value(json!({"command":"pwd"}))?;
+        assert_eq!(registry.launch_directory(&launch)?, next.canonicalize()?);
+        launch.workdir = Some(home.path().to_path_buf());
+        assert_eq!(registry.launch_directory(&launch)?, home.path().canonicalize()?);
+        Ok(())
+    }
 
     #[test]
     fn commands_register_process_group_cleanup() {

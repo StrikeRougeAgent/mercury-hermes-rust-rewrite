@@ -84,34 +84,7 @@ fn variable(name: &str) -> bool {
 }
 
 fn environment(home: &Path) -> BTreeMap<String, String> {
-    read(home, ".env")
-        .into_iter()
-        .flat_map(|text| {
-            text.trim_start_matches('\u{feff}')
-                .lines()
-                .filter_map(|line| {
-                    let line = line.trim();
-                    let line = line.strip_prefix("export ").map_or(line, str::trim_start);
-                    let (name, raw) = line.split_once('=')?;
-                    let name = name.trim();
-                    if !variable(name) {
-                        return None;
-                    }
-                    let raw = raw.trim();
-                    let value = match raw.as_bytes().first() {
-                        Some(b'\'' | b'"') => {
-                            let quote = raw.chars().next()?;
-                            raw[1..].split_once(quote)?.0
-                        }
-                        _ => raw
-                            .split_once(" #")
-                            .map_or(raw, |(value, _)| value.trim_end()),
-                    };
-                    Some((name.to_owned(), value.to_owned()))
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
+    hermes_engine::shell::dotenv_values(home)
 }
 
 fn text(value: &Value) -> Option<&str> {
@@ -830,6 +803,13 @@ model:
         assert!(rows[0].preferred);
         assert_eq!(rows[0].config.base_url, "http://127.0.0.1:9317/");
         assert_eq!(rows[0].config.api_key, "local-fixture");
+
+        // Profile loads resolve keys afresh, including when two gateways use the same variable.
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join(".env"), "CPA_LOCAL_API_KEY=other-fixture\n").unwrap();
+        fs::write(home.path().join(".env"), "CPA_LOCAL_API_KEY=rotated-fixture\n").unwrap();
+        assert_eq!(endpoints(home.path())[0].config.api_key, "rotated-fixture");
+        assert_eq!(endpoints(other.path())[0].config.api_key, "other-fixture");
     }
 
     #[test]

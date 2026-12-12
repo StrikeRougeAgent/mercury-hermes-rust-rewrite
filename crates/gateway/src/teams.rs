@@ -554,7 +554,7 @@ impl Shared {
                 return Ok(());
             }
             Target::Profile => {
-                if method == "profiles.describe"
+                if matches!(method, "profiles.describe" | "profiles.get_asset")
                     && optional_string(params, "name")?
                         .is_some_and(|name| name != self.profile_name)
                 {
@@ -604,6 +604,12 @@ impl Shared {
                 self.registered_scope(profile, ScopeKind::Project, required_string(params, "id")?)?
                     .0
             }
+            Target::Project if method == "projects.project_sessions" => {
+                let id = optional_string(params, "project_id")?
+                    .or(optional_string(params, "id")?)
+                    .ok_or_else(denied)?;
+                self.registered_scope(profile, ScopeKind::Project, id)?.0
+            }
             // The existing handlers for these effects operate on host-owned data,
             // routes or command interpreters without a member resource boundary.
             _ => return Err(denied()),
@@ -649,7 +655,7 @@ impl Shared {
                 | Target::ProjectCollection => true,
                 Target::Session => member_session_effect(method, &params),
                 Target::SessionCreate => true,
-                Target::Project => method == "projects.get",
+                Target::Project => matches!(method, "projects.get" | "projects.project_sessions"),
                 Target::ProjectPath => true,
                 Target::Profile => self.authorize_member_rpc(actor, method, &params).is_ok(),
                 _ => false,
@@ -718,6 +724,7 @@ impl Shared {
                     .map(|action| json!({"action":action}))
                     .collect(),
             ),
+            ("cron.submit", vec![json!({"request_id":"catalog"})]),
         ] {
             for input in inputs {
                 add(actions::classify(method, &input));
@@ -1021,14 +1028,19 @@ fn member_profile_read(method: &str) -> bool {
         method,
         "profiles.describe"
             | "profiles.list"
+            | "profiles.get_asset"
+            | "spawn_tree.list"
+            | "spawn_tree.load"
             | "model.options"
             | "setup.status"
             | "setup.runtime_check"
+            | "verification.status"
             | "system.battery"
             | "llm.oneshot"
             | "commands.catalog"
             | "command.resolve"
             | "command.complete"
+            | "complete.slash"
             | "tools.list"
             | "tools.show"
             | "toolsets.list"
@@ -1046,14 +1058,21 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "session.info"
         | "session.status"
         | "session.export"
+        | "session.transcript"
+        | "session.stats"
         | "session.events.since"
+        | "session.events.stats"
         | "session.context_breakdown"
         | "session.usage"
+        | "session.account_usage"
         | "session.close"
+        | "session.detach"
         | "prompt.receipt"
+        | "session.control.read"
         | "plugins.memory.source_read"
         | "plugins.memory.archive_search"
         | "prompt.submit"
+        | "prompt.background"
         | "prompt.cancel"
         | "prompt.resolve_unknown"
         | "prompt.resume_parked"
@@ -1068,6 +1087,7 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "catalog.session.delete"
         | "session.delete" => true,
         "session.title" => true,
+        "session.cwd.set" => true,
         "session.mutate" => matches!(
             params["operation"].as_str(),
             Some("rename" | "model" | "rewind")
@@ -1087,7 +1107,15 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 153);
+        assert_eq!(methods.len(), 192);
+        assert!(!member_profile_read("profiles.configure"));
+        assert!(member_profile_read("spawn_tree.list"));
+        assert!(member_profile_read("spawn_tree.load"));
+        assert!(!member_profile_read("spawn_tree.save"));
+        assert!(member_profile_read("profiles.get_asset"));
+        assert!(!member_profile_read("profiles.set_asset"));
+        assert!(!member_profile_read("profiles.create"));
+        assert_eq!(actions::classify("reload.env", &json!({})).unwrap(), actions::Operation { target: Target::Profile, actions: &["reload_env"] });
         assert_eq!(actions::classify("session.context.refresh", &json!({})).unwrap().target, Target::UnscopedProfile);
         for method in methods {
             let params = match method {
@@ -1107,6 +1135,18 @@ mod tests {
                 actions::classify(method, &json!({})).map(|operation| operation.target),
                 Ok(Target::UnscopedProfile),
             );
+        }
+        // Bot-relay doors stay native-only: no member profile read, so members
+        // neither discover nor call them (bot_delivery.list opens other
+        // profiles' stores).
+        for method in ["bot_delivery.list", "bot_relay.cancel", "bot_relay.deliver", "bot_relay.outbox.drain", "bot_relay.reply", "bot_relay.roster.sync", "bot_relay.settle"] {
+            assert_eq!(
+                actions::classify(method, &json!({})).map(|operation| operation.target),
+                Ok(Target::UnscopedProfile),
+                "{method}"
+            );
+            assert!(!member_profile_read(method), "{method}");
+            assert!(!member_session_effect(method, &json!({})), "{method}");
         }
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

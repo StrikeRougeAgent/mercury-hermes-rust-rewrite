@@ -3,7 +3,7 @@
 //! SSH host details with ~/.ssh/config aliases, saved connections, tests and
 //! diagnostics. Tests are real: the remote test calls the gateway's
 //! `/api/status`, the SSH test runs `ssh` and asks the remote `hermes --version`.
-use super::{Hermes, Message, credential_files, gateway_oauth::{self, Status}, settings, ui};
+use super::{Hermes, Message, credential_files, gateway_oauth::{self, Status}, gateway_registry::{Gateway, Registry, MAX_LABEL}, settings, ui};
 use crate::appearance::text;
 use iced::{Alignment, Color, Element, Fill, Length, Task, widget::{Space, button, column, container, pick_list, row, text_input}};
 use hermes_engine::secret;
@@ -18,18 +18,30 @@ pub(super) enum Mode { #[default] Local, Remote, Cloud, Ssh }
 #[serde(default)]
 pub(super) struct Ssh { pub host: String, pub user: String, pub port: String, pub key: String, pub hermes_path: String, pub profile: String }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub(super) struct Saved { pub name: String, pub mode: Mode, pub url: String, pub ssh: Ssh, pub tls_ca: String }
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub(super) struct Config { pub mode: Mode, pub url: String, pub ssh: Ssh, pub saved: Vec<Saved>, pub tls_ca: String }
+pub(super) struct Config {
+    /// The live selection. The rest of the app routes from these four fields, and
+    /// `registry.active` names the saved gateway they mirror.
+    pub mode: Mode,
+    pub url: String,
+    pub ssh: Ssh,
+    pub tls_ca: String,
+    /// Version one's saved connections. Read once by `State::load`, migrated
+    /// into `registry`, and never written back.
+    #[serde(rename = "saved", skip_serializing)]
+    pub legacy: Vec<Gateway>,
+    pub registry: Registry,
+}
 
 #[derive(Clone, Debug)]
 pub(super) enum Action {
     Mode(Mode), Url(String), Token(String), TlsCa(String), Host(String), User(String), Port(String), Key(String), HermesPath(String), RemoteProfile(String),
-    Save, TestRemote, TestSsh, ConnectSsh, SshConnected(uuid::Uuid, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed, UseSaved(usize), ConnectSaved(usize), DisconnectSaved(usize), ConnectedSaved(String, String, Result<(), String>), RemoveSaved(usize), OpenLogs,
+    Save, TestRemote, TestSsh, ConnectSsh, SshConnected(uuid::Uuid, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed,
+    UseSaved(String), ConnectSaved(String), DisconnectSaved(String), ConnectedSaved(String, String, Result<(), String>), RemoveSaved(String), TestSaved(String),
+    RenameStart(String), RenameInput(String), RenameCommit, RenameCancel,
+    Filter(String),
+    OpenLogs,
     GatewaySignIn(String), GatewaySignedIn(uuid::Uuid, String, Result<(), String>), GatewaySignOut, GatewaySignedOut(String, Result<(), String>), CopyEnrollmentCode, HandoffUri(String), HandoffApprove, HandoffApproved(String, Result<(), String>), AskResetGatewaySignIns(bool), ResetUnreadableGatewaySignIns,
     CloudDiscover(Option<String>), CloudLoaded(u64, Result<hermes_engine::portal::CloudDiscovery, String>), CloudConnect(String), StockProfile(String),
     ProviderLoad, ProviderLoaded(u64, Result<serde_json::Value, String>),
@@ -89,6 +101,10 @@ pub(super) struct State {
     draft_tls_ca: String,
     route_attempt: Option<uuid::Uuid>,
     token: String, has_token: bool, name: String, dirty: bool,
+    /// The saved gateway whose label is being edited in place: (id, draft label).
+    renaming: Option<(String, String)>,
+    /// Narrows the saved-gateway list once it is long enough to need it.
+    filter: String,
     testing: bool, revision: u64, result: Option<Result<String, String>>, aliases: Vec<String>,
     /// The live SSH tunnel; chats run through it while it is up.
     pub tunnel: Option<super::ssh_tunnel::Tunnel>, connecting: bool,
@@ -101,6 +117,10 @@ pub(super) struct State {
 }
 
 fn path(root: &Path) -> PathBuf { root.join("connection.json") }
+
+/// `connection-display.ts` shows the filter only once the list is long enough
+/// that scanning it by eye stops working.
+const SEARCH_THRESHOLD: usize = 8;
 fn token_path(root: &Path, base: &str) -> PathBuf {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let digest = ring::digest::digest(&ring::digest::SHA256, base.trim().trim_end_matches('/').as_bytes());
@@ -131,6 +151,42 @@ fn delete_token(root: &Path, base: &str) -> Result<(), String> {
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
     let _lock = credential_files::lock(&path)?;
     credential_files::remove(&path)
+}
+
+/// Whether two gateway URLs reach the same server: scheme, host and port equal,
+/// only the path differs. Credentials are bound to a server, so they may follow a
+/// retyped path but never another host.
+fn same_authority(left: &str, right: &str) -> bool {
+    match (reqwest::Url::parse(left.trim()), reqwest::Url::parse(right.trim())) {
+        (Ok(left), Ok(right)) => left.scheme() == right.scheme() && left.host_str() == right.host_str() && left.port_or_known_default() == right.port_or_known_default(),
+        _ => false,
+    }
+}
+
+/// Move a sealed token to the URL it now belongs to. A token already saved for
+/// the new URL wins, and the one it replaced is retired rather than left behind.
+fn move_token(root: &Path, from: &str, to: &str) -> Result<(), String> {
+    let (from_path, to_path) = (token_path(root, from), token_path(root, to));
+    if from_path == to_path { return Ok(()); }
+    std::fs::create_dir_all(to_path.parent().unwrap()).map_err(|e| e.to_string())?;
+    let _lock = credential_files::lock(&to_path)?;
+    let sealed = match std::fs::read(&from_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
+    if !to_path.exists() { credential_files::replace(&to_path, &sealed)?; }
+    credential_files::remove(&from_path)?;
+    Ok(())
+}
+
+/// Retire the credentials a retargeted saved row used to own. A gateway still
+/// saved elsewhere keeps them; the same server keeps them under its new path.
+fn move_credentials(root: &Path, registry: &Registry, except: Option<&str>, previous: &str, next: &str) -> Result<(), String> {
+    let previous = previous.trim();
+    if previous.is_empty() || previous == next.trim() { return Ok(()); }
+    if registry.sharing_target(previous, except).is_some() { return Ok(()); }
+    if same_authority(previous, next) { move_token(root, previous, next) } else { delete_token(root, previous) }
 }
 
 fn migrate_token(root: &Path) -> Result<(), String> {
@@ -169,7 +225,24 @@ impl State {
     pub fn load(root: &Path) -> Self {
         // Protect a token saved by a version that stored it as text.
         let _ = migrate_token(root);
-        let config: Config = std::fs::read(path(root)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut config: Config = std::fs::read(path(root)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // Version one kept the saved rows beside the live selection, with no
+        // identity and no duplicate rule. Seed the registry from them once; from
+        // then on the registry is the only saved list the file carries.
+        let stored = std::mem::take(&mut config.legacy);
+        if config.registry.gateways.is_empty() {
+            config.registry.migrate(stored, config.mode, &config.url, &config.ssh, &config.tls_ca);
+        } else if let Some(entry) = config.registry.active().cloned() {
+            // The active row is what the live selection mirrors; a file edited by
+            // hand can disagree, and a row the person can see wins over a field
+            // they cannot.
+            config.mode = entry.mode;
+            config.url = entry.url;
+            config.ssh = entry.ssh;
+            config.tls_ca = entry.tls_ca;
+        } else {
+            let _ = config.registry.focus(config.mode, &config.url, &config.ssh, &config.tls_ca);
+        }
         // Bind the legacy single token only to the endpoint selected by that version.
         let legacy = root.join("connection-token");
         if !config.url.trim().is_empty() && legacy.is_file() {
@@ -209,7 +282,10 @@ impl State {
         self.result = None;
         if mode == Mode::Local {
             if self.config.mode != Mode::Local {
-                let config = Config { mode: Mode::Local, ..self.config.clone() };
+                // Local reaches this computer, so nothing remote is selected any
+                // more; leaving the old URL behind would make the saved row and
+                // the live selection disagree.
+                let config = Config { mode: Mode::Local, url: String::new(), ssh: Ssh::default(), tls_ca: String::new(), ..self.config.clone() };
                 self.result = Some(self.install_config(root, config).map(|_| "Using local gateway on this computer.".into()));
             } else {
                 self.dirty = false;
@@ -222,29 +298,68 @@ impl State {
         if self.selected_mode == Mode::Remote && self.draft_url.trim().is_empty() {
             return Err("Enter a remote URL before saving.".into());
         }
-        if self.selected_mode == Mode::Ssh {
-            super::ssh_tunnel::profile_flag(&self.draft_ssh.profile)?;
-        }
+        let mut config = self.config.clone();
+        config.mode = self.selected_mode;
+        config.url = self.draft_url.clone();
+        config.ssh = self.draft_ssh.clone();
+        config.tls_ca = self.draft_tls_ca.clone();
+        // Validate the edit and refuse a collision before anything is written: a
+        // rejected save must not replace the token of the row it collided with.
+        let (_, previous) = config.registry.follow(config.mode, &config.url, &config.ssh, &config.tls_ca)?;
+        self.install_config(root, config)?;
         if !self.token.trim().is_empty() {
             save_token(root, &self.draft_url, self.token.trim())?;
             self.token.clear();
             self.has_token = true;
             self.clear_stock_profiles();
         }
-        let config = Config {
-            mode: self.selected_mode,
-            url: self.draft_url.clone(),
-            ssh: self.draft_ssh.clone(),
-            tls_ca: self.draft_tls_ca.clone(),
-            ..self.config.clone()
-        };
-        self.install_config(root, config)?;
+        // Only now that the new selection is committed may the old target's
+        // credentials be retired; a failed save leaves them where they were.
+        let mut note = String::new();
+        if let Some(previous) = previous {
+            let except = self.config.registry.active.clone();
+            if let Err(error) = move_credentials(root, &self.config.registry, except.as_deref(), &previous.url, &self.draft_url) {
+                note = format!(" Its previous sign-in could not be retired: {error}");
+            }
+        }
         self.dirty = false;
-        Ok("Saved for the next restart.".into())
+        Ok(format!("Saved for the next restart.{note}"))
     }
-    fn install_config(&mut self, root: &Path, config: Config) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?;
-        credential_files::replace(&path(root), &bytes)?;
+    fn adopt(&mut self, root: &Path, id: &str) -> Result<Gateway, String> {
+        let mut config = self.config.clone();
+        let entry = config.registry.activate(id)?;
+        config.mode = entry.mode;
+        config.url = entry.url.clone();
+        config.ssh = entry.ssh.clone();
+        config.tls_ca = entry.tls_ca.clone();
+        self.install_config(root, config)?;
+        self.selected_mode = entry.mode;
+        self.draft_url = entry.url.clone();
+        self.draft_ssh = entry.ssh.clone();
+        self.draft_tls_ca = entry.tls_ca.clone();
+        self.token.clear();
+        self.has_token = token_path(root, &entry.url).is_file();
+        Ok(entry)
+    }
+    fn install_config(&mut self, root: &Path, mut config: Config) -> Result<(), String> {
+        // A live selection that is not the active row's target is a switch: adopt
+        // the row that already reaches it (or name it in a new row), so a gateway
+        // can never be selected without appearing in the list.
+        config.registry.focus(config.mode, &config.url, &config.ssh, &config.tls_ca)?;
+        let config = credential_files::try_update_json::<Config>(&path(root), |stored| {
+            if stored.registry.gateways.is_empty() || stored.registry == self.config.registry {
+                // First migration or no concurrent edits.
+                *stored = config;
+            } else {
+                stored.registry.apply_edits(&self.config.registry, &config.registry)?;
+                let active = stored.registry.active().ok_or("The selected gateway was removed in another window.")?;
+                stored.mode = active.mode;
+                stored.url = active.url.clone();
+                stored.ssh = active.ssh.clone();
+                stored.tls_ca = active.tls_ca.clone();
+            }
+            Ok(())
+        })?;
         if (config.mode != Mode::Ssh || config.ssh != self.config.ssh)
             && let Some(tunnel) = self.tunnel.take()
         {
@@ -454,23 +569,45 @@ fn test_ssh(ssh: Ssh) -> Result<String, String> {
 
 pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     let Some(root) = app.library.as_ref().map(|l| l.root().to_owned()) else { return Task::none() };
-    if let Action::ConnectSaved(index) = action {
-        let Some(saved) = app.connections.config.saved.get(index).cloned() else { return Task::none() };
-        if saved.mode != Mode::Remote { app.connections.result = Some(Err("Connect this gateway from its connection settings.".into())); return Task::none(); }
-        let route = match super::remote::Route::remote(&root, &saved.url, &saved.tls_ca) {
-            Ok(route) => route,
-            Err(error) => { app.connections.result = Some(Err(error)); return Task::none(); }
-        };
-        let binding = route.view_key().unwrap_or_default();
-        let conn = app.pooled_gateway(root, route);
-        let name = saved.name;
-        return Task::perform(async move { conn.request("session.list", serde_json::json!({"scope":"stored","limit":1})).await.map(|_| ()) }, move |result| Message::Connection(Action::ConnectedSaved(name.clone(), binding.clone(), result)));
+    if let Action::ConnectSaved(id) = &action {
+        let Some(saved) = app.connections.config.registry.get(id).cloned() else { return Task::none() };
+        match saved.mode {
+            Mode::Remote => {
+                let route = match super::remote::Route::remote(&root, &saved.url, &saved.tls_ca) {
+                    Ok(route) => route,
+                    Err(error) => { app.connections.result = Some(Err(error)); return Task::none(); }
+                };
+                let binding = route.view_key().unwrap_or_default();
+                let conn = app.pooled_gateway(root, route);
+                let name = saved.label;
+                return Task::perform(async move { conn.request("session.list", serde_json::json!({"scope":"stored","limit":1})).await.map(|_| ()) }, move |result| Message::Connection(Action::ConnectedSaved(name.clone(), binding.clone(), result)));
+            }
+            Mode::Ssh => {
+                // The tunnel is the connection here, so opening it also selects it.
+                if let Err(error) = app.connections.adopt(&root, id) {
+                    app.connections.result = Some(Err(error));
+                    return Task::none();
+                }
+                return update(app, Action::ConnectSsh);
+            }
+            Mode::Cloud => { app.connections.result = Some(Err("Hermes Cloud agents connect from the Cloud tab.".into())); }
+            Mode::Local => { app.connections.result = Some(Err("This computer is already the local gateway.".into())); }
+        }
+        return Task::none();
     }
-    if let Action::DisconnectSaved(index) = action {
-        if let Some(saved) = app.connections.config.saved.get(index).cloned() {
-            let routes: Vec<_> = app.gateway_pool.keys().filter(|route| matches!(route, super::remote::Route::Remote { origin, .. } if origin == saved.url.trim().trim_end_matches('/'))).cloned().collect();
-            for route in routes { if let Err(error) = app.disconnect_gateway(&route) { app.connections.result = Some(Err(error)); return Task::none(); } }
-            app.connections.result = Some(Ok(format!("Disconnected “{}”.", saved.name)));
+    if let Action::DisconnectSaved(id) = &action {
+        if let Some(saved) = app.connections.config.registry.get(id).cloned() {
+            match disconnect_action(&saved, app.connections.config.mode, &app.connections.config.ssh) {
+                // The tunnel's URL is local, so the route sweep would report a
+                // disconnect while leaving it running.
+                Disconnect::Tunnel => return update(app, Action::DisconnectSsh),
+                Disconnect::NotConnected => app.connections.result = Some(Err(format!("“{}” is not connected.", saved.label))),
+                Disconnect::Routes => {
+                    let routes: Vec<_> = app.gateway_pool.keys().filter(|route| saved_route_matches(route, &saved.url)).cloned().collect();
+                    for route in routes { if let Err(error) = app.disconnect_gateway(&route) { app.connections.result = Some(Err(error)); return Task::none(); } }
+                    app.connections.result = Some(Ok(format!("Disconnected “{}”.", saved.label)));
+                }
+            }
         }
         return Task::none();
     }
@@ -604,35 +741,29 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         }
         Action::SaveNamed => {
             changed = false;
-            let name = state.name.trim().to_owned();
-            if name.is_empty() { state.result = Some(Err("Name this connection first.".into())); return Task::none(); }
-            if state.selected_mode == Mode::Ssh
-                && let Err(error) = super::ssh_tunnel::profile_flag(&state.draft_ssh.profile)
-            {
-                state.result = Some(Err(error));
-                return Task::none();
-            }
-            let entry = Saved { name: name.clone(), mode: state.selected_mode, url: state.draft_url.clone(), ssh: state.draft_ssh.clone(), tls_ca: state.draft_tls_ca.clone() };
+            let gateway = gateway_from_form(&state.name, state.selected_mode, &state.draft_url, &state.draft_ssh, &state.draft_tls_ca);
             let mut config = state.config.clone();
-            config.saved.retain(|s| s.name != name);
-            config.saved.push(entry);
-            state.result = Some(state.install_config(&root, config).map(|_| {
+            let id = match config.registry.add(gateway) {
+                Ok(id) => id,
+                Err(error) => { state.result = Some(Err(error)); return Task::none(); }
+            };
+            let label = config.registry.get(&id).map(|gateway| gateway.label.clone()).unwrap_or_default();
+            state.result = Some(state.install_config(&root, config).and_then(|_| {
+                if stores_token(&state.token) {
+                    save_token(&root, &state.draft_url, state.token.trim())?;
+                    state.token.clear();
+                    state.has_token = true;
+                }
                 state.name.clear();
-                format!("Saved “{name}”.")
+                Ok(format!("Saved “{label}”."))
             }));
         }
-        Action::UseSaved(i) => if let Some(saved) = state.config.saved.get(i).cloned() {
-            state.cancel_attempt();
-            state.selected_mode = saved.mode;
-            state.draft_url = saved.url;
-            state.draft_ssh = saved.ssh;
-            state.draft_tls_ca = saved.tls_ca;
-            state.provider = ProviderForm::default();
-            state.token.clear();
-            state.has_token = token_path(&root, &state.draft_url).is_file();
-            state.result = Some(state.save_selected(&root).map(|_| format!("Using “{}”.", saved.name)));
+        Action::UseSaved(id) => {
             changed = false;
-        },
+            state.cancel_attempt();
+            state.provider = ProviderForm::default();
+            state.result = Some(state.adopt(&root, &id).map(|entry| format!("Using “{}”.", entry.label)));
+        }
         Action::ConnectedSaved(name, _, result) => {
             changed = false;
             if let Err(error) = &result
@@ -643,12 +774,77 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             state.result = Some(result.map(|_| format!("Connected to “{name}”.")));
         }
         Action::ConnectSaved(_) | Action::DisconnectSaved(_) => unreachable!(),
-        Action::RemoveSaved(i) => {
+        Action::RenameStart(id) => {
+            changed = false;
+            if let Some(entry) = state.config.registry.get(&id) { state.renaming = Some((entry.id.clone(), entry.label.clone())); }
+        }
+        Action::RenameInput(label) => { changed = false; if let Some((_, draft)) = &mut state.renaming { *draft = label.chars().take(MAX_LABEL).collect(); } }
+        Action::RenameCancel => { changed = false; state.renaming = None; }
+        Action::Filter(value) => { changed = false; state.filter = value; }
+        Action::RenameCommit => {
+            changed = false;
+            let Some((id, label)) = state.renaming.clone() else { return Task::none(); };
+            let mut config = state.config.clone();
+            let outcome = match config.registry.rename(&id, &label) {
+                Ok(()) => {
+                    state.renaming = None;
+                    let label = config.registry.get(&id).map(|gateway| gateway.label.clone()).unwrap_or_default();
+                    state.install_config(&root, config).map(|_| format!("Renamed to “{label}”."))
+                }
+                Err(error) => Err(error),
+            };
+            state.result = Some(outcome);
+        }
+        Action::RemoveSaved(id) => {
             changed = false;
             let mut config = state.config.clone();
-            if i < config.saved.len() {
-                config.saved.remove(i);
-                state.result = Some(state.install_config(&root, config).map(|_| "Removed.".into()));
+            let Some(removed) = config.registry.remove(&id) else { return Task::none(); };
+            // Removing the gateway in use falls back to this computer rather than
+            // leaving the live selection pointing at a row that is gone.
+            let was_active = state.config.registry.active.as_deref() == Some(id.as_str());
+            if was_active {
+                config.mode = Mode::Local;
+                config.url = String::new();
+                config.ssh = Ssh::default();
+                config.tls_ca = String::new();
+            }
+            state.result = Some(state.install_config(&root, config).and_then(|_| {
+                if state.renaming.as_ref().is_some_and(|(renaming, _)| *renaming == id) { state.renaming = None; }
+                if was_active {
+                    state.selected_mode = Mode::Local;
+                    state.draft_url.clear();
+                    state.draft_ssh = Ssh::default();
+                    state.draft_tls_ca.clear();
+                    state.has_token = false;
+                }
+                if owns_token(&removed) && state.config.registry.sharing_target(&removed.url, None).is_none() {
+                    delete_token(&root, &removed.url)
+                        .map_err(|error| format!("Gateway removed, but its sign-in could not be cleared: {error}"))?;
+                }
+                Ok(if was_active { format!("Removed “{}”. Using this computer.", removed.label) } else { format!("Removed “{}”.", removed.label) })
+            }));
+        }
+        Action::TestSaved(id) => {
+            changed = false;
+            let Some(entry) = state.config.registry.get(&id).cloned() else { return Task::none(); };
+            state.revision = next_revision(state.revision);
+            let rev = state.revision;
+            state.testing = true;
+            state.result = None;
+            match entry.mode {
+                Mode::Remote | Mode::Cloud => {
+                    let token = match saved_token(&root, &entry.url) {
+                        Ok(token) => token,
+                        Err(error) => { state.testing = false; state.result = Some(Err(error)); return Task::none(); }
+                    };
+                    return Task::perform(test_remote(entry.url, token, entry.tls_ca), move |r| Message::Connection(Action::Tested(rev, r)));
+                }
+                Mode::Ssh => {
+                    let ssh = entry.ssh.clone();
+                    return Task::perform(async move { tokio::task::spawn_blocking(move || test_ssh(ssh)).await.map_err(|e| e.to_string()).and_then(|r| r) },
+                        move |r| Message::Connection(Action::Tested(rev, r)));
+                }
+                Mode::Local => { state.testing = false; state.result = Some(Err("This computer needs no connection test.".into())); }
             }
         }
         Action::TestRemote => {
@@ -794,6 +990,83 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
     }
     if refresh_chat { return app.refresh_gateway_chat(); }
     Task::none()
+}
+
+/// What Disconnect does for a saved row: close the tunnel it owns, close the
+/// routes for a remote origin, or report that nothing is running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Disconnect { Tunnel, Routes, NotConnected }
+
+fn disconnect_action(saved: &Gateway, live_mode: Mode, live_ssh: &Ssh) -> Disconnect {
+    match saved.mode {
+        Mode::Ssh if live_mode == Mode::Ssh && live_ssh == &saved.ssh => Disconnect::Tunnel,
+        Mode::Ssh => Disconnect::NotConnected,
+        Mode::Remote | Mode::Cloud | Mode::Local => Disconnect::Routes,
+    }
+}
+
+/// The row "Save connection" adds, built only from the form.
+fn gateway_from_form(label: &str, mode: Mode, url: &str, ssh: &Ssh, tls_ca: &str) -> Gateway {
+    Gateway { label: label.trim().to_owned(), mode, url: url.to_owned(), ssh: ssh.clone(), tls_ca: tls_ca.to_owned(), ..Default::default() }
+}
+
+/// Whether removing this row retires a sealed session token: only the URL kinds
+/// have one.
+fn owns_token(gateway: &Gateway) -> bool {
+    matches!(gateway.mode, Mode::Remote | Mode::Cloud)
+}
+
+fn stores_token(token: &str) -> bool {
+    !token.trim().is_empty()
+}
+
+/// The revision a test result must carry to be current. Saturating: a counter
+/// that wrapped would let a stale result overwrite a newer one.
+fn next_revision(revision: u64) -> u64 {
+    revision.saturating_add(1)
+}
+
+// A stock profile can use a different socket from the dashboard saved in this row.
+fn saved_route_matches(route: &super::remote::Route, url: &str) -> bool {
+    route.auth_origin() == Some(url.trim().trim_end_matches('/'))
+}
+
+/// Whether a row's gateway is live in this window. One tunnel exists at a time,
+/// so only the SSH row it was opened for reads as connected; Remote rows ask the
+/// pool.
+fn row_connected(gateway: &Gateway, tunnel_open: bool, live: (Mode, &Ssh), remote_open: bool) -> bool {
+    match gateway.mode {
+        Mode::Remote => remote_open,
+        Mode::Ssh => tunnel_open && live.0 == Mode::Ssh && live.1 == &gateway.ssh,
+        Mode::Cloud | Mode::Local => false,
+    }
+}
+
+fn row_in_use(active: Option<&str>, id: &str) -> bool {
+    active == Some(id)
+}
+
+/// `connection-display.ts` shows the filter at eight rows, and keeps it while it
+/// narrows the list so a person can always clear it.
+fn shows_gateway_search(rows: usize, filter: &str) -> bool {
+    rows >= SEARCH_THRESHOLD || !filter.trim().is_empty()
+}
+
+/// Upstream keeps Local anchored first and every other gateway in one stable,
+/// human-readable order (`connection-display.ts`). The filter matches every word
+/// against what a row shows, so "box 22" finds this row without its label.
+fn ordered_rows(registry: &Registry, filter: &str) -> Vec<Gateway> {
+    let needles: Vec<String> = filter.split_whitespace().map(str::to_lowercase).collect();
+    let mut rows: Vec<Gateway> = registry.gateways.iter().filter(|gateway| {
+        if needles.is_empty() { return true; }
+        let kind = match gateway.mode { Mode::Local => "local", Mode::Remote => "remote", Mode::Cloud => "cloud", Mode::Ssh => "ssh" };
+        let haystack = format!("{} {} {kind} {} {} {}", gateway.label, gateway.target(), gateway.ssh.user, gateway.ssh.key, gateway.url).to_lowercase();
+        needles.iter().all(|needle| haystack.contains(needle.as_str()))
+    }).cloned().collect();
+    rows.sort_by(|left, right| (left.mode != Mode::Local).cmp(&(right.mode != Mode::Local))
+        .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
+        .then_with(|| left.id.cmp(&right.id)));
+    rows
 }
 
 fn segment<'a>(label: &'static str, active: bool, message: Message, p: ui::Palette) -> Element<'a, Message> {
@@ -975,19 +1248,60 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
             _ => "Connect starts Hermes on that machine over SSH and tunnels to it; while connected, new messages run there and their replies are kept in your local chat.",
         }).size(12).color(p.muted));
     }
-    // Saved connections (connections-registry.tsx).
-    let mut saved_rows: Vec<Element<'_, Message>> = state.config.saved.iter().enumerate().map(|(i, s)| {
-        let connected = s.mode == Mode::Remote && app.gateway_pool.iter().any(|(route, conn)| matches!(route, super::remote::Route::Remote { origin, .. } if origin == s.url.trim().trim_end_matches('/')) && conn.is_open());
-        let detail = match s.mode { Mode::Remote => format!("{} · {}", s.url, if connected { "Connected" } else { "Disconnected" }), Mode::Ssh => s.ssh.host.clone(), Mode::Cloud => "Hermes Cloud".into(), Mode::Local => "This computer".into() };
-        settings::card_row_owned(s.name.clone(), detail,
-            row![button(text(if connected { "Disconnect" } else { "Connect" }).size(12)).padding([5, 10]).on_press_maybe((s.mode == Mode::Remote).then(|| Message::Connection(if connected { Action::DisconnectSaved(i) } else { Action::ConnectSaved(i) }))),
-                button(text("Use").size(12)).padding([5, 10]).on_press(Message::Connection(Action::UseSaved(i))),
-                button(text("Remove").size(12)).padding([5, 10]).style(ui::quiet_button).on_press(Message::Connection(Action::RemoveSaved(i)))].spacing(6).into(), dark)
-    }).collect();
+    // Saved connections (connections-registry.tsx). Every saved gateway is a row
+    // with its own identity, so the list can hold several of each kind and the
+    // one in use is marked rather than inferred.
+    let active_row = state.config.registry.active.clone();
+    let mut saved_rows: Vec<Element<'_, Message>> = Vec::new();
+    for entry in ordered_rows(&state.config.registry, &state.filter) {
+        let entry = &entry;
+        let id = entry.id.clone();
+        let remote_open = app.gateway_pool.iter()
+            .filter(|(route, _)| saved_route_matches(route, &entry.url))
+            .any(|(_, connection)| connection.is_open());
+        let connected = row_connected(entry, state.tunnel.is_some(), (state.config.mode, &state.config.ssh), remote_open);
+        if state.renaming.as_ref().is_some_and(|(renaming, _)| *renaming == id) {
+            let draft = state.renaming.as_ref().map(|(_, draft)| draft.clone()).unwrap_or_default();
+            saved_rows.push(container(row![
+                text_input("Name this connection", &draft).size(13).padding([7, 10]).width(Length::Fill)
+                    .style(settings::field_style(dark)).on_input(|v| Message::Connection(Action::RenameInput(v))),
+                button(text("Rename").size(13)).padding([7, 12]).on_press(Message::Connection(Action::RenameCommit)),
+                button(text("Cancel").size(13)).padding([7, 12]).style(ui::quiet_button).on_press(Message::Connection(Action::RenameCancel)),
+            ].spacing(8).align_y(Alignment::Center)).padding([10, 16]).into());
+            continue;
+        }
+        let mut detail = format!("{} · {}", match entry.mode { Mode::Local => "Local", Mode::Remote => "Remote", Mode::Cloud => "Cloud", Mode::Ssh => "SSH" }, entry.target());
+        if row_in_use(active_row.as_deref(), &id) { detail.push_str(" · In use"); }
+        detail.push_str(if connected { " · Connected" } else { " · Disconnected" });
+        let dial = |label: &'static str, action: Action| button(text(label).size(12)).padding([5, 10]).on_press(Message::Connection(action));
+        let mut controls = row![].spacing(6);
+        match entry.mode {
+            Mode::Remote | Mode::Ssh => {
+                controls = controls
+                    .push(button(text("Test").size(12)).padding([5, 10]).style(ui::quiet_button).on_press(Message::Connection(Action::TestSaved(id.clone()))))
+                    .push(dial(if connected { "Disconnect" } else { "Connect" }, if connected { Action::DisconnectSaved(id.clone()) } else { Action::ConnectSaved(id.clone()) }));
+            }
+            Mode::Cloud | Mode::Local => {}
+        }
+        if !row_in_use(active_row.as_deref(), &id) {
+            controls = controls.push(dial("Use", Action::UseSaved(id.clone())));
+        }
+        controls = controls
+            .push(button(text("Rename").size(12)).padding([5, 10]).style(ui::quiet_button).on_press(Message::Connection(Action::RenameStart(id.clone()))))
+            .push(button(text("Remove").size(12)).padding([5, 10]).style(ui::quiet_button).on_press(Message::Connection(Action::RemoveSaved(id.clone()))));
+        saved_rows.push(settings::card_row_owned(entry.label.clone(), detail, controls.into(), dark));
+    }
     saved_rows.push(container(row![
-        text_input("Name this connection", &state.name).size(13).padding([7, 10]).width(Length::Fill).style(settings::field_style(dark)).on_input(|v| Message::Connection(Action::SaveAs(v))),
+        text_input("Name this connection (blank names it after its host)", &state.name).size(13).padding([7, 10]).width(Length::Fill).style(settings::field_style(dark)).on_input(|v| Message::Connection(Action::SaveAs(v))),
         button(text("Save connection").size(13)).padding([7, 12]).on_press(Message::Connection(Action::SaveNamed)),
     ].spacing(8).align_y(Alignment::Center)).padding([12, 16]).into());
+    if shows_gateway_search(state.config.registry.gateways.len(), &state.filter) {
+        // Keep the field while it narrows the list, even if a removal drops the
+        // count below the threshold, or the filter would apply with no way to
+        // clear it.
+        saved_rows.insert(0, container(text_input("Search gateways", &state.filter).size(13).padding([7, 10]).width(Length::Fill)
+            .style(settings::field_style(dark)).on_input(|v| Message::Connection(Action::Filter(v)))).padding([12, 16]).into());
+    }
     body = body.push(Space::new().height(16)).push(settings::section_title("Saved connections", dark)).push(settings::card(saved_rows, dark));
     body = body.push(Space::new().height(16)).push(settings::section_title("Diagnostics", dark)).push(settings::card(vec![settings::card_row(
         "Open logs", "Reveal the desktop data folder in your file manager — useful when the gateway fails to start.",
@@ -1130,25 +1444,40 @@ mod tests {
             let (mut app, _) = Hermes::new();
             let root = app.library.as_ref().unwrap().root().to_owned();
             app.connections.selected_mode = Mode::Ssh;
+            app.connections.draft_ssh.host = "box".into();
             app.connections.name = "Office".into();
             app.connections.draft_ssh.profile = "work-2".into();
             let _ = update(&mut app, Action::SaveNamed);
-            assert_eq!(State::load(&root).config.saved[0].ssh.profile, "work-2");
-            app.connections.name = "Office".into();
+            let saved = || State::load(&root).config.registry.gateways;
+            assert!(saved().iter().any(|row| row.label == "Office" && row.ssh.profile == "work-2"));
+            app.connections.name = "Other".into();
             app.connections.draft_ssh.profile = "team.eu".into();
             let _ = update(&mut app, Action::SaveNamed);
             assert!(app.connections.result.as_ref().unwrap().as_ref().unwrap_err().contains("not a profile name"));
-            assert_eq!(app.connections.config.saved[0].ssh.profile, "work-2");
-            assert_eq!(State::load(&root).config.saved[0].ssh.profile, "work-2");
+            assert_eq!(app.connections.config.registry.gateways, saved());
+            assert!(!saved().iter().any(|row| row.label == "Other"));
             app.connections.selected_mode = Mode::Remote;
             app.connections.draft_url = "https://work.example".into();
             let _ = update(&mut app, Action::SaveNamed);
-            assert_eq!(State::load(&root).config.saved[0].mode, Mode::Remote);
+            assert!(saved().iter().any(|row| row.label == "Other" && row.mode == Mode::Remote));
             app.connections.selected_mode = Mode::Ssh;
-            app.connections.name = "Office".into();
+            app.connections.draft_url = "https://private.example".into();
+            app.connections.name = "Automatic".into();
             app.connections.draft_ssh.profile.clear();
             let _ = update(&mut app, Action::SaveNamed);
-            assert_eq!(State::load(&root).config.saved[0].ssh.profile, "");
+            let rows = saved();
+            let automatic = rows.iter().find(|row| row.label == "Automatic").unwrap();
+            assert_eq!(automatic.ssh.profile, "");
+            assert_eq!(automatic.target(), "box:22");
+            assert!(rows.iter().any(|row| row.target() == "box:22 / work-2"));
+            app.connections.name = "Duplicate".into();
+            app.connections.draft_ssh.profile = " WORK-2 ".into();
+            let _ = update(&mut app, Action::SaveNamed);
+            assert!(app.connections.result.as_ref().unwrap().is_err());
+            assert_eq!(saved(), rows);
+            save_token(&root, "https://private.example", "stay").unwrap();
+            let _ = update(&mut app, Action::RemoveSaved(automatic.id.clone()));
+            assert_eq!(saved_token(&root, "https://private.example").unwrap(), "stay");
         });
     }
 
@@ -1407,20 +1736,5 @@ fn cloud_agents(state: &State, dark: bool) -> Element<'_, Message> {
     col.into()
 }
 
-#[cfg(all(test, unix))]
-mod probe_tests {
-    #[test]
-    fn the_probe_runs_a_hermes_path_with_spaces_and_runs_nothing_else() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let folder = dir.path().join("My Tools");
-        std::fs::create_dir(&folder).unwrap();
-        let hermes = folder.join("hermes; touch pwned");
-        std::fs::write(&hermes, "#!/bin/sh\necho 'Hermes Agent v9'\n").unwrap();
-        std::fs::set_permissions(&hermes, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let output = std::process::Command::new("sh").current_dir(dir.path())
-            .arg("-c").arg(super::probe_script(hermes.to_str().unwrap())).output().unwrap();
-        assert!(String::from_utf8_lossy(&output.stdout).contains("Hermes Agent v9"), "{output:?}");
-        assert!(!dir.path().join("pwned").exists());
-    }
-}
+#[cfg(test)]
+mod registry_tests;

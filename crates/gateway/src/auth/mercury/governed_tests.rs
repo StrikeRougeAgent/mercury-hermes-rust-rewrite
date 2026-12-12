@@ -549,8 +549,7 @@ async fn check_governed_roster_capture(legacy_settled_receipt: bool) {
         assert!(
             exact[0]["archive"]["content"]
                 .as_str()
-                .is_some_and(|content| content.starts_with(text)),
-            "{exact}"
+                .is_some_and(|content| content.starts_with(text))
         );
     }
 
@@ -559,8 +558,7 @@ async fn check_governed_roster_capture(legacy_settled_receipt: bool) {
     assert!(
         group_archive["hits"].as_array().unwrap().iter().any(|hit| {
             hit["text"].as_str().is_some_and(|text| text.contains(group_text) && !text.contains(bot_text))
-        }),
-        "{group_archive}"
+        })
     );
     assert_eq!(
         rpc("plugins.memory.archive_search", json!({"session_id":general.id,"query":group_text}))
@@ -616,7 +614,7 @@ async fn check_governed_roster_capture(legacy_settled_receipt: bool) {
     let archived = rpc("plugins.memory.archive_search", group_archive_params.clone()).await.unwrap();
     assert!(archived["hits"].as_array().unwrap().iter().any(|hit| {
         hit["text"].as_str().is_some_and(|text| text.contains(group_text))
-    }), "{archived}");
+    }));
     rpc("catalog.session.set", json!({"session_id":group.id,"archived":false})).await.unwrap();
     let snapshot = rpc("session.resume", params.clone()).await.unwrap();
     let rewind = json!({
@@ -644,8 +642,7 @@ async fn check_governed_roster_capture(legacy_settled_receipt: bool) {
     assert!(
         prior[0]["archive"]["content"]
             .as_str()
-            .is_some_and(|content| content.starts_with(group_text)),
-        "{prior}"
+            .is_some_and(|content| content.starts_with(group_text))
     );
     assert!(
         probe(group_target, group_read(rewound_head, group_last))

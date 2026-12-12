@@ -432,7 +432,7 @@ mod bot_deletion_tests {
 }
 
 impl Shared {
-    async fn delete_bot(self: &Arc<Self>, name: &str) -> RpcResult {
+    pub(super) async fn delete_bot(self: &Arc<Self>, name: &str) -> RpcResult {
         let bot_fence = self.bot_write_guard(name).await;
         let library = self.library.clone();
         let bots = library.bots().map_err(RpcError::internal)?;

@@ -54,6 +54,8 @@ impl Library {
                 session: id.to_owned(),
                 turns: keep_turns,
             });
+            record.parent_id = Some(id.to_owned());
+            record.member_readable = parent.member_readable;
             if keep_turns > 0 {
                 record.last_active = Some(record.created_at.clone());
             }

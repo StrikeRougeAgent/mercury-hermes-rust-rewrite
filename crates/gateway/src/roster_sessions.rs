@@ -7,6 +7,9 @@ use reliquary_governance::{ScopeId, ScopeKind};
 pub(super) const METHODS: &[&str] = &[
     "bots.list",
     "bots.open",
+    "bots.create",
+    "bots.update",
+    "bots.delete",
     "groups.list",
     "groups.get",
     "groups.open",
@@ -93,6 +96,34 @@ impl Shared {
             })
         };
 
+        if method == "bots.create" {
+            let display_name = match optional_string(params, "display_name")?
+                .or(optional_string(params, "name")?)
+            {
+                Some(value) if !value.trim().is_empty() => value.trim().to_owned(),
+                _ => {
+                    return Err(RpcError::invalid(
+                        "A bot name is required",
+                    ))
+                }
+            };
+            let description = optional_string(params, "description")?.unwrap_or_default();
+            let instructions = optional_string(params, "instructions")?.unwrap_or_default();
+            let emoji = optional_string(params, "emoji")?.unwrap_or_default();
+            let requirements = vec![(profile.map(general_scope), permissions)];
+            let created = self.roster_publication(peer.member, &requirements, || {
+                self.library
+                    .create_bot(&display_name, description, instructions, emoji)
+                    .map_err(|error| RpcError::invalid(format!("{error:#}")))
+            })?;
+            let bots = self.library.registered_bots().map_err(RpcError::internal)?;
+            let registered = bots
+                .iter()
+                .find(|bot| bot.bot.name == created.name)
+                .ok_or_else(missing)?;
+            return Ok(json!({"bot": bot_row(registered, bot_scope(&registered.id))}));
+        }
+
         if matches!(method, "bots.list" | "bots.open") {
             let bots = self.library.registered_bots().map_err(RpcError::internal)?;
             if method == "bots.list" {
@@ -126,6 +157,40 @@ impl Shared {
                     .map_err(|_| unavailable(peer))
             })?;
             return Ok(json!({"session_id":chat.id,"scope_id":scope,"bot":bot_row(bot, scope)}));
+        }
+
+        if matches!(method, "bots.update" | "bots.delete") {
+            let registration = required_string(params, "bot_id")?;
+            let scope = bot_scope(registration);
+            if !can(scope, permissions) {
+                return Err(teams::denied());
+            }
+            let bots = self.library.registered_bots().map_err(RpcError::internal)?;
+            let bot = bots
+                .iter()
+                .find(|registered| registered.id == registration)
+                .ok_or_else(|| unavailable(peer))?;
+            let name = bot.bot.name.clone();
+            if method == "bots.delete" {
+                // Same fenced deletion path as catalog.bot.delete.
+                return self.delete_bot(&name).await;
+            }
+            let display_name =
+                optional_string(params, "display_name")?.unwrap_or(bot.bot.display_name.as_str());
+            let description =
+                optional_string(params, "description")?.unwrap_or(bot.bot.description.as_str());
+            let emoji = optional_string(params, "emoji")?.unwrap_or(bot.bot.emoji.as_str());
+            let updated = self.roster_publication(peer.member, &[(scope, permissions)], || {
+                self.library
+                    .update_bot(&name, display_name, description, emoji)
+                    .map_err(|error| RpcError::invalid(format!("{error:#}")))
+            })?;
+            let bots = self.library.registered_bots().map_err(RpcError::internal)?;
+            let registered = bots
+                .iter()
+                .find(|bot| bot.bot.name == updated.name)
+                .ok_or_else(|| unavailable(peer))?;
+            return Ok(json!({"bot": bot_row(registered, bot_scope(&registered.id))}));
         }
 
         let bots = self.library.registered_bots().map_err(RpcError::internal)?;
@@ -679,7 +744,7 @@ mod tests {
                 message["role"] == "assistant" && message["text"] == "scoped group response"
             })
             .count();
-        assert_eq!(replies, 2, "{transcript}");
+        assert_eq!(replies, 2);
         let updated = shared
             .dispatch(
                 "groups.update",
@@ -722,5 +787,73 @@ mod tests {
         drop(shared);
         gateway.shutdown().await.unwrap();
         model.abort();
+    }
+
+    #[tokio::test]
+    async fn bots_create_update_delete_round_trip_over_rpc() {
+        let home = tempfile::tempdir().unwrap();
+        let config = GatewayConfig::new(
+            home.path(),
+            Config {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: "fixture".into(),
+                api_key: String::new(),
+                ..Default::default()
+            },
+        );
+        let gateway = Gateway::start(config).await.unwrap();
+        let peer = Peer {
+            id: "bot-admin-test".into(),
+            events: Arc::default(),
+            stop: CancellationToken::new(),
+            canonical: true,
+            local_native: true,
+            principal: None,
+            allow_unattached: false,
+            verified_identity: None,
+            member: None,
+            provider_admin: true,
+        };
+        let created = gateway
+            .shared
+            .dispatch("bots.create", &json!({"display_name":"Ada","description":"lead","emoji":"A"}), &peer)
+            .await
+            .unwrap();
+        assert_eq!(created["bot"]["name"], "ada");
+        assert_eq!(created["bot"]["description"], "lead");
+        let bot_id = created["bot"]["id"].as_str().unwrap().to_owned();
+        assert!(
+            gateway
+                .shared
+                .dispatch("bots.create", &json!({"display_name":"Ada"}), &peer)
+                .await
+                .is_err(),
+            "duplicate bot create must error"
+        );
+        let listed = gateway.shared.dispatch("bots.list", &json!({}), &peer).await.unwrap();
+        assert_eq!(listed["bots"].as_array().unwrap().len(), 1);
+        let updated = gateway
+            .shared
+            .dispatch("bots.update", &json!({"bot_id":bot_id,"display_name":"Ada Lovelace"}), &peer)
+            .await
+            .unwrap();
+        assert_eq!(updated["bot"]["id"], bot_id, "registration id survives rename");
+        assert_eq!(updated["bot"]["name"], "ada", "profile slug survives rename");
+        assert_eq!(updated["bot"]["description"], "lead", "omitted fields are preserved");
+        let removed = gateway
+            .shared
+            .dispatch("bots.delete", &json!({"bot_id":bot_id}), &peer)
+            .await
+            .unwrap();
+        assert_eq!(removed["deleted"], true);
+        assert!(
+            gateway
+                .shared
+                .dispatch("bots.delete", &json!({"bot_id":bot_id}), &peer)
+                .await
+                .is_err(),
+            "second delete must error"
+        );
+        gateway.shutdown().await.unwrap();
     }
 }

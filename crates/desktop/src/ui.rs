@@ -597,7 +597,8 @@ impl Hermes {
             right = right.push(bar_item("layout", label, "Context usage", Message::Statusbar(statusbar::Action::Context), sb.menu == Some(statusbar::Menu::Context), p));
         }
         if sb.shows("cache-hit-rate") {
-            right = right.push(bar_item("layers", "—".into(), "Prompt cache hit rate (not reported by this provider)", Message::Statusbar(statusbar::Action::Close), false, p));
+            let cache = sb.cache;
+            right = right.push(bar_item("layers", cache.label(), cache.tooltip(), Message::Statusbar(statusbar::Action::Close), false, p));
         }
         if sb.shows("tokens-per-second") {
             let label = sb.tokens_per_second.map_or("—".into(), |tps| format!("{tps:.0} tok/s"));

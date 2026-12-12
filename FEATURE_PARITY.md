@@ -30,7 +30,7 @@ Where Iced differs from the browser the port adjusts rather than drops:
 | Upstream route | Rust status | Working behavior and outstanding scope |
 | --- | --- | --- |
 | `/` and conversation IDs | Done | Create, select, rename, pin, archive and resume chats; drafts; streamed Markdown; approvals; cancel; @file/@folder/@diff/@git/@url references; attachments; prompt queue; group chats; subagents (`delegate_task`); "Open in new window"; cross-window sync of the chat list (tested). |
-| `/settings` | Done | Accounts (Nous Portal OAuth, OpenAI Codex, xAI, MiniMax, Qwen device sign-ins, Anthropic/Claude Code), API keys, custom endpoints, model catalog and picker, reasoning/fast presets, appearance, shortcuts, voice, status bar, gateways (local, remote with native OAuth, SSH). Device codes verified live. |
+| `/settings` | Done | Accounts (Nous Portal OAuth, OpenAI Codex, xAI, MiniMax, Qwen device sign-ins, Anthropic/Claude Code), API keys, custom endpoints, model catalog and picker, reasoning/fast presets, appearance, shortcuts, voice, status bar, gateways (local, remote with native OAuth, SSH). Device codes verified live. Saved gateways are a registry (`desktop/src/gateway_registry.rs`): one Local row and any number of Remote, Hermes Cloud and SSH rows, each with a stable id and a unique label and addressed by id rather than by position. A row is validated before it reaches the list (an unreachable URL or a port outside 1–65535 is refused with the reason); Remote and Cloud rows dedupe on the scheme-and-authority-lowercased URL and SSH rows on `user@host:port`, so `box`, `box:22` and `Box` are one machine; an edit that would land on another row is refused rather than replacing it; a row is renamed in place; removing a row retires the sealed session token it owned, and falls back to this computer when it was the one in use; retyping only a row's path moves its token, and retyping its host discards it. Every live selection is a row, so switching tabs, adopting a saved row or falling back after a removal can never leave the selection off the list, and a save merges the rows another window added since this one loaded the file instead of dropping them. Tested (migration from the version-one `saved` array, duplicate keys, validation, rename, removal and token binding). [Decision 0004](docs/decisions/0004-saved-gateway-catalog.md). |
 | Nous free tier (guest inference, the rail's Sign in square, `free_tier.*` RPCs) | Done | `hermes_engine::free_tier` ports `anon_auth`, `welcome_trial` and `anon_challenge`: the first launch reserves the trial, the boot claims it when no Nous account or other provider is set (`POST /api/anonymous/create`, stamped and marked so it is never claimed twice), and Portal credentials fall back to it last, exchanging the `anon_` credential on the welcome host only and pinning `nous/welcome` there. The account service's refusals map to the Python codes and copy; a failed claim keeps its cooldown unless the user retries. The gateway serves `free_tier.status`, `provision`, `ack_notice` and `challenge_result`; the rail shows the brand Sign in square, which opens Nous sign-in, and a completed sign-in forgets the guest. Adjusted: a `browser-v1` check opens in the user's browser (no hidden window to clear it in), an optional measuring-only check is not announced, connectors do not run on the free tier, the timed sign-in offers (`claim_nudge`) are not shown, and there is no setting to switch guests off. |
 | `/session-import` | Done | Import from the Python agent's SQLite store and other sources into independent native copies. |
 | `/capabilities` | Done | Skills catalog with enable/disable, MCP servers (HTTP, stdio, OAuth 2.1), plugin catalog (2,848 pinned entries, refreshed from Hermes Agent at launch and daily): install, enable, settings form, sign-in, update, remove. Installed plugins with recorded provenance update daily to the newest reviewed pin for their verified repository and subdirectory: the desktop at each launch and the profile gateway once a day fetch Hermes Agent's published catalog, which also adds newly published plugins and drops withdrawn ones (Settings › Advanced › Update plugins automatically, on by default), keeps a plugin you switched off switched off, and keeps the working copy when an update fails, and defers updates when the live catalog is unavailable; The desktop and gateway share one catalog refresh at a time per profile. Capabilities › Plugins shows the last check and a Check now button. Agent Plugins v1 packages verified live (Aave); Python plugins tested in the built-in Python (tools, async tools, `check_fn`, config, `pre_tool_call`/`transform_tool_result`/`post_tool_call` hooks, PyPI wheel install) and through the installed agent fallback. |
@@ -54,7 +54,7 @@ Where Iced differs from the browser the port adjusts rather than drops:
 | Quick entry, pet, wake pill | ⌘⇧Space quick-entry window, desktop pet (petdex gallery and AI pet generation via Nous Portal), wake indicator. Verified live. |
 | Voice | Dictation, read-aloud and voice conversation on macOS (Speech + AVFoundation). Wake word: the Python agent's "hey hermes" openWakeWord model (tested, installs its packages on first use), else phrase spotting. On Windows and Linux, dictation records with the default microphone and transcribes on the computer with faster-whisper (recognition verified live on macOS; the recorder is built, not driven, there). |
 | Cloud | Hermes Cloud agent discovery through the Portal (verified live: listing works). Connecting to a cloud agent needs one that is reachable. |
-| Connections | Local gateway, remote gateway (token or native OAuth), SSH (remote `hermes serve` + port forward). SSH is tested against a real OpenSSH server on the same machine (keys, token upload, start, forward, cleanup); a remote Hermes has not been driven. |
+| Connections | Local gateway, remote gateway (token or native OAuth), SSH (remote `hermes serve` + port forward). Several gateways of each kind can be saved at once and switched by id, and a saved SSH row connects straight from the list. SSH is tested against a real OpenSSH server on the same machine (keys, token upload, start, forward, cleanup); a remote Hermes has not been driven. |
 | Terminal, files, Git | PTY tabs, project file tree and previews, repository status and diffs. |
 | Packaging | macOS app and disk image, Windows zip and per-user installer, Linux tarball and Debian package from CI. Signed and notarized only when the workflow has certificates. Settings › About checks for and downloads updates; installing is manual. With automatic checking on, a running app also looks every six hours, so a merge reaches an open app, and announces each new release once. Every merge to main is published from the Mercury repository as a pre-release `v<version>-main.<run>` (signed when the workflow has certificates), and the update button offers the newest by version and then build, so each merge reaches the app. Upstream changes arrive as port PRs: a daily workflow opens a draft PR with the next batch of Hermes Agent commits and a porting brief (`upstream/README.md`), and the Rust-only check (`scripts/check-rust-only.sh`, required by the release job) fails any change that adds another language, package ecosystem or UI stack, and any port PR with no Rust in it. |
 
@@ -67,8 +67,8 @@ The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **
 | agents | `agents.list` | — |
 | approval | `approval.pending`, `approval.received`, `approval.respond` | — |
 | billing | — | `billing.auto_reload`, `billing.charge`, `billing.charge_status`, `billing.keep_going_on_credits`, `billing.state`, `billing.step_up` |
-| bot_delivery | — | `bot_delivery.list` |
-| bot_relay | — | `bot_relay.deliver`, `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync` |
+| bot_delivery | `bot_delivery.list` | — |
+| bot_relay | `bot_relay.cancel`, `bot_relay.deliver`, `bot_relay.outbox.drain`, `bot_relay.reply`, `bot_relay.roster.sync`, `bot_relay.settle` | — |
 | browser | — | `browser.manage` |
 | clarify | — | `clarify.lock` |
 | cli | — | `cli.exec` |
@@ -76,7 +76,7 @@ The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **
 | clipboard | — | `clipboard.paste` |
 | command | `command.resolve` | `command.dispatch` |
 | commands | `commands.catalog` | — |
-| complete | `complete.path` | `complete.slash` |
+| complete | `complete.path`, `complete.slash` | — |
 | config | `config.get`, `config.set`, `config.show` | — |
 | connection | — | `connection.respond` |
 | connectors | — | `connectors.accounts`, `connectors.accounts.remove`, `connectors.accounts.rename`, `connectors.catalog`, `connectors.connect`, `connectors.list`, `connectors.operation.status`, `connectors.operation.wake`, `connectors.policy.get`, `connectors.policy.set`, `connectors.tools` |
@@ -107,37 +107,37 @@ The pinned stock Hermes v0.23.5 OpenRPC describes **265** regular methods and **
 | plugins | `plugins.list` | `plugins.catalog.lookup`, `plugins.manage` |
 | preview | — | `preview.restart` |
 | process | `process.kill`, `process.list`, `process.stop` | — |
-| profiles | `profiles.create`, `profiles.describe`, `profiles.list` | `profiles.configure`, `profiles.get_asset`, `profiles.set_asset` |
+| profiles | `profiles.configure`, `profiles.create`, `profiles.describe`, `profiles.get_asset`, `profiles.list`, `profiles.set_asset` | — |
 | project | — | `project.facts` |
-| projects | `projects.create`, `projects.for_cwd`, `projects.get`, `projects.list`, `projects.set_active`, `projects.update` | `projects.add_folder`, `projects.archive`, `projects.delete`, `projects.discover_repos`, `projects.project_sessions`, `projects.record_repos`, `projects.remove_folder`, `projects.set_primary`, `projects.tree` |
-| prompt | `prompt.submit` | `prompt.background`, `prompt.btw` |
-| reload | `reload.mcp` | `reload.env` |
+| projects | `projects.archive`, `projects.create`, `projects.delete`, `projects.for_cwd`, `projects.get`, `projects.list`, `projects.project_sessions`, `projects.set_active`, `projects.update` | `projects.add_folder`, `projects.discover_repos`, `projects.record_repos`, `projects.remove_folder`, `projects.set_primary`, `projects.tree` |
+| prompt | `prompt.background`, `prompt.submit` | `prompt.btw` |
+| reload | `reload.env`, `reload.mcp` | — |
 | request | — | `request.answer` |
 | rollback | `rollback.diff`, `rollback.list`, `rollback.restore` | — |
-| session | `session.activate`, `session.active_list`, `session.archive`, `session.close`, `session.compress`, `session.context_breakdown`, `session.create`, `session.delete`, `session.events.since`, `session.export`, `session.history`, `session.interrupt`, `session.list`, `session.most_recent`, `session.redirect`, `session.resume`, `session.status`, `session.steer`, `session.title`, `session.usage` | `session.branch`, `session.branch_stored`, `session.branch_whole`, `session.control`, `session.control.read`, `session.cwd.set`, `session.events.stats`, `session.foreign.import`, `session.foreign.list`, `session.foreign.preview`, `session.save`, `session.set_hidden`, `session.undo`, `session.workspace.move` |
+| session | `session.activate`, `session.active_list`, `session.archive`, `session.branch`, `session.branch_whole`, `session.close`, `session.compress`, `session.context_breakdown`, `session.control`, `session.control.read`, `session.create`, `session.cwd.set`, `session.delete`, `session.events.since`, `session.events.stats`, `session.export`, `session.history`, `session.interrupt`, `session.list`, `session.most_recent`, `session.redirect`, `session.resume`, `session.status`, `session.steer`, `session.title`, `session.usage` | `session.branch_stored`, `session.foreign.import`, `session.foreign.list`, `session.foreign.preview`, `session.save`, `session.set_hidden`, `session.undo`, `session.workspace.move` |
 | setup | `setup.runtime_check`, `setup.status` | — |
 | shared_metrics | — | `shared_metrics.desktop_daily`, `shared_metrics.desktop_dislike`, `shared_metrics.desktop_feature_use`, `shared_metrics.desktop_friction`, `shared_metrics.desktop_long_frames`, `shared_metrics.desktop_onboarding`, `shared_metrics.set`, `shared_metrics.slash_command`, `shared_metrics.startup_latency`, `shared_metrics.status`, `shared_metrics.update_run` |
 | shell | `shell.exec` | — |
 | skills | `skills.reload` | `skills.manage` |
 | slash | `slash.exec` | — |
-| spawn_tree | — | `spawn_tree.list`, `spawn_tree.load`, `spawn_tree.save` |
+| spawn_tree | `spawn_tree.list`, `spawn_tree.load`, `spawn_tree.save` | — |
 | subagent | — | `subagent.interrupt`, `subagent.list`, `subagent.roster`, `subagent.steer`, `subagent.tail` |
 | subscription | — | `subscription.change`, `subscription.preview`, `subscription.resume`, `subscription.state`, `subscription.upgrade` |
 | system | `system.battery` | — |
 | terminal | — | `terminal.resize` |
-| tools | `tools.list`, `tools.show` | `tools.configure` |
+| tools | `tools.configure`, `tools.list`, `tools.show` | — |
 | toolsets | `toolsets.list` | — |
-| usage | — | `usage.bars` |
+| usage | `usage.bars` | — |
 | vault | — | `vault.add`, `vault.list`, `vault.lock`, `vault.preview.fill`, `vault.remove`, `vault.source.set`, `vault.sources`, `vault.unlock` |
-| verification | — | `verification.status` |
+| verification | `verification.status` | — |
 | voice | — | `voice.record`, `voice.toggle`, `voice.tts` |
 | wake | — | `wake.feed`, `wake.pause`, `wake.resume`, `wake.start`, `wake.status`, `wake.stop` |
 
-**Native-only names advertised by Mercury.** `clarify.respond`, `prompt.cancel`, `prompt.receipt`, `prompt.replace_queued`, `prompt.resolve_unknown`, `runtime.describe`, `session.info`, `session.mutate`.
+**Native-only names advertised by Mercury.** `clarify.respond`, `prompt.cancel`, `prompt.receipt`, `prompt.replace_queued`, `prompt.resolve_unknown`, `runtime.describe`, `session.info`, `session.mutate`, `session.stats`, `session.transcript`.
 
-**Outstanding native-only names.** `a2a.forward`, `bot_relay.cancel`, `bot_relay.settle`, `command.observe`, `cron.cancel`, `cron.recover`, `cron.status`, `cron.submit`, `kanban.run`, `prompt.steer_queued`, `rollback.session_diff`, `session.account_usage`, `session.automation`, `session.detach`, `session.prune`, `session.stats`, `session.transcript`, `worker.adopt`, `worker.persist`, `worker.register`.
+**Outstanding native-only names.** `a2a.forward`, `command.observe`, `kanban.run`, `session.automation`, `worker.adopt`, `worker.persist`, `worker.register`.
 
-**Mercury methods outside the stock lists.** `bots.list`, `bots.open`, `catalog.archive_inactive`, `catalog.bot.delete`, `catalog.session.delete`, `catalog.session.move_pin`, `catalog.session.set`, `command.complete`, `cron.chat`, `cron.trigger`, `gateway.ping`, `groups.delete`, `groups.get`, `groups.open`, `groups.update`, `memory.provider.set`, `memory.providers`, `messaging.bind_conversation`, `messaging.bind_provisioned_destination`, `messaging.profile.enable`, `messaging.profile.enrollment_begin`, `messaging.profile.enrollment_complete`, `messaging.profile.pair`, `messaging.profile.pending_pairings`, `messaging.profile.policy`, `messaging.profile.settings`, `messaging.profile.unpair`, `messaging.resolve_delivery`, `messaging.restore_route`, `messaging.send`, `messaging.status`, `messaging.wake_target`, `plugins.memory.archive_search`, `plugins.memory.source_read`, `plugins.memory.sync`, `prompt.resume_parked`, `provider.get`, `provider.set`, `rpc.discover`, `session.search`, `session.search.rebuild`, `skill.protect`, `skill.review.approve`, `skill.review.get`, `skill.review.list`, `skill.review.reject`, `teams.apply`, `teams.audit`, `teams.initialize`, `teams.pending`, `teams.policy`, `teams.status`, `telegram.connect`, `telegram.disconnect`, `telegram.resolve_delivery`, `telegram.send`, `telegram.status`.
+**Mercury methods outside the stock lists.** `bots.create`, `bots.delete`, `bots.list`, `bots.open`, `bots.update`, `catalog.archive_inactive`, `catalog.bot.delete`, `catalog.session.delete`, `catalog.session.move_pin`, `catalog.session.set`, `command.complete`, `cron.chat`, `cron.trigger`, `gateway.ping`, `groups.delete`, `groups.get`, `groups.open`, `groups.update`, `memory.provider.set`, `memory.providers`, `messaging.bind_conversation`, `messaging.bind_provisioned_destination`, `messaging.profile.enable`, `messaging.profile.enrollment_begin`, `messaging.profile.enrollment_complete`, `messaging.profile.pair`, `messaging.profile.pending_pairings`, `messaging.profile.policy`, `messaging.profile.settings`, `messaging.profile.unpair`, `messaging.resolve_delivery`, `messaging.restore_route`, `messaging.send`, `messaging.status`, `messaging.wake_target`, `plugins.memory.archive_search`, `plugins.memory.source_read`, `plugins.memory.sync`, `prompt.resume_parked`, `provider.get`, `provider.set`, `rpc.discover`, `session.search`, `session.search.rebuild`, `skill.protect`, `skill.review.approve`, `skill.review.get`, `skill.review.list`, `skill.review.reject`, `teams.apply`, `teams.audit`, `teams.initialize`, `teams.pending`, `teams.policy`, `teams.status`, `telegram.connect`, `telegram.disconnect`, `telegram.resolve_delivery`, `telegram.send`, `telegram.status`.
 
 ### Teams scopes and Group Chats
 

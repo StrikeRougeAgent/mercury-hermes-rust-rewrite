@@ -405,6 +405,30 @@ impl Store {
             })
             .collect())
     }
+    /// The earliest retained ready checkpoint for `workspace` as
+    /// `(relative path, content before that write, current content)`;
+    /// `rollback.session_diff` diffs the working tree against this baseline.
+    /// Records are stored oldest first and retention evicts from the front,
+    /// so the first match is the earliest retained. The current content is
+    /// read through the same workspace-confined, bounded reader restores
+    /// use, so a symbolic link (in the file or any parent) escaping the
+    /// workspace is an error, never followed content.
+    pub fn earliest(
+        &self,
+        workspace: &Path,
+    ) -> Result<Option<(PathBuf, Option<String>, Option<String>)>> {
+        let workspace = workspace.canonicalize()?;
+        let Some(record) = self
+            .records()?
+            .into_iter()
+            .find(|record| record.ready && record.workspace == workspace)
+        else {
+            return Ok(None);
+        };
+        let directory = open_workspace(&record)?;
+        let current = read_current(&directory, &record.path)?;
+        Ok(Some((record.path, record.before, current)))
+    }
     pub fn prepare_restore(&self, id: &str) -> Result<RestorePlan> {
         let record = self
             .records()?
@@ -732,6 +756,27 @@ mod tests {
         fs::write(workspace.join("note.txt"), "before").unwrap();
         let store = Store::open(directory.path(), 1).unwrap();
         (directory, workspace, store)
+    }
+
+    #[test]
+    fn earliest_uses_the_first_ready_write_in_the_requested_workspace() {
+        let (home, workspace, _) = fixture();
+        let store = Store::open(home.path(), 3).unwrap();
+        let file = Path::new("note.txt");
+        assert_eq!(store.earliest(&workspace).unwrap(), None);
+        for (before, after) in [("before", "middle"), ("middle", "after")] {
+            let token = store.capture(&workspace, file, Some(before), Some(after)).unwrap();
+            if before == "before" {
+                assert_eq!(store.earliest(&workspace).unwrap(), None);
+            }
+            fs::write(workspace.join(file), after).unwrap();
+            token.mark_applied();
+            store.commit(&token).unwrap();
+        }
+        assert_eq!(store.earliest(home.path()).unwrap(), None);
+        assert_eq!(store.earliest(&workspace).unwrap(), Some((file.into(), Some("before".into()), Some("after".into()))));
+        fs::remove_file(workspace.join(file)).unwrap();
+        assert_eq!(store.earliest(&workspace).unwrap(), Some((file.into(), Some("before".into()), None)));
     }
 
     #[test]

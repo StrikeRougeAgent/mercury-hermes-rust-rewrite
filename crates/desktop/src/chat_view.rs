@@ -1365,6 +1365,7 @@ impl Hermes {
                     "message.delta" => self.append_streamed_text(std::slice::from_ref(&frame)),
                     "reasoning.delta" | "reasoning.available" | "thinking.delta" =>
                         self.append_streamed_thinking(&frame),
+                    "session.usage" => self.statusbar.usage_reported(&p["usage"]),
                     "memory.recall" => {
                         if let Ok(status) = serde_json::from_value(p.clone()) {
                             self.show_memory_recall(status);

@@ -173,6 +173,22 @@ impl Receipt {
         self.text = text.to_owned();
     }
 
+    /// `prompt.steer_queued` transfer: the queued admission leaves the
+    /// queue terminally bound to the running claim's generation.
+    pub(super) fn mark_steered(&mut self, generation: u64, epoch: u64) {
+        self.status = "terminal".into();
+        self.outcome = Some("steered".into());
+        self.generation = generation;
+        self.owner_epoch = Some(epoch);
+    }
+
+    pub(super) fn revert_steer(&mut self) {
+        self.status = "queued".into();
+        self.outcome = None;
+        self.generation = 0;
+        self.owner_epoch = None;
+    }
+
     pub(super) fn redact_rewound_payload(&mut self) -> Result<()> {
         self.remember_original_text();
         if self.input_id.is_some() {
@@ -684,6 +700,57 @@ impl Shared {
     ) -> RpcResult {
         required_string(params, "submission_id")?;
         self.submit_chat(params, None, login).await
+    }
+
+    pub(super) async fn submit_background_rpc(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+        reject_options(
+            params,
+            &[
+                "api_text",
+                "model_override",
+                "turn_author",
+                "voice_context",
+                "voice_turn",
+                "truncate_before_row_id",
+                "truncate_before_user_ordinal",
+                "truncate_before_message_id",
+                "confirm_truncate",
+                "display_kind",
+            ],
+        )?;
+        let text = required_string(params, "text")?.trim().to_owned();
+        let session = self.attached(params, peer).await?;
+        if text.is_empty() || text.len() > MAX_PROMPT_BYTES {
+            return Err(RpcError::invalid(
+                "Enter a message or a staged attachment within the prompt limit",
+            ));
+        }
+        let submission_id = optional_string(params, "submission_id")?
+            .or(optional_string(params, "input_id")?)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("bg_{}", &new_id()[..6]));
+        if submission_id.is_empty() || submission_id.len() > 256 {
+            return Err(RpcError::invalid(
+                "submission identity must contain 1-256 bytes",
+            ));
+        }
+        let input_id = if let Some(actor) = peer.member {
+            let summary = lock(&session.summary).clone();
+            self.authorize_member_session(&actor, &summary, &["use_session"])?;
+            format!("teams:{}:{submission_id}", actor.member())
+        } else {
+            submission_id.clone()
+        };
+        let receipt = self
+            .submit_background(session, text, input_id, false, false)
+            .await?;
+        let mut result = if peer.canonical {
+            receipt
+        } else {
+            json!({"status":"streaming","admission_id":receipt["admission_id"]})
+        };
+        result["task_id"] = json!(submission_id);
+        Ok(result)
     }
 
     async fn submit_chat(

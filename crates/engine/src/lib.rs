@@ -70,11 +70,14 @@ pub mod secret;
 pub mod transcribe;
 pub mod portal;
 pub mod bot_desktop;
+pub mod bot_relay;
 pub mod free_tier;
 pub mod accounts;
 pub mod references;
 pub mod starmap;
 pub mod subagents;
+pub mod usage;
+pub mod prompt_cache;
 pub mod petgen;
 
 pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_may_have_turns, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
@@ -103,6 +106,8 @@ pub enum Event {
     Subagent(subagents::Progress),
     /// The selected provider contributed recall context to the current turn.
     MemoryRecall(RecallStatus),
+    /// A provider request finished and reported the tokens it used.
+    Usage(usage::Record),
 }
 
 #[derive(Clone, Debug)]
@@ -282,6 +287,9 @@ pub struct Session { processes: Option<processes::Registry>, child: bool, profil
     effective_route: Option<inference::ModelIdentity>,
     delegation: subagents::DelegationControls,
     delegation_grant: Option<subagents::ChildGrant>,
+    /// Canonical Bot Chat bot name when the gateway opened this session as one.
+    bot_chat: Option<String>,
+    dm_chain: bot_relay::DmChain,
 }
 
 /// The conversation identity sent as OpenCode Go's `x-opencode-session`. Compaction
@@ -319,11 +327,27 @@ impl Session {
         }
     }
     pub fn process_controls(&self) -> Option<ProcessControls> { self.processes.as_ref().map(|registry| registry.controls()) }
+    /// The workspace root the file tools read. This is the root fixed at open
+    /// unless `set_workspace_root` moved it.
+    pub fn workspace_root(&self) -> &Path { self.tools.workspace_root() }
+    /// Move the file tools (and the default directory for new process
+    /// launches) to a new workspace root. History, memory and checkpoint
+    /// stores are unaffected, so an idle session keeps its conversation.
+    pub fn set_workspace_root(&mut self, workspace: &Path) -> Result<()> {
+        self.tools.set_workspace_root(workspace)?;
+        if let Some(registry) = self.processes.as_mut() {
+            registry.set_cwd(self.tools.workspace_root());
+        }
+        Ok(())
+    }
     fn delegates(&self) -> bool {
         self.input == SessionInput::Native
             && (!self.child || self.delegation_grant.as_ref().is_some_and(subagents::ChildGrant::may_delegate))
     }
     pub fn delegation_controls(&self) -> subagents::DelegationControls { self.delegation.clone() }
+    /// Mark this session as the bot's canonical Bot Chat (gateway-opened):
+    /// the roster protocol section and the `message_agent` tool exist only here.
+    pub fn set_bot_chat(&mut self, name: String) { self.bot_chat = Some(name); }
     /// A delegated child of a parent that runs commands gets its own registry: builds and tests are
     /// most of what delegated coding work needs. Its jobs end with the child.
     pub(crate) fn enable_child_processes(&mut self, terminals: processes::Terminals) {
@@ -407,7 +431,7 @@ impl Session {
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention: None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, delegation, delegation_grant:None })
+        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default() })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -421,7 +445,7 @@ impl Session {
         tools.configure(&settings);
         let mut session = Self { #[cfg(feature = "warlock")] warlock: None, processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
             settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None,
-            delegation: self.delegation.clone(), delegation_grant: None };
+            delegation: self.delegation.clone(), delegation_grant: None, bot_chat: None, dm_chain: Default::default() };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.
         let mut registry = processes::Registry::new(session.tools.workspace_root(), &session.directory);
@@ -461,6 +485,10 @@ impl Session {
         if !persona.is_empty() {
             system.push_str("\n\n");
             system.push_str(persona);
+        }
+        if self.bot_chat.is_some() && input == SessionInput::Native {
+            system.push_str("\n\n");
+            system.push_str(&bot_relay::roster_section(&self.profile_root));
         }
         if let Ok(zone) = self.settings.timezone.parse::<chrono_tz::Tz>() {
             system.push_str(&format!("\nUser timezone: {zone}."));
@@ -565,12 +593,39 @@ impl Session {
             if save_terminal { self.publish(&events, controls.defer_history())?; }
             return Ok(());
         }
+        // Bot Chat turns claim queued teammate mail (and settled replies to
+        // mail this bot sent) exactly once into this turn's context. Mail
+        // claimed here is what the settlement below answers.
+        let mut bot_claimed: Vec<Value> = Vec::new();
+        if self.bot_chat.is_some() && input == SessionInput::Native {
+            bot_claimed = bot_relay::claim_inbox(&self.profile_root);
+            let replies = bot_relay::claim_replies(&self.profile_root, &bot_relay::sender_profile(&self.profile_root));
+            self.dm_chain.on_turn(&bot_claimed, !replies.is_empty());
+            let mut injected = String::new();
+            if !bot_claimed.is_empty() {
+                injected.push_str(&bot_relay::format_inbox_context(&bot_claimed));
+            }
+            if !replies.is_empty() {
+                injected.push_str(&bot_relay::format_replies_context(&replies));
+            }
+            if !injected.is_empty() {
+                self.history.turns[index].context.push_str(&injected);
+                self.publish(&events, controls.defer_history())?;
+            }
+        }
         let result = hosted_effects::drive(controls.hosted_lease_expires_at_ms, &cancel, async {
             hosted_effects::check()?;
             let original = config.clone();
             let routing = self.settings.provider_routing.clone().unwrap_or_default();
             let mut options = options;
             options.openrouter_provider = routing.openrouter_provider_json(&original.model);
+            let machine_paced = self.scheduled || self.child;
+            // Only adaptive chats need history. A missing or damaged ledger starts at five minutes.
+            let earlier = match (self.settings.prompt_cache_ttl.as_str(), machine_paced) {
+                ("auto", false) => usage::read(&self.directory).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            options.cache_tier = prompt_cache::Tier::choose(&self.settings.prompt_cache_ttl, machine_paced, &earlier, chrono::Utc::now().timestamp_millis());
             let skipped = self.history.summary.as_ref().map_or(0, |s| s.through).min(self.history.turns.len());
             let history_has_images = self.history.turns[skipped..].iter().any(|turn| {
                 turn.attachments.iter().any(|a| a.media_type.starts_with("image/"))
@@ -652,7 +707,34 @@ impl Session {
             Some(Ok(())) => Status::Complete,
             Some(Err(err)) => Status::Failed(format!("{err:#}")),
         };
+        let completed = matches!(status, Status::Complete);
         self.history.turns[index].status = status;
+        // A completed Bot Chat turn that claimed teammate mail settles each
+        // expecting-reply delivery with its final response (upstream v3
+        // single-reply contract); a silence token settles nothing.
+        if completed && !bot_claimed.is_empty() {
+            let answer = self.history.turns[index].entries.last().and_then(|entry| match entry {
+                Entry::Assistant { text, .. } if !text.trim().is_empty() && !bot_relay::is_silence_token(text) => Some(text.as_str()),
+                _ => None,
+            });
+            if let Some(answer) = answer {
+                let base = bot_relay::install_root(&self.profile_root).join("bot_relay");
+                for env in &bot_claimed {
+                    if env["expects_reply"].as_bool() == Some(false) {
+                        continue;
+                    }
+                    if let Some(id) = env["id"].as_str() {
+                        if bot_relay::write_reply(&base, id, answer, "", "").is_ok() {
+                            bot_relay::settle_receipt(&self.profile_root, id, answer);
+                        } else {
+                            let _ = events.try_send(Event::Warning(format!(
+                                "Could not publish the Bot Chat reply for delivery {id}."
+                            )));
+                        }
+                    }
+                }
+            }
+        }
         if save_terminal { self.publish(&events, controls.defer_history())?; }
         Ok(())
     }
@@ -702,10 +784,14 @@ impl Session {
         let text_only = input == SessionInput::TextOnly;
         let channel_policy = (input == SessionInput::Channel).then_some(&controls.channel_policy);
         let allow_tools = input == SessionInput::Native || (channel_policy.is_some() && controls.channel_tools);
+        let bot_dm = input == SessionInput::Native && self.bot_chat.is_some() && !self.child;
         let scoped_memory = controls.restricted && self.native_query.is_some();
         let scope = match input {
             SessionInput::Native if self.child => "child",
             SessionInput::Native if self.scheduled => "scheduled",
+            // Bot Chats pin a distinct snapshot surface: the roster section and
+            // message_agent tool must not be shadowed by a pre-Bot-Mode pin.
+            SessionInput::Native if self.bot_chat.is_some() => "native-bot-chat",
             SessionInput::Native => "native",
             SessionInput::Channel if allow_tools && controls.clarify => "channel-interactive",
             SessionInput::Channel if allow_tools => "channel-tools",
@@ -818,6 +904,10 @@ impl Session {
             // skill and memory limits: only native turns delegate.
             if self.delegates() {
                 prompt_snapshot::add_tools(&mut live, "delegate", [subagents::spec()]);
+            }
+            // message_agent exists only in a canonical Bot Chat (upstream gate).
+            if bot_dm {
+                prompt_snapshot::add_tools(&mut live, "bot-dm", [bot_relay::spec()]);
             }
             if self.settings.memory_tool {
                 prompt_snapshot::add_tools(&mut live, "notes", memory_spec.iter().cloned());
@@ -1196,6 +1286,7 @@ impl Session {
                     reply => break reply?,
                 }
             };
+            if let Some(usage) = output.usage { usage::record(&self.directory, self.effective_route.as_ref(), index, (usage, provider.cache_marks()), events)?; }
             if output.rejected_reasoning && let Some(route) = continuation_route.as_deref() {
                 for entry in self.history.turns.iter_mut().flat_map(|turn| &mut turn.entries) {
                     if let Entry::Assistant { continuation, .. } = entry
@@ -1294,6 +1385,7 @@ impl Session {
                             #[cfg(feature = "warlock")]
                             Some("native-warlock") => warlock.as_ref().is_some_and(|turn| turn.allowed(&current)),
                             Some("stock" | "delegate" | "processes") => true,
+                            Some("bot-dm") => bot_dm,
                             _ => external.is_some_and(|server| server.current(&self.profile_root, &current)),
                         }
                     });
@@ -1414,6 +1506,25 @@ impl Session {
                     };
                     let value = subagents::delegate(args, parent, events.clone(), cancel.clone()).await;
                     (true, value.to_string())
+                } else if call.name == "message_agent" {
+                    // Dispatch re-checks the Bot Chat gate: a forged call outside
+                    // a canonical Bot Chat gets a structured error, never a send.
+                    let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                    if !bot_dm {
+                        (true, json!({"error":"message_agent is only available in a Bot Mode 'Bot Chat' session. This session is not one; do not retry.","reason":"not_bot_chat"}).to_string())
+                    } else if let Some(cancel_id) = args.get("cancel").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()) {
+                        let value = bot_relay::cancel_dm(&self.profile_root, cancel_id);
+                        (true, value.to_string())
+                    } else {
+                        let sender_home = self.profile_root.clone();
+                        let target = args.get("target").and_then(Value::as_str).unwrap_or("").to_owned();
+                        let message = args.get("message").and_then(Value::as_str).unwrap_or("").to_owned();
+                        let constraints = args.get("constraints").and_then(Value::as_str).unwrap_or("").to_owned();
+                        let expecting = args.get("expecting").and_then(Value::as_str).unwrap_or("").to_owned();
+                        let expects_reply = args.get("expects_reply").map_or(true, bot_relay::wants_reply);
+                        let value = bot_relay::send_dm(&sender_home, &mut self.dm_chain, &target, &message, &constraints, &expecting, expects_reply);
+                        (true, value.to_string())
+                    }
                 } else {
                     let conversation = db::place(&self.directory).1;
                     let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);
@@ -1779,190 +1890,7 @@ fn skill_use(value: &mut Value) -> Option<managed_skills::SkillUse> {
 }
 
 #[cfg(test)]
-mod skill_usage_tests {
-    use super::*;
-
-    #[test]
-    fn only_a_delivered_skill_page_is_recorded_as_a_read() {
-        use managed_skills::{FileEdit, Operation, SkillAction, Store};
-        let profile = tempfile::tempdir().unwrap();
-        let store = Store::new(profile.path());
-        let body = format!("---\nname: demo\ndescription: Example\n---\nShort line\n{}\n", "x".repeat(40));
-        let proposal = store.propose(vec![Operation {
-            name: "demo".into(), action: SkillAction::Create, expected_revision: None,
-            files: vec![FileEdit::Put { path: "SKILL.md".into(), content: body }],
-        }]).unwrap();
-        store.resolve(&proposal.id, &proposal.revision, true).unwrap();
-        let settings = settings::ProfileSettings { tool_output_line_length: 32, ..Default::default() };
-        let read = |offset: u64| {
-            let args = json!({"name":"managed:demo","offset":offset,"limit":1});
-            let mut value = merge_skills(profile.path(), "skill_view", &args, Err(anyhow::anyhow!("no local skill"))).unwrap();
-            let read = skill_use(&mut value);
-            let page = skill_page::bound_tool("skill_view", value.to_string(), &settings);
-            let page = match read {
-                Some(read) => record_delivered_skill_page(profile.path(), read, page).unwrap(),
-                None => page,
-            };
-            serde_json::from_str::<Value>(&page).unwrap()
-        };
-        let reads = || store.learning_graph(&[], Some("demo"), 0, 100, 0, 8).unwrap()["skills"][0]["usage"]
-            .as_array().map_or(0, |usage| usage.iter().filter_map(|row| row["read_count"].as_u64()).sum::<u64>());
-
-        let refused = read(6);
-        assert!(refused["error"].as_str().is_some_and(|error| error.contains("exceeds the configured output limit")), "{refused}");
-        assert_eq!(reads(), 0, "a read that delivered no skill content is not a use");
-
-        let accepted = read(5);
-        assert_eq!(accepted["content"].as_str().map(str::trim_end), Some("5|Short line"), "{accepted}");
-        assert!(accepted.get("_skill_revision").is_none() && accepted.get("_skill_id").is_none(), "metadata stays out of the page");
-        assert_eq!(reads(), 1, "the delivered page is one read");
-
-        let receipt = || {
-            let mut page = merge_skills(profile.path(), "skill_view", &json!({"name":"managed:demo"}),
-                Err(anyhow::anyhow!("no local skill"))).unwrap();
-            skill_use(&mut page).unwrap()
-        };
-        for page in [
-            json!({"lines_returned":0,"content":"No more lines"}),
-            json!({"content":""}),
-        ] {
-            let page = page.to_string();
-            assert_eq!(record_delivered_skill_page(profile.path(), receipt(), page.clone()).unwrap(), page);
-        }
-        assert_eq!(reads(), 1);
-
-        let unavailable = profile.path().join("unavailable");
-        std::fs::write(&unavailable, "not a directory").unwrap();
-        let page = record_delivered_skill_page(&unavailable, receipt(), json!({"content":"Instructions"}).to_string()).unwrap();
-        let failure: Value = serde_json::from_str(&page).unwrap();
-        assert!(failure["error"].as_str().is_some_and(|error| !error.is_empty()));
-        assert!(failure.get("content").is_none());
-    }
-
-    #[test]
-    fn an_approved_skill_is_read_by_its_plain_name() {
-        use managed_skills::{FileEdit, Operation, SkillAction, Store};
-        let profile = tempfile::tempdir().unwrap();
-        let store = Store::new(profile.path());
-        let propose = |name: &str| store.propose(vec![Operation {
-            name: name.into(), action: SkillAction::Create, expected_revision: None,
-            files: vec![FileEdit::Put { path: "SKILL.md".into(), content: format!("---\nname: {name}\ndescription: Example\n---\nInstructions\n") }],
-        }]).unwrap();
-        let approved = propose("meeting-notes");
-        store.resolve(&approved.id, &approved.revision, true).unwrap();
-        propose("pending-notes");
-        let workspace = tempfile::tempdir().unwrap();
-        let context = tools::Context::new(workspace.path()).unwrap();
-        let view = |args: Value| merge_skills(profile.path(), "skill_view", &args, tools::invoke("skill_view", &args, &context));
-        let plain = || json!({"name":"meeting-notes"});
-
-        let mut page = view(plain()).unwrap();
-        assert_eq!(page["id"], "managed:meeting-notes", "{page}");
-        assert!(page["content"].as_str().unwrap().contains("Instructions"), "{page}");
-        let revision = page["revision"].as_u64().unwrap().to_string();
-        record_skill_read(profile.path(), &mut page).unwrap();
-        let graph = store.learning_graph(&[], Some("meeting-notes"), 0, 100, 0, 8).unwrap();
-        assert_eq!(graph["skills"][0]["usage"][0]["revision"], revision);
-        assert_eq!(graph["skills"][0]["usage"][0]["read_count"], 1);
-        assert!(view(json!({"name":"pending-notes"})).unwrap_err().is::<tools::WorkspaceSkillNotFound>());
-        assert!(view(json!({"name":"catalog:fixture/meeting-notes"})).is_err());
-
-        let write_workspace = |folder: &str| {
-            let path = workspace.path().join(folder);
-            std::fs::create_dir_all(&path).unwrap();
-            std::fs::write(path.join("SKILL.md"), "---\nname: meeting-notes\n---\nworkspace copy\n").unwrap();
-        };
-        write_workspace("skills/first");
-        assert!(view(plain()).unwrap()["content"].as_str().unwrap().contains("workspace copy"));
-        assert_eq!(view(json!({"name":"managed:meeting-notes"})).unwrap()["id"], "managed:meeting-notes");
-        write_workspace("skills/second");
-        assert!(view(plain()).unwrap_err().to_string().contains("Several skills have this name"));
-        std::fs::remove_dir_all(workspace.path().join("skills")).unwrap();
-
-        skill_catalog::put_documents(profile.path(), "fixture/", vec![
-            ("fixture/meeting-notes".into(), "installed copy".into()),
-        ]).unwrap();
-        assert_eq!(view(plain()).unwrap()["content"], "installed copy");
-        assert_eq!(view(json!({"name":"catalog:fixture/meeting-notes"})).unwrap()["content"], "installed copy");
-        let error = view(json!({"name":"meeting-notes","file_path":"notes.md"})).unwrap_err();
-        assert!(error.to_string().contains("supporting file"));
-        skill_catalog::enable(profile.path(), "fixture/meeting-notes", false).unwrap();
-        assert!(view(plain()).unwrap_err().to_string().contains("disabled or missing"));
-    }
-
-    #[test]
-    fn managed_view_records_the_served_revision() {
-        use managed_skills::{FileEdit, Operation, SkillAction, Store};
-        let profile = tempfile::tempdir().unwrap();
-        let store = Store::new(profile.path());
-        let proposal = store.propose(vec![Operation {
-            name: "demo".into(), action: SkillAction::Create, expected_revision: None,
-            files: vec![FileEdit::Put { path: "SKILL.md".into(), content: "---\nname: demo\ndescription: Example\n---\nInstructions\n".into() }],
-        }]).unwrap();
-        store.resolve(&proposal.id, &proposal.revision, true).unwrap();
-        let args = json!({"name":"managed:demo"});
-        let mut value = merge_skills(profile.path(), "skill_view", &args, Err(anyhow::anyhow!("no local skill"))).unwrap();
-        let revision = value["revision"].as_u64().unwrap().to_string();
-        let mut past_end = value.clone();
-        past_end["lines_returned"] = json!(0);
-        past_end["total_lines"] = json!(1);
-        assert!(skill_use(&mut past_end).is_none());
-        let mut empty = value.clone();
-        empty["lines_returned"] = json!(0);
-        empty["total_lines"] = json!(0);
-        assert!(skill_use(&mut empty).is_some(), "an empty document still has a revision");
-        record_skill_read(profile.path(), &mut value).unwrap();
-        let graph = store.learning_graph(&[], Some("demo"), 0, 100, 0, 8).unwrap();
-        let usage = graph["skills"][0]["usage"].as_array().unwrap();
-        assert_eq!(usage.len(), 1);
-        assert_eq!(usage[0]["revision"], revision);
-        assert_eq!(usage[0]["read_count"], 1);
-        let missing = json!({"name":"managed:missing"});
-        assert!(merge_skills(profile.path(), "skill_view", &missing, Err(anyhow::anyhow!("no local skill"))).is_err());
-    }
-
-    #[test]
-    fn workspace_reads_are_fingerprinted_and_failed_reads_do_not_count() {
-        let profile = tempfile::tempdir().unwrap();
-        let workspace = tempfile::tempdir().unwrap();
-        let skill_dir = workspace.path().join("skills/demo");
-        std::fs::create_dir_all(&skill_dir).unwrap();
-        let path = skill_dir.join("SKILL.md");
-        std::fs::write(&path, "---\nname: demo\n---\nfirst\n").unwrap();
-        let context = tools::Context::new(workspace.path()).unwrap();
-        let args = json!({"name":"demo"});
-        let read = || merge_skills(profile.path(), "skill_view", &args, tools::invoke("skill_view", &args, &context));
-        let mut value = read().unwrap();
-        record_skill_read(profile.path(), &mut value).unwrap();
-        assert!(value.get("_skill_revision").is_none());
-        std::fs::write(&path, "---\nname: demo\n---\nsecond\n").unwrap();
-        let mut value = read().unwrap();
-        record_skill_read(profile.path(), &mut value).unwrap();
-        let missing = json!({"name":"missing"});
-        let error = merge_skills(
-            profile.path(), "skill_view", &missing, tools::invoke("skill_view", &missing, &context),
-        ).unwrap_err();
-        assert_eq!(error.to_string(), "Skill not found in the workspace. Use skills_list to discover available skill IDs");
-        let graph = managed_skills::Store::new(profile.path()).learning_graph(&[], None, 0, 100, 0, 8).unwrap();
-        let skills = graph["skills"].as_array().unwrap();
-        let observed = skills.iter().find(|skill| skill["source"] == "external").unwrap();
-        assert_eq!(observed["usage"].as_array().unwrap().len(), 2);
-    }
-    #[test]
-    fn messages_have_images_detects_prior_user_and_tool_images() {
-        let text_only = vec![json!({"role":"user","content":"hello"})];
-        assert!(!messages_have_images(&text_only));
-        let user_img = vec![
-            json!({"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}),
-            json!({"role":"user","content":"follow-up text"}),
-        ];
-        assert!(messages_have_images(&user_img));
-        let tool_img = vec![
-            json!({"role":"tool","tool_call_id":"c1","content":"see media","tool_media":{"parts":[{"type":"media","mime":"image/png","data":"AA=="}]}}),
-        ];
-        assert!(messages_have_images(&tool_img));
-    }
-}
+mod skill_usage_tests;
 
 fn messages_have_images(messages: &[Value]) -> bool {
     messages.iter().any(|msg| {

@@ -1021,19 +1021,19 @@ fn requests_mark_the_stable_prefix_for_caching() {
         json!({"role":"user","content":"five"}),
     ];
     let mut body = anthropic_body("claude-fixture", conversation.clone(), &tools).unwrap();
-    cache_anthropic_prefix(&mut body);
+    cache_anthropic_prefix(&mut body, crate::prompt_cache::Tier::FiveMinutes);
     assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
     assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
     let marked: Vec<_> = body["messages"].as_array().unwrap().iter().map(|m| m["content"][0].get("cache_control").is_some()).collect();
     assert_eq!(marked, [false, false, true, false, true]);
 
     let mut routed = json!({"model":"anthropic/claude-fixture","messages":conversation});
-    cache_openrouter_prefix(&"https://openrouter.ai/api/v1/chat/completions".parse().unwrap(), &mut routed);
-    assert_eq!(routed["messages"][0]["content"][0]["cache_control"]["type"], "ephemeral");
+    cache_openrouter_prefix(&"https://openrouter.ai/api/v1/chat/completions".parse().unwrap(), &mut routed, crate::prompt_cache::Tier::OneHour);
+    assert_eq!(routed["messages"][0]["content"][0]["cache_control"], json!({"type":"ephemeral","ttl":"1h"}));
     assert_eq!(routed["messages"][5]["content"][0]["text"], "five");
     let plain = json!({"model":"anthropic/claude-fixture","messages":conversation});
     let mut other = plain.clone();
-    cache_openrouter_prefix(&"https://example.com/v1/chat/completions".parse().unwrap(), &mut other);
+    cache_openrouter_prefix(&"https://example.com/v1/chat/completions".parse().unwrap(), &mut other, crate::prompt_cache::Tier::OneHour);
     assert_eq!(other, plain);
 }
 
@@ -3456,4 +3456,61 @@ async fn a_stream_without_a_content_type_is_read_and_a_named_other_type_is_refus
         }
         server.abort();
     }
+}
+
+#[test]
+fn every_stream_shape_reports_the_tokens_its_request_used() {
+    let mut chat = OpenAiStream::default();
+    for data in OPENAI_TOOLS.lines().filter_map(|line| line.strip_prefix("data: ")) {
+        chat.accept(data, &mut |_| Ok(())).unwrap();
+    }
+    assert_eq!(chat.usage, Some(crate::usage::Usage { input: 91, output: 38, cache_read: 0, cache_write: 0 }));
+
+    let mut anthropic = AnthropicStream::default();
+    let cached = ANTHROPIC_TEXT.replace(
+        r#""usage":{"input_tokens":12,"output_tokens":1}"#,
+        r#""usage":{"input_tokens":12,"output_tokens":1,"cache_read_input_tokens":300,"cache_creation_input_tokens":20}"#,
+    );
+    for data in cached.lines().filter_map(|line| line.strip_prefix("data: ")) {
+        anthropic.accept(data, &mut |_| Ok(())).unwrap();
+    }
+    assert_eq!(anthropic.usage, Some(crate::usage::Usage { input: 12, output: 4, cache_read: 300, cache_write: 20 }));
+
+    let mut responses = ResponsesStream::default();
+    let completed = RESPONSES_TEXT.replace(
+        r#""response":{"output""#,
+        r#""response":{"usage":{"input_tokens":50,"output_tokens":3,"input_tokens_details":{"cached_tokens":40}},"output""#,
+    );
+    for data in completed.lines().filter_map(|line| line.strip_prefix("data: ")) {
+        responses.accept(data, &mut |_| Ok(())).unwrap();
+    }
+    assert_eq!(responses.usage, Some(crate::usage::Usage { input: 10, output: 3, cache_read: 40, cache_write: 0 }));
+
+    let mut silent = ResponsesStream::default();
+    for data in RESPONSES_TEXT.lines().filter_map(|line| line.strip_prefix("data: ")) {
+        silent.accept(data, &mut |_| Ok(())).unwrap();
+    }
+    assert_eq!(silent.usage, None, "a provider that reports nothing has no usage");
+}
+
+#[test]
+fn only_hosts_known_to_accept_it_are_asked_to_stream_usage() {
+    let body = |base: &str| {
+        let config = Config { api_key: "fixture-key".into(), ..config(base) };
+        Provider::new(config).unwrap().stream_body(&user_messages(), &[]).unwrap()
+    };
+    for base in ["https://api.openai.com/v1", "https://openrouter.ai/api/v1"] {
+        assert_eq!(body(base)["stream_options"], json!({"include_usage": true}), "{base}");
+    }
+    assert!(body("http://127.0.0.1:9/v1").get("stream_options").is_none());
+}
+
+#[tokio::test]
+async fn a_streamed_reply_carries_its_usage_to_the_caller() {
+    let (base, server) =
+        serve(Router::new().route("/v1/messages", post(|| async { sse(ANTHROPIC_TEXT) }))).await;
+    let provider = Provider::new(config(format!("{base}/v1/messages"))).unwrap();
+    let output = provider.stream_with_evidence(user_messages(), &[], |_| Ok(())).await.unwrap();
+    assert_eq!(output.usage, Some(crate::usage::Usage { input: 12, output: 4, cache_read: 0, cache_write: 0 }));
+    server.abort();
 }

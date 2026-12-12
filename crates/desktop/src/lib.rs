@@ -48,6 +48,7 @@ mod bots;
 mod shell_art;
 mod portal_shell;
 mod connections;
+mod gateway_registry;
 mod tls_trust;
 mod tls_prompt;
 mod credential_files;

@@ -42,6 +42,10 @@ pub struct Project {
     pub name: String,
     /// An existing, canonical workspace directory selected by the user.
     pub path: PathBuf,
+    /// Archived workspaces stay in the catalog (and keep their chats) but
+    /// are marked out of the active list. Missing in older catalogs.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -82,6 +86,9 @@ pub struct SessionSummary {
     pub archived: bool,
     #[serde(default)]
     pub pinned: bool,
+    /// The session this chat was branched from (`session.branch`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
 }
 
 impl SessionSummary {
@@ -120,6 +127,8 @@ struct SessionRecord {
     archived: bool,
     #[serde(default)]
     pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_id: Option<String>,
     /// The conversation this one was branched from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     branched_from: Option<BranchOrigin>,
@@ -391,6 +400,116 @@ impl Library {
         self.create_initialized(None, Some(title), Some(request_key), false, |summary, _| initialize(summary))
     }
 
+    /// Fork `source_id` into a new chat in the same project, copying its saved
+    /// transcript and attachment blobs. `count` keeps only the first `count`
+    /// turns (`None` or 0 copies the whole history). A `request_key` makes the
+    /// branch idempotent: retrying with the same key returns the same child.
+    pub fn branch_session_keyed(
+        &self,
+        source_id: &str,
+        title: Option<&str>,
+        count: Option<usize>,
+        request_key: Option<&str>,
+    ) -> Result<SessionSummary> {
+        self.with_catalog(true, |catalog| {
+            let source = find_session(catalog, source_id)?.clone();
+            // Roster chats (bot or group) carry a restricted audience the
+            // branch record cannot preserve: new_record clears bot and
+            // roster_audience, which would widen a private copied history
+            // to General member access. Refuse like upstream branch_session.
+            ensure!(
+                source.bot.is_none() && source.roster_audience.is_none(),
+                "Cannot branch a bot or group chat"
+            );
+            let deterministic_id = request_key.map(|key| {
+                use std::fmt::Write as _;
+                let digest = ring::digest::digest(
+                    &ring::digest::SHA256,
+                    format!("{source_id}\0{key}").as_bytes(),
+                );
+                let mut id = String::from("session-branch-");
+                for byte in digest.as_ref() {
+                    write!(&mut id, "{byte:02x}").unwrap();
+                }
+                id
+            });
+            if let Some(id) = &deterministic_id
+                && let Some(existing) = catalog.sessions.iter().find(|record| &record.id == id)
+            {
+                return Ok(self.summary(existing));
+            }
+            let source_dir = self.checked_directory(source_id)?;
+            let (mut history, _) = hermes_engine::saved_conversation(&source_dir)?
+                .context("nothing to branch — send a message first")?;
+            history.turns.retain(|turn| {
+                !turn.prompt.trim().is_empty()
+                    || !turn.entries.is_empty()
+                    || !turn.attachments.is_empty()
+            });
+            ensure!(
+                !history.turns.is_empty(),
+                "nothing to branch — send a message first"
+            );
+            if let Some(count) = count.filter(|count| *count > 0) {
+                history.rewind(count);
+            }
+            let title = title
+                .map(normalize_title)
+                .filter(|title| !title.is_empty())
+                .map_or_else(|| next_lineage_title(catalog, &source.title), Ok)?;
+            let mut record = self.new_record(
+                source.project_id.as_deref(),
+                Some(&title),
+                SessionSource::Native,
+            );
+            if let Some(id) = deterministic_id {
+                record.id = id;
+            }
+            record.parent_id = Some(source_id.to_owned());
+            record.branched_from = Some(BranchOrigin {
+                session: source_id.to_owned(),
+                turns: history.turns.len(),
+            });
+            record.member_readable = source.member_readable;
+            record.last_active = source.last_active.clone();
+            let directory = self.create_directory(&record.id).map_err(|error| {
+                let kind = error.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
+                match (request_key, kind) {
+                    (Some(_), Some(std::io::ErrorKind::AlreadyExists)) => error.context(
+                        "Unpublished branch directory exists. Retry with a new branch request ID",
+                    ),
+                    _ => error,
+                }
+            })?;
+            // Attachments are stored beside their conversation and addressed by
+            // content digest, so re-capturing the same bytes keeps every
+            // reference in the copied history valid. Checked before the chat
+            // is published, and the directory is removed on failure.
+            let secured = history
+                .turns
+                .iter()
+                .flat_map(|turn| &turn.attachments)
+                .try_for_each(|file| {
+                    hermes_engine::Attachment::capture_bytes(
+                        &directory,
+                        file.name.clone(),
+                        &file.data(&source_dir)?,
+                    )
+                    .map(|_| ())
+                })
+                .and_then(|()| hermes_engine::create_conversation(&directory, &history));
+            if let Err(error) = secured {
+                let _ = fs::remove_dir_all(&directory);
+                return Err(error);
+            }
+            let summary = self.summary(&record);
+            catalog.active_session = Some(record.id.clone());
+            catalog.selected_project = record.project_id.clone();
+            catalog.sessions.push(record);
+            Ok(summary)
+        })
+    }
+
     fn create_initialized(
         &self,
         project_id: Option<&str>,
@@ -539,7 +658,7 @@ impl Library {
                 Some(index) => index,
                 None => {
                     let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-                    catalog.projects.push(Project { id: new_id("project"), name, path });
+                    catalog.projects.push(Project { id: new_id("project"), name, path, archived: false });
                     catalog.projects.len() - 1
                 }
             };
@@ -567,6 +686,48 @@ impl Library {
                 .context("Workspace does not exist in this library")?;
             let target = if up { index.checked_sub(1) } else { Some(index + 1).filter(|next| *next < catalog.projects.len()) };
             if let Some(target) = target { catalog.projects.swap(index, target); }
+            Ok(catalog.projects.clone())
+        })
+    }
+
+    /// Remove a workspace from the catalog, answering the remaining list. Its chats stay,
+    /// detached to no project, and a selection naming it is cleared: the catalog validates
+    /// that every reference resolves.
+    /// Validate every affected chat under the catalog lock before detaching it.
+    /// Missing or unsafe directories are passed as None and must never be opened.
+    pub fn delete_project(&self, id: &str, check_detach: impl Fn(Option<&Path>) -> Result<()>) -> Result<Vec<Project>> {
+        self.with_catalog(true, |catalog| {
+            ensure_project(catalog, id)?;
+            catalog.projects.retain(|project| project.id != id);
+            if catalog.selected_project.as_deref() == Some(id) {
+                catalog.selected_project = None;
+            }
+            for session in &mut catalog.sessions {
+                if session.project_id.as_deref() == Some(id) {
+                    check_detach(Some(&self.checked_directory(&session.id)?))?;
+                    session.project_id = None;
+                }
+            }
+            // Chats whose folder is missing ride out the save in `unavailable`; detach them
+            // too, or validation would refuse the reinserted records.
+            for (_, record) in &mut catalog.unavailable {
+                if record.project_id.as_deref() == Some(id) {
+                    check_detach(None)?;
+                    record.project_id = None;
+                }
+            }
+            Ok(catalog.projects.clone())
+        })
+    }
+
+    /// Mark a workspace archived (or restore it), answering the full list.
+    /// Unlike deletion the project and its chats stay linked in the catalog,
+    /// and a selection naming it is left untouched.
+    pub fn set_project_archived(&self, id: &str, archived: bool) -> Result<Vec<Project>> {
+        self.with_catalog(true, |catalog| {
+            let project = catalog.projects.iter_mut().find(|project| project.id == id)
+                .context("Workspace does not exist in this library")?;
+            project.archived = archived;
             Ok(catalog.projects.clone())
         })
     }
@@ -621,6 +782,7 @@ impl Library {
             source,
             archived: false,
             pinned: false,
+            parent_id: None,
             branched_from: None,
         }
     }
@@ -669,6 +831,7 @@ impl Library {
             source: record.source.clone(),
             archived: record.archived,
             pinned: record.pinned,
+            parent_id: record.parent_id.clone(),
         }
     }
 
@@ -875,6 +1038,37 @@ fn missing_session(catalog: &Catalog, id: &str) -> anyhow::Error {
         anyhow::anyhow!("This conversation's folder is missing or damaged")
     } else {
         anyhow::anyhow!("Conversation does not exist in this library")
+    }
+}
+/// The next title in `base`'s lineage ("my session" -> "my session #2"),
+/// mirroring upstream `next_title_in_lineage`: strip any " #N" suffix, then
+/// increment the highest existing number (the unnumbered original counts as #1).
+fn next_lineage_title(catalog: &Catalog, base: &str) -> Result<String> {
+    fn numbered(title: &str) -> (String, Option<u64>) {
+        match title.rsplit_once(" #") {
+            Some((head, digits))
+                if !digits.is_empty()
+                    && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                (head.to_owned(), digits.parse().ok())
+            }
+            _ => (title.to_owned(), None),
+        }
+    }
+    let (root, _) = numbered(base);
+    let mut highest: Option<u64> = None;
+    for session in &catalog.sessions {
+        let (title_root, number) = numbered(&session.title);
+        if title_root == root {
+            highest = Some(highest.unwrap_or(1).max(number.unwrap_or(1)));
+        }
+    }
+    match highest {
+        Some(highest) => {
+            let next = highest.checked_add(1).context("Choose a title for this branch")?;
+            Ok(format!("{root} #{next}"))
+        }
+        None => Ok(root),
     }
 }
 fn normalize_title(title: &str) -> String {

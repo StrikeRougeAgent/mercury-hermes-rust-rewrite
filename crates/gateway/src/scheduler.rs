@@ -370,7 +370,29 @@ fn chat_removed(shared: &Shared, id: &str) -> Result<bool> {
     Ok(!shared.library.authority_sessions()?.iter().any(|summary| summary.id == id))
 }
 
+/// Marks a cron run as owned by a live scheduler task for its whole
+/// execution, so `cron.recover` never settles healthy in-flight work (a
+/// script job begins before its chat binds and looks abandoned).
+struct ActiveRunGuard {
+    shared: Arc<Shared>,
+    id: String,
+}
+
+impl ActiveRunGuard {
+    fn register(shared: Arc<Shared>, id: String) -> Self {
+        lock(&shared.active_cron_runs).insert(id.clone());
+        Self { shared, id }
+    }
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        lock(&self.shared.active_cron_runs).remove(&self.id);
+    }
+}
+
 async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
+    let _active = ActiveRunGuard::register(shared.clone(), claim.run.id.clone());
     if let Some(delivery) = claim.run.delivery.as_ref().filter(|delivery| delivery.status == DeliveryStatus::Pending) {
         if shared.shutdown.is_cancelled() { return Ok(()); }
         if delivery.route == "inbox" {
@@ -545,6 +567,74 @@ async fn run(shared: Arc<Shared>, store: Store, claim: Claim) -> Result<()> {
         }
         (outcome, _) => store.finish(&claim, outcome, now),
     }
+}
+
+/// What a boot-time stuck-run scan settled and deliberately left alone.
+pub(super) struct StuckRecovery {
+    pub scanned: usize,
+    pub settled: Vec<String>,
+    pub skipped_uncertain: Vec<String>,
+    pub skipped_active: Vec<String>,
+}
+
+/// Settle Running gateway runs whose chat is missing or deleted, for `cron.recover`.
+/// A run with a non-terminal saved admission is uncertain in exactly the sense `run`
+/// refuses to resubmit or settle it, so it is skipped untouched; a run whose chat is
+/// still present is left for the scheduler loop, which owns its admission.
+pub(super) fn recover_stuck_runs(shared: &Shared, store: &Store) -> Result<StuckRecovery> {
+    let mut recovery = StuckRecovery { scanned: 0, settled: Vec::new(), skipped_uncertain: Vec::new(), skipped_active: Vec::new() };
+    for claim in store.gateway_claims()? {
+        if claim.run.status != RunStatus::Running {
+            continue;
+        }
+        // Owned by a live scheduler task in this process (e.g. a script job
+        // in preflight before its chat binds): healthy work, not abandoned.
+        if lock(&shared.active_cron_runs).contains(&claim.run.id) {
+            recovery.scanned += 1;
+            recovery.skipped_active.push(claim.run.id.clone());
+            continue;
+        }
+        recovery.scanned += 1;
+        let submission = format!("cron:{}", claim.run.id);
+        // Deleted-chat first, as in `run`: its saved admission can no longer be read.
+        let dead = match &claim.run.gateway_session {
+            None => true,
+            Some(id) => match chat_removed(shared, id) {
+                Ok(true) => true,
+                Ok(false) => match saved_admission(shared, &claim, &submission) {
+                    Ok(Some(saved)) if saved.receipt.status != "terminal" => {
+                        recovery.skipped_uncertain.push(claim.run.id.clone());
+                        continue;
+                    }
+                    Ok(_) => false,
+                    Err(_) => {
+                        recovery.skipped_uncertain.push(claim.run.id.clone());
+                        continue;
+                    }
+                },
+                Err(_) => {
+                    recovery.skipped_uncertain.push(claim.run.id.clone());
+                    continue;
+                }
+            },
+        };
+        if !dead {
+            continue;
+        }
+        let error = if claim.run.gateway_session.is_none() {
+            "Gateway restarted before this run's chat was bound; how it ended is unknown"
+        } else {
+            "This run's chat was deleted, so how it ended is unknown"
+        };
+        let outcome = if store.cancellation_requested(&claim.run.id)? {
+            Outcome::Cancelled { reason: "Stopped by the user".into() }
+        } else {
+            Outcome::Failed { error: error.into() }
+        };
+        store.finish(&claim, outcome, chrono::Utc::now())?;
+        recovery.settled.push(claim.run.id.clone());
+    }
+    Ok(recovery)
 }
 
 #[cfg(test)]

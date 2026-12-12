@@ -470,6 +470,10 @@ async fn model(
         event(json!({"tool_calls":[{"index":0,"id":"background_fixture","function":{
             "name":"terminal","arguments":json!({"command":"printf 'background-ready'; read -r line","background":true}).to_string()
         }}]}),Some("tool_calls"))
+    } else if last["content"] == "run verification fixture" {
+        event(json!({"tool_calls":[{"index":0,"id":"verification_fixture","function":{
+            "name":"terminal","arguments":json!({"command":"python3 -m unittest discover -q"}).to_string()
+        }}]}),Some("tool_calls"))
     } else if last["content"] == "run pipe fixture" {
         assert!(request["tools"].as_array().unwrap().iter().any(|s|s["function"]["name"]=="terminal"));
         event(json!({"tool_calls":[{"index":0,"id":"fixture_terminal_call","function":{
@@ -2525,6 +2529,40 @@ async fn local_agent_process_runs_only_after_gateway_approval() {
 }
 
 #[tokio::test]
+async fn verification_status_reads_the_live_transcript_after_a_real_terminal_run() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    std::fs::write(workspace.path().join("pyproject.toml"), "[project]\nname = \"fixture\"\n").unwrap();
+    std::fs::write(
+        workspace.path().join("test_ok.py"),
+        "import unittest\n\n\nclass Ok(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1)\n",
+    )
+    .unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    // A bare probe before any workspace is identified reports not applicable.
+    let probe = client.ok("verification.status", json!({})).await;
+    assert_eq!(probe, json!({"verification": {"status": "not_applicable", "evidence": null}}));
+    let sid = client.ok("session.create", json!({"cwd": workspace.path()})).await["session_id"].clone();
+    client.ok("prompt.submit", json!({"session_id": sid, "text": "run verification fixture"})).await;
+    let pending = client.event("approval.request").await;
+    client.ok("approval.respond", json!({"session_id": sid, "prompt_id": pending["payload"]["prompt_id"],
+        "execution_generation": pending["execution_generation"], "choice": "once"})).await;
+    client.event("message.complete").await;
+    let status = client.ok("verification.status", json!({"session_id": sid, "cwd": workspace.path()})).await["verification"].clone();
+    assert_eq!(status["status"], "passed");
+    assert_eq!(status["session_id"], sid);
+    assert_eq!(status["root"], json!(std::fs::canonicalize(workspace.path()).unwrap().display().to_string()));
+    assert_eq!(status["evidence"]["status"], "passed");
+    assert_eq!(status["evidence"]["kind"], "test");
+    assert_eq!(status["evidence"]["exit_code"], 0);
+    assert_eq!(status["evidence"]["command"], "python3 -m unittest discover -q");
+    assert_eq!(status["changed_paths"], Value::Null);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn background_process_controls_survive_detach_and_stay_in_the_owning_session() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
@@ -2953,6 +2991,253 @@ async fn queued_submission_retry_keeps_original_identity_after_edits_and_restart
     assert_eq!(turns.len(), 2);
     assert_eq!(turns[1]["prompt"], latest_text);
     restarted.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn prompt_steer_queued_transfers_queued_text_into_running_turn() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Steer queued"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = json!({"session_id":sid});
+
+    let head = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"steer-head","text":"slow"}),
+        )
+        .await;
+    client.event("message.delta").await;
+    let queued = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"steer-follower","text":"steer me into the running turn","queued":true}),
+        )
+        .await;
+    assert_eq!(queued["status"], "queued");
+
+    // The started admission itself cannot be steered, and unknown ids refuse.
+    let started = client
+        .call(
+            "prompt.steer_queued",
+            json!({"session_id":sid,"admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(started["error"]["data"]["reason"], "admission_started", "{started}");
+    let missing = client
+        .call(
+            "prompt.steer_queued",
+            json!({"session_id":sid,"admission_id":"missing-admission"}),
+        )
+        .await;
+    assert_eq!(missing["error"]["data"]["reason"], "not_found", "{missing}");
+
+    let steered = client
+        .ok(
+            "prompt.steer_queued",
+            json!({"session_id":sid,"admission_id":queued["admission_id"]}),
+        )
+        .await;
+    assert_eq!(steered["admission_id"], queued["admission_id"]);
+    assert_eq!(steered["sequence"], queued["sequence"]);
+    assert_eq!(steered["status"], "terminal");
+    assert_eq!(steered["outcome"], "steered");
+
+    // Bound to the running claim; the started prompt is untouched.
+    let head_receipt = client
+        .ok(
+            "prompt.receipt",
+            json!({"session_id":sid,"admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(head_receipt["status"], "started");
+    assert_eq!(steered["execution_generation"], head_receipt["execution_generation"]);
+
+    // The steered admission left the queue; only the running head is pending.
+    let resumed = client.ok("session.resume", session.clone()).await;
+    let pending: Vec<&str> = resumed["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["admission_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(pending, vec![head["admission_id"].as_str().unwrap()]);
+
+    // An exact retry replays the committed transfer.
+    let replayed = client
+        .ok(
+            "prompt.steer_queued",
+            json!({"session_id":sid,"admission_id":queued["admission_id"]}),
+        )
+        .await;
+    assert_eq!(replayed, steered);
+
+    client
+        .ok(
+            "prompt.cancel",
+            json!({"session_id":sid,"admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+    let finished = client.ok("session.resume", session).await;
+    let turns = finished["native_history"]["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 1, "the steered admission never runs as its own turn");
+    assert_eq!(turns[0]["prompt"], "slow");
+    assert!(finished["pending"].as_array().unwrap().is_empty());
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rollback_session_diff_diffs_earliest_checkpoint_without_mutating() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let workspace_root = TempDir::new().unwrap();
+    let workspace = workspace_root.path().join("ws");
+    let empty_workspace = workspace_root.path().join("empty");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&empty_workspace).unwrap();
+    let mut changes = serde_json::Map::new();
+    changes.insert("checkpoints_enabled".into(), json!(true));
+    hermes_engine::settings::ProfileSettings::update(root.path(), &changes).unwrap();
+
+    std::fs::write(workspace.join("edit.txt"), "original\n").unwrap();
+    let store = hermes_engine::checkpoint::Store::open(root.path(), 20).unwrap();
+    let token = store
+        .capture(&workspace, std::path::Path::new("edit.txt"), Some("original\n"), Some("changed\nsecond line\n"))
+        .unwrap();
+    std::fs::write(workspace.join("edit.txt"), "changed\nsecond line\n").unwrap();
+    store.commit(&token).unwrap();
+
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let empty_sid = client
+        .ok("session.create", json!({"title":"Diff empty","cwd":empty_workspace}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sid = client
+        .ok("session.create", json!({"title":"Session diff","cwd":workspace}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let empty = client
+        .ok("rollback.session_diff", json!({"session_id":empty_sid}))
+        .await;
+    assert_eq!(empty["enabled"], true, "{empty}");
+    assert_eq!(empty["success"], true);
+    assert_eq!(empty["empty"], true);
+    assert_eq!(empty["diff"], "");
+    assert_eq!(empty["diff_lines"], 0);
+    assert!(empty["error"].is_null());
+
+    let diff = client
+        .ok("rollback.session_diff", json!({"session_id":sid}))
+        .await;
+    assert_eq!(diff["enabled"], true, "{diff}");
+    assert_eq!(diff["success"], true);
+    assert_eq!(diff["empty"], false);
+    assert!(diff["diff"].as_str().unwrap().contains("-original"), "{diff}");
+    assert!(diff["diff"].as_str().unwrap().contains("+changed"), "{diff}");
+    assert!(diff["diff"].as_str().unwrap().contains("+second line"), "{diff}");
+    assert!(diff["stat"].as_str().unwrap().contains("edit.txt"), "{diff}");
+    assert_eq!(
+        diff["diff_lines"].as_u64().unwrap() as usize,
+        diff["diff"].as_str().unwrap().split('\n').count()
+    );
+
+    // Pure read: the tree and the checkpoint inventory are unchanged.
+    assert_eq!(std::fs::read_to_string(workspace.join("edit.txt")).unwrap(), "changed\nsecond line\n");
+    let again = client
+        .ok("rollback.session_diff", json!({"session_id":sid}))
+        .await;
+    assert_eq!(again, diff);
+    let listed = client.ok("rollback.list", json!({"session_id":sid})).await;
+    assert_eq!(listed["checkpoints"].as_array().unwrap().len(), 1);
+
+    let unknown = client
+        .call("rollback.session_diff", json!({"session_id":"session-diff-missing"}))
+        .await;
+    assert_eq!(unknown["error"]["data"]["reason"], "not_found", "{unknown}");
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rollback_session_diff_never_follows_symlinks_out_of_the_workspace() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let workspace_root = TempDir::new().unwrap();
+    let outside_root = TempDir::new().unwrap();
+    let workspace = workspace_root.path().join("ws");
+    let ws_parent = workspace_root.path().join("ws-parent");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::create_dir(&ws_parent).unwrap();
+    std::fs::create_dir(ws_parent.join("sub")).unwrap();
+    let mut changes = serde_json::Map::new();
+    changes.insert("checkpoints_enabled".into(), json!(true));
+    hermes_engine::settings::ProfileSettings::update(root.path(), &changes).unwrap();
+
+    // Two checkpointed files: one plain, one under a subdirectory.
+    std::fs::write(workspace.join("edit.txt"), "original\n").unwrap();
+    std::fs::write(ws_parent.join("sub").join("edit.txt"), "original\n").unwrap();
+    let store = hermes_engine::checkpoint::Store::open(root.path(), 20).unwrap();
+    let token = store
+        .capture(&workspace, std::path::Path::new("edit.txt"), Some("original\n"), Some("changed\n"))
+        .unwrap();
+    std::fs::write(workspace.join("edit.txt"), "changed\n").unwrap();
+    store.commit(&token).unwrap();
+    let token = store
+        .capture(&ws_parent, std::path::Path::new("sub/edit.txt"), Some("original\n"), Some("changed\n"))
+        .unwrap();
+    std::fs::write(ws_parent.join("sub").join("edit.txt"), "changed\n").unwrap();
+    store.commit(&token).unwrap();
+
+    // Replace the checkpointed file with a symlink to a secret outside
+    // the workspace, and the checkpointed file's parent directory with a
+    // symlink to a directory outside the second workspace.
+    let secret = outside_root.path().join("secret.txt");
+    std::fs::write(&secret, "outside-secret-file\n").unwrap();
+    std::fs::remove_file(workspace.join("edit.txt")).unwrap();
+    std::os::unix::fs::symlink(&secret, workspace.join("edit.txt")).unwrap();
+    let outside_dir = outside_root.path().join("dir");
+    std::fs::create_dir(&outside_dir).unwrap();
+    std::fs::write(outside_dir.join("edit.txt"), "outside-secret-dir\n").unwrap();
+    std::fs::remove_dir_all(ws_parent.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&outside_dir, ws_parent.join("sub")).unwrap();
+
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    for (title, cwd) in [("Diff link file", &workspace), ("Diff link parent", &ws_parent)] {
+        let sid = client
+            .ok("session.create", json!({"title":title,"cwd":cwd}))
+            .await["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let refused = client
+            .call("rollback.session_diff", json!({"session_id":sid}))
+            .await;
+        let rendered = refused.to_string();
+        assert!(!rendered.contains("outside-secret"), "{title}: {refused}");
+        assert!(refused["error"].is_object(), "{title}: expected a refusal, got {refused}");
+        assert_eq!(refused["error"]["data"]["reason"], "checkpoint_unavailable", "{title}: {refused}");
+    }
+    client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }
 
@@ -3902,5 +4187,110 @@ async fn session_export_renders_jsonl_json_and_markdown_and_refuses_unknown_sess
         .await;
     assert_eq!(unknown["error"]["code"], 4004, "{unknown}");
     assert_eq!(unknown["error"]["data"]["reason"], "not_found", "{unknown}");
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn session_transcript_and_stats_match_history_and_refuse_unknown_sessions() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let library = hermes_library::Library::open(root.path()).unwrap();
+    let chat = library.create_session(None, Some("Transcript fixture")).unwrap();
+    let history = json!({"version":1,"turns":[{"prompt":"Transcript prompt text","model":"fixture-model","attachments":[],"entries":[
+        {"role":"assistant","text":"Transcript answer text","calls":[]},
+        {"role":"tool","id":"call-transcript","name":"fixture_tool","approved":true,"result":"tool output text"}
+    ],"status":{"state":"complete"}}]});
+    hermes_engine::restore_conversation(&chat.directory, history).unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let discovered = client.ok("rpc.discover", json!({})).await;
+    for method in ["session.transcript", "session.stats"] {
+        assert!(
+            discovered["methods"].as_array().unwrap().iter().any(|name| name == method),
+            "{method} not discovered: {discovered}"
+        );
+    }
+    let history = client.ok("session.history", json!({"session_id":chat.id})).await;
+    assert_eq!(history["count"], 3, "{history}");
+    let transcript = client.ok("session.transcript", json!({"session_id":chat.id})).await;
+    assert_eq!(transcript["session_id"], chat.id, "{transcript}");
+    assert_eq!(transcript["count"], 3, "{transcript}");
+    assert_eq!(transcript["reset"], false, "{transcript}");
+    assert!(transcript["next_cursor"].is_null(), "{transcript}");
+    let rows = transcript["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{transcript}");
+    assert_eq!(rows[0]["text"], "Transcript prompt text");
+    assert_eq!(rows[0]["row_kind"], "message");
+    assert_eq!(rows[1]["text"], "Transcript answer text");
+    assert_eq!(rows[2]["role"], "tool");
+    assert_eq!(transcript["messages"], transcript["rows"], "{transcript}");
+    for (row, message) in rows.iter().zip(history["messages"].as_array().unwrap()) {
+        assert_eq!(row["role"], message["role"], "{transcript} vs {history}");
+        assert_eq!(row["text"], message["text"], "{transcript} vs {history}");
+        assert_eq!(row["row_id"], message["row_id"], "{transcript} vs {history}");
+    }
+    let page = client
+        .ok("session.transcript", json!({"session_id":chat.id,"limit":2}))
+        .await;
+    assert_eq!(page["rows"].as_array().unwrap().len(), 2, "{page}");
+    assert_eq!(page["next_cursor"], "2", "{page}");
+    let rest = client
+        .ok("session.transcript", json!({"session_id":chat.id,"limit":2,"cursor":"2"}))
+        .await;
+    assert_eq!(rest["rows"].as_array().unwrap().len(), 1, "{rest}");
+    assert_eq!(rest["rows"][0]["role"], "tool", "{rest}");
+    assert!(rest["next_cursor"].is_null(), "{rest}");
+    let latest = client
+        .ok("session.transcript", json!({"session_id":chat.id,"limit":1,"order":"latest"}))
+        .await;
+    assert_eq!(latest["rows"][0]["role"], "tool", "{latest}");
+    for params in [
+        json!({"session_id":chat.id,"limit":0}),
+        json!({"session_id":chat.id,"limit":501}),
+        json!({"session_id":chat.id,"cursor":"bogus"}),
+        json!({"session_id":chat.id,"order":"sideways"}),
+    ] {
+        let refused = client.call("session.transcript", params.clone()).await;
+        assert_eq!(refused["error"]["code"], -32602, "{params}: {refused}");
+        assert_eq!(refused["error"]["data"]["reason"], "invalid_params", "{refused}");
+    }
+    let child = client
+        .ok("session.transcript", json!({"session_id":chat.id,"subagent_id":"child-1"}))
+        .await;
+    assert_eq!(child["available"], false, "{child}");
+    assert_eq!(child["subagent_id"], "child-1", "{child}");
+    assert_eq!(child["rows"].as_array().unwrap().len(), 0, "{child}");
+    let info = client.ok("session.info", json!({"session_id":chat.id})).await;
+    let stats = client.ok("session.stats", json!({"session_id":chat.id})).await;
+    assert_eq!(stats["session_id"], chat.id, "{stats}");
+    assert_eq!(stats["message_count"], history["count"], "{stats}");
+    assert_eq!(stats["counts_by_role"]["user"], 1, "{stats}");
+    assert_eq!(stats["counts_by_role"]["assistant"], 1, "{stats}");
+    assert_eq!(stats["counts_by_role"]["tool"], 1, "{stats}");
+    assert_eq!(stats["turn_count"], 1, "{stats}");
+    assert_eq!(stats["tool_call_count"], 0, "{stats}");
+    assert_eq!(stats["compression_count"], 0, "{stats}");
+    assert_eq!(
+        stats["first_timestamp"].is_null(),
+        stats["last_timestamp"].is_null(),
+        "{stats}"
+    );
+    if let (Some(first), Some(last)) =
+        (stats["first_timestamp"].as_f64(), stats["last_timestamp"].as_f64())
+    {
+        assert!(first <= last, "{stats}");
+    }
+    assert_eq!(stats["model"], info["model"], "{stats} vs {info}");
+    assert_eq!(stats["provider"], info["provider"], "{stats} vs {info}");
+    assert_eq!(stats["started_at"], info["started_at"], "{stats} vs {info}");
+    assert_eq!(stats["input_tokens"], 0, "{stats}");
+    assert_eq!(stats["total_tokens"], 0, "{stats}");
+    for method in ["session.transcript", "session.stats"] {
+        let unknown = client
+            .call(method, json!({"session_id":"session-transcript-missing"}))
+            .await;
+        assert_eq!(unknown["error"]["code"], 4004, "{method}: {unknown}");
+        assert_eq!(unknown["error"]["data"]["reason"], "not_found", "{method}: {unknown}");
+    }
     gateway.shutdown().await.unwrap();
 }

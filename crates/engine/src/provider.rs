@@ -582,8 +582,8 @@ fn answer_unfinished(messages: &mut Vec<Value>, unanswered: &mut Vec<&str>) {
 
 /// Anthropic reuses a prompt prefix it was asked to cache: the tools and system prompt, then the
 /// conversation up to each of the last two user messages (the previous round's end and this one's).
-fn cache_anthropic_prefix(body: &mut Value) {
-    let mark = json!({"type":"ephemeral"});
+fn cache_anthropic_prefix(body: &mut Value, tier: crate::prompt_cache::Tier) {
+    let mark = tier.mark();
     if let Some(text) = body["system"].as_str().filter(|text| !text.is_empty()) {
         body["system"] = json!([{"type":"text","text":text,"cache_control":mark}]);
     }
@@ -598,17 +598,22 @@ fn cache_anthropic_prefix(body: &mut Value) {
     }
 }
 
+/// Whether OpenRouter takes cache marks for this model: its Anthropic models do.
+fn openrouter_marks(endpoint: &Url, model: &str) -> bool {
+    model.contains("claude") && endpoint.host_str() == Some("openrouter.ai")
+}
+
 /// The same models behind OpenRouter take the marks on OpenAI-style text parts.
-fn cache_openrouter_prefix(endpoint: &Url, body: &mut Value) {
-    let marked = body["model"].as_str().is_some_and(|model| model.contains("claude"));
-    if !marked || endpoint.host_str() != Some("openrouter.ai") {
+fn cache_openrouter_prefix(endpoint: &Url, body: &mut Value, tier: crate::prompt_cache::Tier) {
+    if !openrouter_marks(endpoint, body["model"].as_str().unwrap_or_default()) {
         return;
     }
+    let mark = tier.mark();
     let messages = body["messages"].as_array_mut().map(Vec::as_mut_slice).unwrap_or_default();
     let last_user = messages.iter().rposition(|message| message["role"] == "user");
     for (index, message) in messages.iter_mut().enumerate() {
         if (index == 0 || Some(index) == last_user) && let Some(text) = message["content"].as_str().filter(|text| !text.is_empty()) {
-            message["content"] = json!([{"type":"text","text":text,"cache_control":{"type":"ephemeral"}}]);
+            message["content"] = json!([{"type":"text","text":text,"cache_control":mark.clone()}]);
         }
     }
 }
@@ -698,6 +703,7 @@ struct Chunk {
     #[serde(default)]
     choices: Vec<Choice>,
     error: Option<Value>,
+    usage: Option<Value>,
 }
 #[derive(Deserialize)]
 struct Choice {
@@ -742,6 +748,7 @@ struct OpenAiStream {
     calls: BTreeMap<usize, ToolCall>,
     finish: Option<String>,
     content_bytes: usize,
+    usage: Option<crate::usage::Usage>,
 }
 
 impl OpenAiStream {
@@ -753,6 +760,9 @@ impl OpenAiStream {
             serde_json::from_str(data).map_err(|_| anyhow!("Invalid provider stream event"))?;
         if let Some(error) = chunk.error {
             return Err(provider_error(&error));
+        }
+        if let Some(usage) = chunk.usage.as_ref().and_then(crate::usage::Usage::chat) {
+            self.usage = Some(usage);
         }
         let field = if self.reasoning_field.is_empty() {
             "reasoning_content"
@@ -852,6 +862,7 @@ struct AnthropicStream {
     finish: Option<String>,
     content_bytes: usize,
     tool_count: usize,
+    usage: Option<crate::usage::Usage>,
 }
 
 impl AnthropicStream {
@@ -871,6 +882,9 @@ impl AnthropicStream {
                     "Invalid Anthropic message role"
                 );
                 self.started = true;
+                if let Some(usage) = value["message"].get("usage") {
+                    self.usage.get_or_insert_default().update_anthropic(usage);
+                }
             }
             "content_block_start" => {
                 ensure!(
@@ -981,6 +995,9 @@ impl AnthropicStream {
                         "Anthropic sent multiple stop reasons"
                     );
                     self.finish = Some(reason.to_owned());
+                }
+                if let Some(usage) = value.get("usage") {
+                    self.usage.get_or_insert_default().update_anthropic(usage);
                 }
             }
             "message_stop" => {
@@ -2023,6 +2040,11 @@ impl Provider {
             Protocol::OpenAi => {
                 let mut body =
                     json!({"model":self.config.model.trim(),"messages":crate::tool_media::chat_messages(messages),"stream":true});
+                // OpenAI sends usage on a stream only when asked. Some strict endpoints refuse the
+                // extension, so it is asked only of the hosts known to accept it.
+                if matches!(self.endpoint.host_str(), Some("api.openai.com" | "openrouter.ai")) {
+                    body["stream_options"] = json!({"include_usage": true});
+                }
                 if !tools.is_empty() {
                     body["tools"] = json!(tools);
                 }
@@ -2037,11 +2059,21 @@ impl Provider {
             ),
         };
         match self.protocol {
-            Protocol::Anthropic => cache_anthropic_prefix(&mut body),
-            Protocol::OpenAi => cache_openrouter_prefix(&self.endpoint, &mut body),
+            Protocol::Anthropic => cache_anthropic_prefix(&mut body, self.options.cache_tier),
+            Protocol::OpenAi => cache_openrouter_prefix(&self.endpoint, &mut body, self.options.cache_tier),
             Protocol::Responses => {}
         }
         Ok(body)
+    }
+
+    /// The lifetime this provider's requests ask the cache for, when they carry cache marks.
+    pub(crate) fn cache_marks(&self) -> Option<crate::prompt_cache::Tier> {
+        let marked = match self.protocol {
+            Protocol::Anthropic => true,
+            Protocol::OpenAi => openrouter_marks(&self.endpoint, self.config.model.trim()),
+            Protocol::Responses => false,
+        };
+        marked.then_some(self.options.cache_tier)
     }
 
     /// Whether this error is Command Code's `400 unsupported_model` (or `invalid_request_error`
@@ -2609,13 +2641,18 @@ impl Provider {
                     route: scope.to_owned(), reasoning_content, parts: Vec::new(),
                 }
             });
+            let usage = match self.protocol {
+                Protocol::OpenAi => openai.usage,
+                Protocol::Anthropic => anthropic.usage,
+                Protocol::Responses => responses.usage,
+            };
             let calls = match self.protocol {
                 Protocol::OpenAi => openai.finish(),
                 Protocol::Anthropic => anthropic.finish(),
                 Protocol::Responses => responses.finish(),
             }?;
             Ok(ProviderOutput {
-                calls, reasoning_summary, response_items, continuation,
+                usage, calls, reasoning_summary, response_items, continuation,
                 rejected_reasoning: false, replay_route: None,
             })
         }.await;
@@ -2735,6 +2772,7 @@ struct ResponsesStream {
     // Track each output item independently when one arrives as deltas and another as a whole item.
     shown: BTreeMap<(u64, usize), usize>,
     next_item: u64,
+    usage: Option<crate::usage::Usage>,
 }
 
 fn completed_output(event: &Value) -> Option<&Vec<Value>> {
@@ -2750,6 +2788,8 @@ fn response_text(block: &Value) -> Option<&str> {
 }
 
 pub(crate) struct ProviderOutput {
+    /// What the provider reported spending on this request, when it reported anything.
+    pub usage: Option<crate::usage::Usage>,
     pub continuation: Option<crate::history::ProviderContinuation>,
     pub calls: Vec<ToolCall>,
     pub reasoning_summary: String,
@@ -2829,6 +2869,9 @@ impl ResponsesStream {
                 self.complete_message(index, &event["item"], emit)?;
             }
             "response.completed" | "response.done" => {
+                if let Some(usage) = event.pointer("/response/usage").and_then(crate::usage::Usage::responses) {
+                    self.usage = Some(usage);
+                }
                 if let Some(items) = completed_output(&event) {
                     let mut final_ids = HashSet::new();
                     for (index, item) in items.iter().enumerate() {

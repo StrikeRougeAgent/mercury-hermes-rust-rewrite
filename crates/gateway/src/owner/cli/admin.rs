@@ -55,7 +55,7 @@ pub(super) async fn run(target: Target, args: Vec<String>) -> Result<()> {
     let mut attach_on_refusal = None;
     if let Some(session_id) = params["session_id"].as_str() {
         match method {
-            "commands.catalog" | "command.resolve" | "command.complete" => {
+            "commands.catalog" | "command.resolve" | "command.complete" | "complete.slash" => {
                 attach_session(&client, session_id, &params).await?;
             }
             "slash.exec" => match params["command"].as_str().map(parse) {

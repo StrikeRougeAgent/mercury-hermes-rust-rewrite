@@ -1950,3 +1950,29 @@ fn the_agents_destination_is_a_page_in_the_portal_and_an_overlay_in_the_classic_
         }
     });
 }
+
+#[test]
+fn the_cache_item_shows_what_the_gateway_reported_about_the_prompt_cache() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Hermes::new();
+        app.artwork = None;
+        app.statusbar.preferences.hidden.remove("cache-hit-rate");
+        let event = |usage: Value| remote::Update::Event(json!({"type": "session.usage", "payload": {"usage": usage}}));
+        assert!(texts(&app).iter().any(|text| text == "—"), "nothing reported yet");
+        let _ = app.gateway_update(event(json!({"prompt": 400, "cache_read": 300, "cache_hit_pct": 75})));
+        assert!(texts(&app).iter().any(|text| text == "75%"), "{:?}", texts(&app));
+        // Stock Hermes leaves the share out when nothing was read from the cache.
+        let _ = app.gateway_update(event(json!({"prompt": 400, "cache_read": 0})));
+        assert_eq!(app.statusbar.cache, statusbar::Cache::Missed);
+        assert!(!texts(&app).iter().any(|text| text == "75%"));
+        // A report that counts no prompt says nothing about the cache.
+        let _ = app.gateway_update(event(json!({"model": "m"})));
+        assert_eq!(app.statusbar.cache, statusbar::Cache::Missed);
+        let _ = app.gateway_update(event(json!({"prompt": 400, "cache_read": 100, "cache_hit_pct": 25})));
+        let _ = app.gateway_update(event(json!({"prompt": 0, "cache_read": 0})));
+        assert_eq!(app.statusbar.cache, statusbar::Cache::Hit(25), "a zero-prompt report keeps the last share");
+        assert_eq!(statusbar::Cache::Unreported.tooltip(), "Prompt cache hit rate (not reported by this provider)");
+        assert_eq!(statusbar::Cache::Missed.tooltip(), "Nothing was read from the prompt cache");
+        assert_eq!(statusbar::Cache::Hit(75).tooltip(), "Share of the prompt read from the prompt cache");
+    });
+}

@@ -45,6 +45,13 @@ pub(super) fn update_json<T>(path: &Path, edit: impl FnOnce(&mut T)) -> Result<T
 where
     T: Default + serde::de::DeserializeOwned + serde::Serialize,
 {
+    try_update_json(path, |saved| { edit(saved); Ok(()) })
+}
+
+pub(super) fn try_update_json<T>(path: &Path, edit: impl FnOnce(&mut T) -> Result<(), String>) -> Result<T, String>
+where
+    T: Default + serde::de::DeserializeOwned + serde::Serialize,
+{
     let dir = path.parent().ok_or("Missing settings directory.")?;
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let _lock = lock(path)?;
@@ -56,7 +63,7 @@ where
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => T::default(),
         Err(error) => return Err(error.to_string()),
     };
-    edit(&mut saved);
+    edit(&mut saved)?;
     let bytes = serde_json::to_vec_pretty(&saved).map_err(|error| error.to_string())?;
     replace(path, &bytes)?;
     Ok(saved)

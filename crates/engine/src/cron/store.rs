@@ -158,6 +158,7 @@ fn lock_file(path: &Path) -> Result<File> {
     Ok(options.open(path)?)
 }
 impl Store {
+
     pub fn open(profile_root: &Path) -> Result<Self> {
         Self::open_mode(profile_root, false, false)
     }
@@ -564,8 +565,19 @@ impl Store {
     }
     /// A manual trigger may be retried with the same request identity.
     pub fn claim_gateway_now(&self, job_id: &str, request_id: &str, now: DateTime<Utc>) -> Result<Claim> {
+        self.claim_gateway_now_with_extra(job_id, request_id, now, None)
+    }
+    /// Admit one firing under the caller's request identity, optionally
+    /// with a per-fire `extra_prompt` (upstream `cron.submit`): the extra
+    /// text is appended to the claimed run's frozen prompt for this fire
+    /// only, never to the job definition, and recorded on the run so a
+    /// later identity `cron.recover` can refuse a mismatched extra. A
+    /// retry with the same request identity returns the original claim
+    /// unchanged, extra included.
+    pub fn claim_gateway_now_with_extra(&self, job_id: &str, request_id: &str, now: DateTime<Utc>, extra_prompt: Option<&str>) -> Result<Claim> {
         ensure!(self.gateway && self.owns_scheduler(), "Gateway scheduler does not own this profile");
         ensure!(!request_id.is_empty() && request_id.len() <= 200, "Invalid trigger identity");
+        let extra_prompt = extra_prompt.filter(|extra| !extra.trim().is_empty());
         self.transaction(|document| {
             if let Some(run) = document.runs.iter().find(|run| run.gateway_request_id.as_deref() == Some(request_id)) {
                 ensure!(run.job_id == job_id, "Trigger identity was used for another job");
@@ -577,7 +589,17 @@ impl Store {
                 !document.runs.iter().any(|run| run.job_id == job_id && (run.status.live() || run.has_pending_delivery())),
                 "This job already has a running occurrence"
             );
-            let claim = claim(document, index, true, now, &self.owner.id, &self.root, true, Some(request_id))?;
+            let mut claim = claim(document, index, true, now, &self.owner.id, &self.root, true, Some(request_id))?;
+            if let Some(extra) = extra_prompt {
+                claim.job.prompt = append_extra_prompt(&claim.job.prompt, extra);
+                claim.run.gateway_extra_prompt = Some(extra.to_owned());
+                if let Some(run) = document.runs.iter_mut().find(|run| run.id == claim.run.id) {
+                    run.gateway_extra_prompt = Some(extra.to_owned());
+                    if let Some(job) = run.gateway_job.as_mut() {
+                        job.prompt = append_extra_prompt(&job.prompt, extra);
+                    }
+                }
+            }
             prune(document);
             Ok(claim)
         })
@@ -1060,6 +1082,15 @@ fn grace_seconds(job: &Job, at: DateTime<Utc>) -> Result<i64> {
         .map_or(240, |next| (next - at).num_seconds());
     Ok((period / 2).clamp(120, 7200))
 }
+/// Append a per-fire extra prompt to a job prompt for one claimed run
+/// only (the frozen gateway copy, never the job definition).
+fn append_extra_prompt(prompt: &str, extra: &str) -> String {
+    if prompt.is_empty() {
+        extra.to_owned()
+    } else {
+        format!("{prompt}\n\n{extra}")
+    }
+}
 fn claim(
     document: &mut Document,
     index: usize,
@@ -1109,6 +1140,7 @@ fn claim(
         gateway_session: None,
         gateway_routine_session: None,
         gateway_request_id: request_id.map(str::to_owned),
+        gateway_extra_prompt: None,
         delivery: None,
     };
     let claim = Claim {
@@ -1321,6 +1353,38 @@ mod gateway_recovery_tests {
         assert!(restarted.record_gateway_delivery(&claim.run.id, DeliveryStatus::Held, Some("intent-1".into())).is_err());
         assert!(restarted.gateway_claims().unwrap().is_empty());
         assert!(restarted.claim_gateway_now(&job.id, "another", now).is_ok());
+    }
+
+    #[test]
+    fn gateway_extra_prompt_is_baked_into_the_frozen_run_prompt_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Utc::now();
+        let store = Store::open_gateway(dir.path()).unwrap();
+        let job = store.create(Draft { prompt: "report".into(), paused: true, ..Default::default() }, now).unwrap();
+        let claim = store.claim_gateway_now_with_extra(&job.id, "extra-1", now, Some("EXTRA_ONE")).unwrap();
+        assert_eq!(claim.job.prompt, "report\n\nEXTRA_ONE");
+        assert_eq!(claim.run.gateway_extra_prompt.as_deref(), Some("EXTRA_ONE"));
+        assert_eq!(store.jobs().unwrap()[0].prompt, "report", "the job definition is untouched");
+        drop(store);
+
+        // The frozen prompt and the recorded extra survive a reopen, and
+        // a retry under the same identity returns the original claim even
+        // when it presents a different extra.
+        let restarted = Store::open_gateway(dir.path()).unwrap();
+        let adopted = restarted.gateway_claims().unwrap();
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(adopted[0].job.prompt, "report\n\nEXTRA_ONE");
+        assert_eq!(adopted[0].run.gateway_extra_prompt.as_deref(), Some("EXTRA_ONE"));
+        let again = restarted.claim_gateway_now_with_extra(&job.id, "extra-1", now, Some("EXTRA_TWO")).unwrap();
+        assert_eq!(again.run.id, claim.run.id);
+        assert_eq!(again.job.prompt, "report\n\nEXTRA_ONE");
+
+        // No extra (or an empty one) leaves the prompt unchanged and
+        // records nothing.
+        let plain_job = restarted.create(Draft { prompt: "plain".into(), paused: true, ..Default::default() }, now).unwrap();
+        let plain = restarted.claim_gateway_now_with_extra(&plain_job.id, "plain-1", now, Some("")).unwrap();
+        assert_eq!(plain.job.prompt, "plain");
+        assert!(plain.run.gateway_extra_prompt.is_none());
     }
 
     #[test]

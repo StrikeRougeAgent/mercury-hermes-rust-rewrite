@@ -22,7 +22,7 @@ Teams embeds the Reliquary governance library and works with another memory prov
 | Native Reliquary integration | Bind the authorized host scope to its REL and a verified registered PHY. Use Reliquary's governed service APIs for the protected owner. Forward source and delivery state through the existing capture, recall and deletion machinery. |
 | Desktop and WebUI | Manage login and selected gateway, render authorized scopes and Teams controls, and remove views and local cached data on revocation. Desktop supports independent simultaneous connections from a Gateways view. |
 
-The gateway calls Teams at the human authorization boundary. Teams uses the governance library without depending on the memory plugin. The memory integration calls Reliquary for owner operations. Desktop, WebUI, model tools, and messaging adapters use the same gateway authorization for their actor and resource. [Stock plugin assembly](../crates/gateway/src/stock_plugins.rs) · [Current connections UI](../crates/desktop/src/connections.rs)
+The gateway calls Teams at the human authorization boundary. Teams uses the governance library without depending on the memory plugin. The memory integration calls Reliquary for owner operations. Desktop, WebUI, model tools, and messaging adapters use the same gateway authorization for their actor and resource. [Stock plugin assembly](../crates/gateway/src/stock_plugins.rs) · [Current connections UI](../crates/desktop/src/connections/mod.rs)
 
 ## Login and membership
 

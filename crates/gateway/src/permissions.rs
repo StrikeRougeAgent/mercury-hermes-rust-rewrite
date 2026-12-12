@@ -280,11 +280,12 @@ pub(crate) fn operation(method: &str) -> Option<SessionOperation> {
     use SessionOperation::*;
     Some(match method {
         "rpc.discover" | "runtime.describe" | "session.list" | "session.active_list" => Discover,
-        "session.resume" | "session.activate" | "session.close" | "session.history" | "session.info" | "session.status" | "session.export" |
-        "session.events.since" | "prompt.receipt" | "approval.pending" | "approval.received" => Read,
+        "session.resume" | "session.activate" | "session.close" | "session.detach" | "session.account_usage" | "session.history" | "session.info" | "session.status" | "session.export" | "session.transcript" | "session.stats" |
+        "session.events.since" | "session.events.stats" | "prompt.receipt" | "session.control.read" | "approval.pending" | "approval.received" | "rollback.session_diff" => Read,
         "prompt.submit" => Submit,
-        "session.interrupt" | "prompt.cancel" | "prompt.replace_queued" | "session.steer" |
-        "session.redirect" | "clarify.respond" | "approval.respond" | "prompt.resolve_unknown" |
+        "prompt.background" => Submit,
+        "session.interrupt" | "prompt.cancel" | "prompt.replace_queued" | "prompt.steer_queued" | "session.steer" |
+        "session.redirect" | "clarify.respond" | "session.control" | "session.cwd.set" | "approval.respond" | "prompt.resolve_unknown" |
         "prompt.resume_parked" => Control,
         _ => return None,
     })

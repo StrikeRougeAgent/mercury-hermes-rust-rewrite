@@ -452,6 +452,7 @@ fn fallback_options(
             .then(|| base.reasoning_effort.clone())
             .flatten(),
         session_id: base.session_id.clone(),
+        cache_tier: base.cache_tier,
         ..Default::default()
     };
     if !proxy {
@@ -659,6 +660,7 @@ mod route_selection_tests {
     fn fallback_options_keep_the_session_and_only_fill_native_routes_for_direct_providers() {
         let base = GenerationOptions {
             session_id: "ses_fallback".into(),
+            cache_tier: crate::prompt_cache::Tier::OneHour,
             max_output_tokens: Some(321),
             reasoning_effort: Some("high".into()),
             ..Default::default()
@@ -670,12 +672,14 @@ mod route_selection_tests {
         };
         let proxy = fallback_options(&base, Some("team".into()), &native, true);
         assert_eq!(proxy.session_id, "ses_fallback");
+        assert_eq!(proxy.cache_tier, crate::prompt_cache::Tier::OneHour);
         assert_eq!(proxy.provider_group.as_deref(), Some("team"));
         assert_eq!(proxy.max_output_tokens, Some(321));
         assert_eq!(proxy.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(proxy.api_protocol, None);
         let direct = fallback_options(&base, None, &native, false);
         assert_eq!(direct.session_id, "ses_fallback");
+        assert_eq!(direct.cache_tier, crate::prompt_cache::Tier::OneHour);
         assert_eq!(direct.api_protocol.as_deref(), Some("responses"));
         assert_eq!(direct.api_base_url.as_deref(), Some("https://native.example/v1"));
         assert_eq!(direct.reasoning_effort, None);

@@ -1,9 +1,10 @@
 //! Environment inherited by a local composer command.
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     env,
     ffi::OsString,
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::LazyLock,
 };
@@ -245,6 +246,64 @@ fn is_operator_global(name: &str) -> bool {
         )
 }
 
+const DOTENV_BYTES: u64 = 1024 * 1024;
+
+/// The profile `.env` values, parsed with the same rules the CLIProxyAPI
+/// configuration loader has always used. A missing, non-file, or oversized
+/// `.env` yields no values.
+pub fn dotenv_values(home: &Path) -> BTreeMap<String, String> {
+    let path = home.join(".env");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && metadata.len() <= DOTENV_BYTES => {}
+        _ => return BTreeMap::new(),
+    }
+    fs::File::open(path).map(read_dotenv).unwrap_or_default()
+}
+
+fn read_dotenv(file: impl Read) -> BTreeMap<String, String> {
+    // The file may grow after the metadata check. Never parse a truncated value.
+    let mut text = String::new();
+    match file.take(DOTENV_BYTES + 1).read_to_string(&mut text) {
+        Ok(bytes) if bytes as u64 <= DOTENV_BYTES => dotenv_parse(&text),
+        _ => BTreeMap::new(),
+    }
+}
+
+fn dotenv_variable(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    name.len() <= 128
+        && bytes
+            .next()
+            .is_some_and(|first| first == b'_' || first.is_ascii_alphabetic())
+        && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
+}
+
+fn dotenv_parse(text: &str) -> BTreeMap<String, String> {
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let line = line.strip_prefix("export ").map_or(line, str::trim_start);
+            let (name, raw) = line.split_once('=')?;
+            let name = name.trim();
+            if !dotenv_variable(name) {
+                return None;
+            }
+            let raw = raw.trim();
+            let value = match raw.as_bytes().first() {
+                Some(b'\'' | b'"') => {
+                    let quote = raw.chars().next()?;
+                    raw[1..].split_once(quote)?.0
+                }
+                _ => raw
+                    .split_once(" #")
+                    .map_or(raw, |(value, _)| value.trim_end()),
+            };
+            Some((name.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
 fn launch_keys() -> HashSet<String> {
     // Native profiles do not hydrate dotenv into the owner. A stock launcher can
     // still supply its profile's exported values before starting the native owner.
@@ -285,6 +344,55 @@ fn dotenv_keys(text: &str) -> impl Iterator<Item = String> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dotenv_loads_a_complete_mebibyte_and_refuses_larger_or_invalid_files() {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(".env");
+        let load = || dotenv_values(home.path());
+        assert!(load().is_empty());
+        let mut content = format!("#{}\nOK=1", " ".repeat(1_048_576 - 6));
+        fs::write(&file, &content).unwrap();
+        assert_eq!(load(), BTreeMap::from([("OK".to_owned(), "1".to_owned())]));
+        content.push('2');
+        assert!(read_dotenv(content.as_bytes()).is_empty());
+        fs::write(&file, content).unwrap();
+        assert!(load().is_empty());
+        fs::write(&file, "OK=short").unwrap();
+        assert_eq!(load().get("OK").unwrap(), "short");
+        fs::write(&file, b"OK=1\nBAD=\xff").unwrap();
+        assert!(load().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dotenv_does_not_follow_a_profile_symlink() {
+        let home = tempfile::tempdir().unwrap();
+        let other = home.path().join("other");
+        fs::write(&other, "OK=1").unwrap();
+        std::os::unix::fs::symlink(other, home.path().join(".env")).unwrap();
+        assert!(dotenv_values(home.path()).is_empty());
+    }
+
+    #[test]
+    fn parses_dotenv_values_with_the_profile_loader_rules() {
+        let values = dotenv_parse(
+            "\u{feff}export FOO=one # note\nBAR='two'\nEMPTY=\nQUOTED=\"a b\"\n\"BAD\"=x\n1NOPE=x\nNO_EQUALS\n",
+        );
+        assert_eq!(values.get("FOO").map(String::as_str), Some("one"));
+        assert_eq!(values.get("BAR").map(String::as_str), Some("two"));
+        assert_eq!(values.get("EMPTY").map(String::as_str), Some(""));
+        assert_eq!(values.get("QUOTED").map(String::as_str), Some("a b"));
+        assert!(!values.contains_key("BAD"));
+        assert!(!values.contains_key("1NOPE"));
+        assert_eq!(values.len(), 4);
+        assert!(dotenv_variable(&format!("_{}", "x".repeat(127))));
+        assert!(!dotenv_variable(&"x".repeat(129)));
+        assert!(!dotenv_variable("A-1"));
+        assert_eq!(dotenv_parse("A=x#y\nB=one # comment\nC='open"), BTreeMap::from([
+            ("A".into(), "x#y".into()), ("B".into(), "one".into()),
+        ]));
+    }
 
     #[test]
     fn drops_launch_credentials_and_startup_hooks_while_retaining_operator_environment() {

@@ -252,6 +252,12 @@ pub struct Run {
     pub gateway_routine_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway_request_id: Option<String>,
+    /// Per-fire `extra_prompt` admitted with this run (gateway claims
+    /// only). It is baked into the frozen job prompt at claim time, kept
+    /// here so an identity `cron.recover` presenting a different extra
+    /// prompt is refused as an admission conflict, as upstream does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_extra_prompt: Option<String>,
     /// The separately recoverable channel publication for a completed gateway run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<RunDelivery>,

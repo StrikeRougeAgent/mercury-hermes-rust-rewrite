@@ -1566,3 +1566,203 @@ async fn conversations_pin_the_instructions_of_their_own_worktree() {
     ask(&root.path().join("chat-2"), &worktrees[0], &profile, &config).await;
     assert!(system(3).contains("Edited main instructions."), "a new conversation reads the edit");
 }
+
+#[tokio::test]
+async fn only_native_bot_chat_claims_mail_and_settles_a_visible_answer() {
+    use hermes_engine::{TurnControls, bot_relay};
+
+    const PARTIAL_REPLY: &str = "Partial reply";
+
+    async fn model(State(seen): State<Requests>, Json(body): Json<Value>) -> Response {
+        let messages = body["messages"].as_array().unwrap();
+        let user = messages.iter().rev().find(|message| message["role"] == "user").unwrap();
+        let prompt = user["content"].as_str().unwrap().lines().next();
+        let after_tool = messages.last().unwrap()["role"] == "tool";
+        if prompt == Some("Interrupt after text") {
+            use futures_util::StreamExt as _;
+            let chunk = json!({"choices":[{"index":0,"delta":{"content":PARTIAL_REPLY},"finish_reason":null}]});
+            seen.lock().unwrap().push(body);
+            let events = stream::iter([Ok::<_, Infallible>(SseEvent::default().data(chunk.to_string()))])
+                .chain(stream::pending());
+            return Sse::new(events).into_response();
+        }
+        let (delta, finish) = match (prompt, after_tool) {
+            (Some("Plain chat" | "Channel chat" | "Bot chat" | "Next turn"), false) => (json!({
+                "content":"I'll let research know.",
+                "tool_calls":[{"index":0,"id":"dm","type":"function","function":{
+                    "name":"message_agent",
+                    "arguments":json!({"target":"research","message":"Fixture-only note","cancel":"  "}).to_string()
+                }}],
+            }), "tool_calls"),
+            (Some("Stay silent"), false) => (json!({
+                "content":"I'll check the time first.",
+                "tool_calls":[{"index":0,"id":"clock","type":"function",
+                    "function":{"name":"get_current_time","arguments":"{}"}}],
+            }), "tool_calls"),
+            (Some("Stay silent"), true) => (json!({"content":" NO_REPLY "}), "stop"),
+            (Some("Send whitespace"), _) => (json!({"content":"   "}), "stop"),
+            (Some("Fail after text"), _) => (json!({"content":PARTIAL_REPLY}), "error"),
+            _ => (json!({"content":"Team result"}), "stop"),
+        };
+        seen.lock().unwrap().push(body);
+        model_reply(delta, finish)
+    }
+
+    let seen = Requests::default();
+    let router = Router::new().route("/v1/chat/completions", post(model)).with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+    let config = Config {
+        kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None,
+        base_url, api_key: String::new(), model: "turn-test".into(),
+    };
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let teammate = root.join("profiles/research");
+    std::fs::create_dir_all(&teammate).unwrap();
+    let enqueue = |id, expects_reply| {
+        bot_relay::write_delivery(root, "default", "hermes", Some("teammate"), id, "Teammate request",
+            &json!({"message":"Teammate request","expects_reply":expects_reply})).unwrap();
+    };
+    let receipt = |id| bot_relay::find_receipt(root, id, Some("default")).unwrap().receipt;
+    let reply_path = |id| root.join("bot_relay").join("replies").join(format!("{id}.json"));
+    let mail_visible = |session: &Session| {
+        session.history().turns.last().unwrap().context.contains("Teammate request")
+    };
+    enqueue("expects-answer", true);
+    enqueue("notify-only", false);
+    let (tx, rx) = async_channel::unbounded();
+
+    let mut plain = Session::open_for_profile(&root.join("plain"), Some(root), root).unwrap();
+    plain.turn(config.clone(), "Plain chat".into(), tx.clone(), CancellationToken::new()).await.unwrap();
+    assert!(!mail_visible(&plain));
+    assert!(plain.history().turns.last().unwrap().entries.iter().any(|entry|
+        matches!(entry, Entry::Tool { name, approved: false, .. } if name == "message_agent")));
+    assert!(!teammate.join("bot_relay/inbox").exists());
+    assert_eq!(receipt("expects-answer")["status"], "queued");
+
+    let mut channel = Session::open_channel(&root.join("channel"), root).unwrap();
+    channel.set_bot_chat("default".into());
+    channel.run_controlled_turn(config.clone(), Default::default(), "Channel chat".into(), vec![],
+        tx.clone(), CancellationToken::new(), TurnControls { channel_tools: true, ..Default::default() }).await.unwrap();
+    assert!(!mail_visible(&channel));
+    assert!(channel.history().turns.last().unwrap().entries.iter().any(|entry|
+        matches!(entry, Entry::Tool { name, approved: false, .. } if name == "message_agent")));
+    assert!(!teammate.join("bot_relay/inbox").exists());
+    assert_eq!(receipt("expects-answer")["status"], "queued");
+
+    // Enabling Bot Chat must refresh the system prompt and tool snapshot of a saved plain chat.
+    drop(plain);
+    let mut bot = Session::open_for_profile(&root.join("plain"), Some(root), root).unwrap();
+    bot.set_bot_chat("default".into());
+    bot.turn(config.clone(), "Bot chat".into(), tx.clone(), CancellationToken::new()).await.unwrap();
+    assert!(mail_visible(&bot));
+    let delivery = |bot: &Session| -> Value {
+        bot.history().turns.last().unwrap().entries.iter().find_map(|entry| match entry {
+            Entry::Tool { name, approved: true, result, .. } if name == "message_agent" =>
+                Some(serde_json::from_str(result).unwrap()),
+            _ => None,
+        }).expect("Bot Chat dispatched message_agent")
+    };
+    let outbound = delivery(&bot);
+    assert_eq!(outbound["status"], "queued");
+    let id = outbound["delivery_id"].as_str().unwrap();
+    let sent = bot_relay::find_receipt(root, id, Some("research")).unwrap().receipt;
+    assert_eq!(sent["status"], "queued");
+    assert_eq!(sent["author"]["id"], "bot:default");
+    assert!(sent["message"].as_str().unwrap().contains("Fixture-only note"));
+    assert_eq!(receipt("expects-answer")["status"], "settled");
+    let reply: Value = serde_json::from_slice(&std::fs::read(reply_path("expects-answer")).unwrap()).unwrap();
+    assert_eq!(reply["reply"], "Team result");
+    assert_eq!(receipt("notify-only")["status"], "claimed");
+    assert!(!reply_path("notify-only").exists());
+    let teammate_reply = "The research is ready.";
+    bot_relay::write_reply(&root.join("bot_relay"), id, teammate_reply, "", "").unwrap();
+    bot_relay::settle_receipt(&teammate, id, teammate_reply);
+    bot.turn(config.clone(), "Next turn".into(), tx.clone(), CancellationToken::new()).await.unwrap();
+    assert!(!mail_visible(&bot));
+    assert!(bot.history().turns.last().unwrap().context.contains(teammate_reply));
+    assert!(!reply_path(id).exists());
+    assert_eq!(delivery(&bot)["reason"], "chain_refused", "a reply cannot restart the same exchange");
+    bot.turn(config.clone(), "Bot chat".into(), tx.clone(), CancellationToken::new()).await.unwrap();
+    assert_eq!(delivery(&bot)["status"], "queued", "a new human turn resets the chain");
+
+    for (id, prompt, answer) in [("silent", "Stay silent", " NO_REPLY "), ("blank", "Send whitespace", "   ")] {
+        enqueue(id, true);
+        bot.turn(config.clone(), prompt.into(), tx.clone(), CancellationToken::new()).await.unwrap();
+        let turn = bot.history().turns.last().unwrap();
+        assert!(!turn.context.contains(teammate_reply));
+        assert!(matches!(turn.status, Status::Complete));
+        assert!(matches!(turn.entries.last(), Some(Entry::Assistant { text, .. }) if text == answer));
+        if id == "silent" {
+            assert!(turn.entries.iter().any(|entry|
+                matches!(entry, Entry::Tool { name, approved: true, .. } if name == "get_current_time")));
+        }
+        assert!(mail_visible(&bot));
+        assert_eq!(receipt(id)["status"], "claimed");
+        assert!(!reply_path(id).exists());
+    }
+
+    enqueue("blocked-reply", true);
+    std::fs::create_dir(reply_path("blocked-reply")).unwrap();
+    bot.turn(config.clone(), "Try to publish a reply".into(), tx.clone(), CancellationToken::new()).await.unwrap();
+    assert!(matches!(bot.history().turns.last().unwrap().status, Status::Complete));
+    assert_eq!(receipt("blocked-reply")["status"], "claimed");
+    assert!(!reply_path("blocked-reply").is_file());
+    assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|event|
+        matches!(event, Event::Warning(message) if message.contains("Could not publish the Bot Chat reply")
+            && message.contains("blocked-reply"))));
+
+    let check_unsettled_partial_reply = |session: &Session, id| {
+        let turn = session.history().turns.last().unwrap();
+        assert!(matches!(turn.entries.last(), Some(Entry::Assistant { text, .. }) if text == PARTIAL_REPLY));
+        assert_eq!(receipt(id)["status"], "claimed");
+        assert!(!reply_path(id).exists());
+    };
+    enqueue("failed", true);
+    bot.turn(config.clone(), "Fail after text".into(), tx, CancellationToken::new()).await.unwrap();
+    assert!(matches!(bot.history().turns.last().unwrap().status, Status::Failed(_)));
+    check_unsettled_partial_reply(&bot, "failed");
+
+    enqueue("interrupted", true);
+    let (interrupt_tx, interrupt_rx) = async_channel::unbounded();
+    let cancel = CancellationToken::new();
+    let (result, ()) = tokio::join!(
+        bot.turn(config, "Interrupt after text".into(), interrupt_tx, cancel.clone()),
+        async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Ok(event) = interrupt_rx.recv().await {
+                    if matches!(event, Event::Text(text) if text == PARTIAL_REPLY) {
+                        cancel.cancel();
+                        return;
+                    }
+                }
+                panic!("interrupted turn never streamed its first text");
+            }).await.expect("model should stream before interruption");
+        },
+    );
+    result.unwrap();
+    assert!(matches!(bot.history().turns.last().unwrap().status, Status::Interrupted));
+    check_unsettled_partial_reply(&bot, "interrupted");
+
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 16);
+    let has_message_tool = |request: &Value| {
+        request["tools"].as_array().into_iter().flatten().any(|tool| tool["function"]["name"] == "message_agent")
+    };
+    assert!(!has_message_tool(&requests[0]));
+    assert!(!has_message_tool(&requests[2]));
+    assert!(has_message_tool(&requests[4]));
+    let has_bot_roster = |request: &Value| {
+        request["messages"].as_array().unwrap().iter().any(|message| message["role"] == "system"
+            && message["content"].as_str().unwrap().contains("## Messaging other agents"))
+    };
+    assert!(!has_bot_roster(&requests[0]));
+    assert!(!has_bot_roster(&requests[2]));
+    assert!(has_bot_roster(&requests[4]));
+    assert!(requests[4]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str().unwrap().contains("Teammate request"));
+    assert!(requests[6]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str().unwrap().contains(teammate_reply));
+}

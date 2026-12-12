@@ -14,6 +14,7 @@ fn session(id: &str, root: &Path) -> SessionSummary {
         source: SessionSource::Native,
         archived: false,
         pinned: false,
+        parent_id: None,
         member_readable: None,
         roster_audience: None,
     }

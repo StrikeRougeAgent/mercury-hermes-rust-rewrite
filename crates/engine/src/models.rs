@@ -404,6 +404,10 @@ pub struct GenerationOptions {
     #[serde(skip)]
     #[doc(hidden)]
     pub openrouter_provider: Option<serde_json::Value>,
+    /// The lifetime this chat's cache marks ask for. Runtime data only, chosen per turn.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub cache_tier: crate::prompt_cache::Tier,
 }
 impl Default for GenerationOptions {
     fn default() -> Self {
@@ -422,6 +426,7 @@ impl Default for GenerationOptions {
             zdr: true,
             session_id: String::new(),
             openrouter_provider: None,
+            cache_tier: Default::default(),
         }
     }
 }

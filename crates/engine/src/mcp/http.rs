@@ -142,6 +142,7 @@ pub(crate) struct ParallelCall {
     pub(super) version: String,
     pub(super) name: String,
     pub(super) id: u32,
+    pub(super) method: String,
     pub(super) params: Value,
 }
 
@@ -170,13 +171,14 @@ impl ParallelCall {
             .http
             .request(Method::POST, Some(&self.version))
             .json(&json!({
-                "jsonrpc":"2.0", "id":self.id, "method":"tools/call", "params":self.params
+                "jsonrpc":"2.0", "id":self.id, "method":self.method, "params":self.params
             }));
         let result = tokio::time::timeout(TOOL_TIMEOUT, async {
             let response = request.send().await?;
             ensure!(
                 response.status().is_success(),
-                "MCP tools/call returned HTTP {}",
+                "MCP {} returned HTTP {}",
+                self.method,
                 response.status()
             );
             let reply = self
@@ -193,7 +195,8 @@ impl ParallelCall {
             }
             if let Some(error) = reply.get("error") {
                 return Err(AcknowledgedError(format!(
-                    "MCP tools/call failed (code {})",
+                    "MCP {} failed (code {})",
+                    self.method,
                     error["code"]
                 ))
                 .into());
@@ -201,7 +204,7 @@ impl ParallelCall {
             Ok(reply.get("result").cloned())
         })
         .await
-        .context("MCP tools/call timed out")?;
+        .with_context(|| format!("MCP {} timed out", self.method))?;
         result
     }
 }

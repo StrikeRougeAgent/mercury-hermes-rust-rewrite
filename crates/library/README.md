@@ -74,6 +74,11 @@ conversation supplies its own workspace, so desktop and gateway share history
 without depending on process cwd. The catalog lock is never kept for a model
 turn. The engine separately rejects two owners opening the same conversation.
 
+The gateway checks every project chat under the catalog lock before deleting
+a project. Move chats that still use its workspace or memory first. Restore
+any unavailable chats so the gateway can check them. If a check fails, the
+project, its selection and all chat assignments stay intact.
+
 `set_archived(id, bool)` soft-hides or restores a conversation without opening
 its engine or changing its transcript. Manual archive survives subsequent opens;
 restoration is explicit. `set_pinned(id, bool)` persists append-order pins without
@@ -98,6 +103,8 @@ copied into the catalog once. Its source file is retained unchanged.
 `Library::branch_session(id, keep_turns, title)` starts a new native conversation from the first `keep_turns` turns of another one, in the same project. The parent is only read: its transcript, attachment files and lineage stay as they were. The branch gets its own copy of the stored attachments, so editing, rewinding or deleting either conversation leaves the other unchanged. A branch through a turn that is still running is refused, and so is a bot chat.
 
 The branch records where it came from. `branch_origin(id)` returns the parent and the number of turns copied, and `branches(id)` lists a conversation's branches, oldest first. Both survive a restart. A branch pins its own system instructions when its first new turn starts, so it reads the project instructions of its own workspace.
+
+The gateway uses `Library::branch_session_keyed(source_id, title, count, request_key)`. An omitted or zero count copies the whole transcript. A positive count selects the first turns with a prompt, transcript entries, or attachments. Retrying with the same source and request key returns the published branch. Use a new request key if an earlier attempt left an unpublished branch directory. Supply a title if the automatic numeric suffix has reached its limit.
 
 ## Move a conversation
 

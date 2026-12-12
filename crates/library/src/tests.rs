@@ -577,6 +577,165 @@ fn symlink_session_directories_are_rejected() {
     assert!(library.select_session(&session.id).is_err());
 }
 
+#[test]
+fn branch_copies_transcript_and_keeps_source_under_same_project() {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = temporary.path().join("project");
+    fs::create_dir(&workspace).unwrap();
+    let root = temporary.path().join("library");
+    let library = Library::open(&root).unwrap();
+    let project = library.add_project(&workspace).unwrap();
+    let source = library
+        .create_session(Some(&project.id), Some("Release notes"))
+        .unwrap();
+    let mut history = History::default();
+    for prompt in ["first question", "second question", " ", "", " "] {
+        history.turns.push(Turn {
+            message_times: vec![],
+            context: String::new(),
+            attachments: vec![],
+            prompt: prompt.to_owned(),
+            model: "test".to_owned(),
+            entries: vec![Entry::Assistant {
+                text: "answer".to_owned(),
+                calls: vec![],
+                continuation: None,
+            }],
+            status: Status::Complete,
+        });
+    }
+    history.turns[1].entries.clear();
+    history.turns[3].entries.clear();
+    history.turns[4].entries.clear();
+    history.turns[3].attachments.push(
+        hermes_engine::Attachment::capture_bytes(&source.directory, "notes.txt".into(), b"notes")
+            .unwrap(),
+    );
+    save_history(&source.directory, &history);
+    library.touch_session(&source.id).unwrap();
+
+    let branch = library.branch_session_keyed(&source.id, None, None, None).unwrap();
+    assert_ne!(branch.id, source.id);
+    assert_eq!(branch.title, "Release notes #2");
+    assert_eq!(branch.parent_id.as_deref(), Some(source.id.as_str()));
+    assert_eq!(branch.project_id, Some(project.id.clone()));
+    let (copied, _) = hermes_engine::saved_conversation(&branch.directory)
+        .unwrap()
+        .unwrap();
+    assert_eq!(copied.turns.len(), 4);
+    assert_eq!(copied.turns[0].prompt, "first question");
+    assert_eq!(copied.turns[1].prompt, "second question");
+    assert!(copied.turns[1].entries.is_empty());
+    assert!(copied.turns[2].prompt.trim().is_empty());
+    assert_eq!(copied.turns[2].entries.len(), 1);
+    assert!(copied.turns[3].entries.is_empty());
+    assert_eq!(
+        copied.turns[3].attachments[0].data(&branch.directory).unwrap(),
+        b"notes"
+    );
+    // The original is untouched.
+    let (original, _) = hermes_engine::saved_conversation(&source.directory)
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.turns.len(), 5);
+    assert_eq!(library.session(&source.id).unwrap().parent_id, None);
+
+    // The branch is listed under the same project and the linkage persists.
+    let reopened = Library::open(root).unwrap();
+    let listed = reopened.sessions(Some(&project.id)).unwrap();
+    assert!(listed
+        .iter()
+        .any(|session| session.id == branch.id
+            && session.parent_id.as_deref() == Some(source.id.as_str())));
+
+    // The next branch increments the lineage; count keeps only the first turn.
+    let second = reopened
+        .branch_session_keyed(&source.id, None, Some(1), None)
+        .unwrap();
+    assert_eq!(second.title, "Release notes #3");
+    let (one, _) = hermes_engine::saved_conversation(&second.directory)
+        .unwrap()
+        .unwrap();
+    assert_eq!(one.turns.len(), 1);
+    assert_eq!(one.turns[0].prompt, "first question");
+
+    // An explicit name wins, and a retried key returns the same child.
+    let named = reopened
+        .branch_session_keyed(&source.id, Some("Fork"), None, Some("retry-1"))
+        .unwrap();
+    assert_eq!(named.title, "Fork");
+    let retry = reopened
+        .branch_session_keyed(&source.id, Some("Fork"), None, Some("retry-1"))
+        .unwrap();
+    assert_eq!(retry.id, named.id);
+
+    // Simulate a crash after saving the branch but before publishing it.
+    let orphan_history = hermes_engine::conversation_json(&named.directory).unwrap();
+    let marker = named.directory.join("marker");
+    fs::write(&marker, b"existing data").unwrap();
+    reopened
+        .with_catalog(true, |catalog| {
+            catalog.sessions.retain(|record| record.id != named.id);
+            catalog.active_session = Some(source.id.clone());
+            Ok(())
+        })
+        .unwrap();
+    let error = reopened
+        .branch_session_keyed(&source.id, Some("Fork"), None, Some("retry-1"))
+        .unwrap_err();
+    assert!(error.to_string().contains("Retry with a new branch request ID"));
+    assert_eq!(fs::read(marker).unwrap(), b"existing data");
+    assert_eq!(
+        hermes_engine::conversation_json(&named.directory).unwrap(),
+        orphan_history
+    );
+    let recovered = reopened
+        .branch_session_keyed(&source.id, Some("Fork"), None, Some("retry-2"))
+        .unwrap();
+    assert_ne!(recovered.id, named.id);
+
+    // A chat with no turns has nothing to branch.
+    let empty = reopened.create_session(None, None).unwrap();
+    assert!(reopened.branch_session_keyed(&empty.id, None, None, None).is_err());
+    assert!(reopened.branch_session_keyed("missing", None, None, None).is_err());
+}
+
+#[test]
+fn branch_with_an_exhausted_title_suffix_requires_an_explicit_title() {
+    let temporary = tempfile::tempdir().unwrap();
+    let library = Library::open(temporary.path()).unwrap();
+    let source = library
+        .create_session(None, Some(&format!("Topic #{}", u64::MAX)))
+        .unwrap();
+    let mut history = History::default();
+    history.turns.push(Turn {
+        message_times: vec![],
+        context: String::new(),
+        attachments: vec![],
+        prompt: "question".into(),
+        model: "test".into(),
+        entries: vec![],
+        status: Status::Complete,
+    });
+    save_history(&source.directory, &history);
+
+    let error = library
+        .branch_session_keyed(&source.id, None, None, None)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Choose a title for this branch");
+    assert!(library.branches(&source.id).unwrap().is_empty());
+    let branch = library
+        .branch_session_keyed(&source.id, Some("Follow-up"), None, None)
+        .unwrap();
+    assert_eq!(branch.title, "Follow-up");
+
+    library.rename_session(&source.id, "Topic #notes").unwrap();
+    let full = library.branch_session_keyed(&source.id, None, Some(0), None).unwrap();
+    assert_eq!(full.title, "Topic #notes #2");
+    let (copied, _) = hermes_engine::saved_conversation(&full.directory).unwrap().unwrap();
+    assert_eq!(copied.turns.len(), 1);
+}
+
 pub(crate) fn save_history(directory: &Path, history: &History) {
     hermes_engine::restore_conversation(directory, serde_json::to_value(history).unwrap()).unwrap();
 }
@@ -810,4 +969,81 @@ fn a_workspace_moves_up_and_down_and_the_order_persists() {
     assert_eq!(names(library.move_project(&ids[1], false).unwrap()), ["three", "one", "two"]);
     assert_eq!(names(Library::open(&root).unwrap().projects().unwrap()), ["three", "one", "two"]);
     assert!(library.move_project("project-missing", true).is_err());
+}
+
+#[test]
+fn deleting_a_workspace_detaches_its_chats_and_clears_the_selection() {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = temporary.path().join("project");
+    fs::create_dir(&workspace).unwrap();
+    let other = temporary.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let root = temporary.path().join("library");
+    let library = Library::open(&root).unwrap();
+    let project = library.add_project(&workspace).unwrap();
+    let kept = library.add_project(&other).unwrap();
+    library.select_project(Some(&project.id)).unwrap();
+    let attached = library.create_session(Some(&project.id), None).unwrap();
+    let loose = library.create_session(Some(&kept.id), Some("Other chat")).unwrap();
+    let missing = library.create_session(Some(&project.id), Some("Offline")).unwrap();
+    let away = temporary.path().join("away");
+    let elsewhere = temporary.path().join("elsewhere");
+    fs::rename(&missing.directory, &away).unwrap();
+    fs::rename(&loose.directory, &elsewhere).unwrap();
+    library.select_project(Some(&project.id)).unwrap();
+    assert!(library.delete_project(&project.id, |dir| {
+        ensure!(dir.is_some(), "offline chat");
+        Ok(())
+    }).is_err());
+    assert_eq!(library.session(&attached.id).unwrap().project_id.as_deref(), Some(project.id.as_str()));
+    assert_eq!(library.selected_project().unwrap(), Some(project.clone()));
+    assert_eq!(library.delete_project(&project.id, |_| Ok(())).unwrap(), vec![kept.clone()]);
+    assert_eq!(library.selected_project().unwrap(), None);
+    // The chat survives, detached: no project filter claims it, the full list keeps it.
+    assert_eq!(library.session(&attached.id).unwrap().project_id, None);
+    assert_eq!(library.workspace_for_session(&attached.id).unwrap(), None);
+    fs::rename(away, &missing.directory).unwrap();
+    fs::rename(elsewhere, &loose.directory).unwrap();
+    assert_eq!(library.session(&missing.id).unwrap().project_id, None);
+    assert_eq!(library.session(&loose.id).unwrap().project_id.as_ref(), Some(&kept.id));
+    assert_eq!(library.sessions(None).unwrap().len(), 3);
+    assert_eq!(library.sessions(Some(&kept.id)).unwrap().len(), 1);
+    assert!(library.delete_project(&project.id, |_| Ok(())).is_err());
+    let reopened = Library::open(&root).unwrap();
+    assert_eq!(reopened.projects().unwrap(), vec![kept]);
+    assert_eq!(reopened.session(&attached.id).unwrap().project_id, None);
+}
+
+#[test]
+fn archiving_a_workspace_keeps_it_and_its_chats_and_restores() {
+    let temporary = tempfile::tempdir().unwrap();
+    let workspace = temporary.path().join("project");
+    fs::create_dir(&workspace).unwrap();
+    let root = temporary.path().join("library");
+    let library = Library::open(&root).unwrap();
+    let project = library.add_project(&workspace).unwrap();
+    assert!(!project.archived);
+    // A catalog written before `archived` existed still loads, unarchived.
+    let legacy: crate::Project = serde_json::from_str(&format!(
+        "{{\"id\":\"project-legacy\",\"name\":\"Legacy\",\"path\":{}}}",
+        serde_json::to_string(&workspace).unwrap()
+    )).unwrap();
+    assert!(!legacy.archived);
+    library.select_project(Some(&project.id)).unwrap();
+    let attached = library.create_session(Some(&project.id), None).unwrap();
+
+    let listed = library.set_project_archived(&project.id, true).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].archived);
+    // Unlike deletion, the chat stays linked and the selection stands.
+    assert_eq!(library.session(&attached.id).unwrap().project_id, Some(project.id.clone()));
+    assert_eq!(library.selected_project().unwrap().map(|selected| selected.id), Some(project.id.clone()));
+    assert_eq!(library.projects().unwrap()[0].archived, true);
+    assert!(Library::open(&root).unwrap().projects().unwrap()[0].archived);
+
+    let listed = library.set_project_archived(&project.id, false).unwrap();
+    assert!(!listed[0].archived);
+    assert_eq!(library.session(&attached.id).unwrap().project_id, Some(project.id.clone()));
+    assert!(library.set_project_archived("project-missing", true).is_err());
+    assert!(library.set_project_archived("project-missing", false).is_err());
 }

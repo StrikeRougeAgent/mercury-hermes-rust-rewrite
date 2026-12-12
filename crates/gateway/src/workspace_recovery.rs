@@ -5,6 +5,7 @@ use hermes_engine::{checkpoint::Store, settings::ProfileSettings};
 enum Request {
     List,
     Diff(String),
+    SessionDiff,
     Restore {
         id: String,
         confirmation: Option<String>,
@@ -18,6 +19,7 @@ impl Request {
         match method {
             "rollback.list" => Ok(Self::List),
             "rollback.diff" => Ok(Self::Diff(hash()?)),
+            "rollback.session_diff" => Ok(Self::SessionDiff),
             "rollback.restore" => {
                 if !params["file_path"].is_null() {
                     return Err(RpcError::invalid(
@@ -124,6 +126,9 @@ impl Shared {
 fn read_or_apply(root: &Path, session: &LiveSession, request: Request, private: bool) -> RpcResult {
     let configured = ProfileSettings::load(root).map_err(RpcError::internal)?;
     if !configured.checkpoints_enabled {
+        if matches!(request, Request::SessionDiff) {
+            return Ok(json!({"enabled":false,"success":false,"stat":"","diff":"","diff_lines":0,"empty":false,"error":null}));
+        }
         return Ok(
             json!({"enabled":false,"checkpoints":[],"success":false,"reason":"Checkpoints are off for this profile"}),
         );
@@ -153,6 +158,9 @@ fn read_or_apply(root: &Path, session: &LiveSession, request: Request, private: 
     let store =
         Store::open(root, configured.checkpoint_max_snapshots).map_err(RpcError::internal)?;
 
+    if matches!(request, Request::SessionDiff) {
+        return session_diff(&store, &workspace);
+    }
     if matches!(request, Request::List) {
         let mut rows = file_rows(&store, &workspace)?;
         if terminal {
@@ -169,7 +177,7 @@ fn read_or_apply(root: &Path, session: &LiveSession, request: Request, private: 
     }
     let checkpoint = match &request {
         Request::Diff(id) | Request::Restore { id, .. } => id,
-        Request::List => unreachable!(),
+        Request::List | Request::SessionDiff => unreachable!(),
     };
     if checkpoint.starts_with("terminal-") {
         if !terminal {
@@ -197,7 +205,7 @@ fn read_or_apply(root: &Path, session: &LiveSession, request: Request, private: 
                     "undo_checkpoint_id":result.undo_checkpoint_id,"error":result.error
                 }))
             }
-            Request::List => unreachable!(),
+            Request::List | Request::SessionDiff => unreachable!(),
         };
     }
     if !store
@@ -230,8 +238,111 @@ fn read_or_apply(root: &Path, session: &LiveSession, request: Request, private: 
                 json!({"success":true,"restored_to":restored.id,"file":restored.path,"restored_files":[restored.path]}),
             )
         }
-        Request::List => unreachable!(),
+        Request::List | Request::SessionDiff => unreachable!(),
     }
+}
+
+/// Upstream `rollback.session_diff`: everything changed since the
+/// session's earliest retained checkpoint, as data. Mercury checkpoints
+/// are per-file write records rather than whole-tree snapshots, so the
+/// subset diffs the earliest retained checkpoint's file against its
+/// current contents (changed lines only, no context). Pure read: the
+/// store and the working tree are never mutated. `diff_lines` counts
+/// the whole body; `diff` is cut at whole lines to fit the same 4 MiB
+/// frame upstream bounds (`_SESSION_DIFF_BYTES`).
+fn session_diff(store: &Store, workspace: &Path) -> RpcResult {
+    let empty = json!({"enabled":true,"success":true,"stat":"","diff":"","diff_lines":0,"empty":true,"error":null});
+    // `earliest` reads the current file through the checkpoint store's
+    // workspace-confined, bounded reader, so a symbolic link escaping the
+    // workspace surfaces as `checkpoint_unavailable` instead of leaking
+    // the outside file's contents to a scoped Read client.
+    let Some((path, before, current)) = store.earliest(workspace).map_err(refused)? else {
+        return Ok(empty);
+    };
+    let (changes, insertions, deletions) =
+        line_diff(before.as_deref().unwrap_or_default(), current.as_deref().unwrap_or_default());
+    if insertions + deletions == 0 {
+        return Ok(empty);
+    }
+    let mut lines = vec![
+        format!("--- a/{}", path.display()),
+        format!("+++ b/{}", path.display()),
+    ];
+    lines.extend(changes);
+    let diff_lines = lines.len();
+    let mut body = String::new();
+    for line in &lines {
+        if body.len() + line.len() + 1 > 4 * 1024 * 1024 {
+            break;
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    let stat = format!(
+        "{} | {} insertions(+), {} deletions(-)",
+        path.display(),
+        insertions,
+        deletions
+    );
+    Ok(json!({"enabled":true,"success":true,"stat":stat,"diff":body.trim_end_matches('\n'),"diff_lines":diff_lines,"empty":false,"error":null}))
+}
+
+/// Changed lines only: `-` lines from `before`, `+` lines from
+/// `current`, via a bounded LCS walk (deletions-then-insertions
+/// fallback for very large files).
+fn line_diff(before: &str, current: &str) -> (Vec<String>, usize, usize) {
+    let old: Vec<&str> = before.lines().collect();
+    let new: Vec<&str> = current.lines().collect();
+    let mut changes = Vec::new();
+    let (mut insertions, mut deletions) = (0, 0);
+    if old.len().saturating_mul(new.len()) > 1_000_000 {
+        for line in &old {
+            changes.push(format!("-{line}"));
+            deletions += 1;
+        }
+        for line in &new {
+            changes.push(format!("+{line}"));
+            insertions += 1;
+        }
+        return (changes, insertions, deletions);
+    }
+    let (rows, cols) = (old.len(), new.len());
+    let mut table = vec![vec![0u32; cols + 1]; rows + 1];
+    for i in (0..rows).rev() {
+        for j in (0..cols).rev() {
+            table[i][j] = if old[i] == new[j] {
+                table[i + 1][j + 1] + 1
+            } else {
+                table[i + 1][j].max(table[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < rows && j < cols {
+        if old[i] == new[j] {
+            i += 1;
+            j += 1;
+        } else if table[i + 1][j] >= table[i][j + 1] {
+            changes.push(format!("-{}", old[i]));
+            deletions += 1;
+            i += 1;
+        } else {
+            changes.push(format!("+{}", new[j]));
+            insertions += 1;
+            j += 1;
+        }
+    }
+    while i < rows {
+        changes.push(format!("-{}", old[i]));
+        deletions += 1;
+        i += 1;
+    }
+    while j < cols {
+        changes.push(format!("+{}", new[j]));
+        insertions += 1;
+        j += 1;
+    }
+    (changes, insertions, deletions)
 }
 
 fn file_rows(store: &Store, workspace: &Path) -> Result<Vec<Value>, RpcError> {
