@@ -1,5 +1,6 @@
 //! Stock Reliquary memory plugin for Hermes profiles.
-#![cfg(feature = "native")]
+// Isolated package tests, including cargo-mutants, must exercise the native adapter.
+#![cfg(any(feature = "native", test))]
 
 mod ego;
 mod hosted;

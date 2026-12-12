@@ -14,7 +14,7 @@ blake3 = "1"
 tokio.workspace = true
 hermes-engine = { path = "../../engine" }
 hermes-library = { path = "../../library" }
-reliquary-memory = { git = "https://github.com/Lokee86/Reliquary.git", rev = "1a18e743c86e4b3ce139af8cf2adf2d04bc7479e", optional = true }
+reliquary-memory = { workspace = true, optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -22,5 +22,6 @@ tempfile = "3"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+reliquary-memory.workspace = true
 async-channel.workspace = true
 axum = "0.8"

@@ -9,6 +9,7 @@ edition = "2024"
 version = "0.3.0"
 
 [workspace.dependencies]
+reliquary-memory = { git = "https://github.com/Lokee86/Reliquary.git", rev = "1a18e743c86e4b3ce139af8cf2adf2d04bc7479e" }
 reliquary-governance = { git = "https://github.com/Lokee86/Reliquary.git", rev = "1a18e743c86e4b3ce139af8cf2adf2d04bc7479e" }
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util"] }

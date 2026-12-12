@@ -1385,11 +1385,7 @@ impl MemoryStore for EmbeddedMemory {
             let job = instance.start_processing(
                 owner,
                 &runtime,
-                ProcessOptions {
-                    import_id: None,
-                    destination,
-                    ..ProcessOptions::default()
-                },
+                ProcessOptions { destination, ..ProcessOptions::default() },
             )?;
             jobs.insert(owner, (key, job));
         }
@@ -1621,13 +1617,41 @@ mod tests {
         assert!(memory.archive_source_visible(&copied,&projects,None,true));
     }
 
-    #[test]
-    fn cleanup_after_switching_topologies_deletes_the_original_copied_archive() {
+    fn copy_chat(memory: &EmbeddedMemory, library: &hermes_library::Library) -> (CopiedSource, String) {
+        // Unnamed empty chats can be reused, but each import here needs its own source.
+        let chat = library.create_session(None, Some("Copied conversation")).unwrap();
+        let binding = memory.binding_for_new_session(&chat).unwrap().unwrap();
+        let (owner, instance) = memory.route(&binding).unwrap();
+        let turn = Turn {
+            message_times: vec![],
+            prompt: format!("Temporary note for {}", chat.id),
+            entries: vec![Entry::Assistant { continuation: None, text: "Noted".into(), calls: vec![] }],
+            status: Status::Complete,
+            model: "fixture".into(),
+            attachments: vec![],
+            context: String::new(),
+        };
+        let capture = PendingMemoryCapture::new(&binding, &chat.id, "admission", 1, 0, 10, 11, &turn).unwrap();
+        let message = capture.verified_rows(&turn).unwrap()[0].message_uid.clone();
+        let imported = memory.stage(&capture, &turn, None).unwrap();
+        let (runtime, _) = fixture_runtime();
+        let report = instance.process_and_drain(owner, &runtime, ProcessOptions {
+            import_id: Some(imported.import_id.clone()), destination: None, max_episodes: 1,
+        }).unwrap();
+        assert_eq!(report.state, reliquary_memory::ProcessingState::Ready, "{report:?}");
+        let status = instance.native_import_status(owner, &imported.import_id).unwrap().unwrap();
+        assert_eq!(status.state, NativeImportState::Completed);
+        assert!(status.receipt_digest.is_some());
+        let path = memory.source_path(&chat.id).unwrap();
+        (read_state(File::open(path).unwrap()).unwrap(), message)
+    }
+
+    fn fixture_runtime() -> (reliquary_memory::ConfiguredRuntime, Arc<std::sync::atomic::AtomicUsize>) {
         use reliquary_memory::{ConfiguredRuntime, EmbeddingEndpoint, EmbeddingEndpointError, EmbeddingNormalization,
             GeneralEndpoint, GeneralEndpointError, HostedEmbeddingInputSemantics, HostedInferenceIdentity, SwitchboardEmbeddingMode};
         use std::sync::atomic::{AtomicUsize, Ordering};
         #[derive(Default)]
-        struct Endpoint(AtomicUsize);
+        struct Endpoint(Arc<AtomicUsize>);
         impl GeneralEndpoint for Endpoint {
             fn model(&self) -> &str { "fixture" }
             fn complete_json(&self, _: &str, _: &str, name: &str, schema: &serde_json::Value) -> std::result::Result<serde_json::Value, GeneralEndpointError> {
@@ -1658,6 +1682,61 @@ mod tests {
         let identity = HostedInferenceIdentity::new("fixture","fixture","fixture","fixture",2,
             HostedEmbeddingInputSemantics::Shared,EmbeddingNormalization::None).unwrap();
         let runtime = ConfiguredRuntime::hosted(endpoint.clone(),endpoint.clone(),identity).unwrap();
+        (runtime, endpoint.0.clone())
+    }
+
+    #[test]
+    fn moving_vectors_requires_the_same_embedding_identity_at_both_owners() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let library = hermes_library::Library::open(temp.path().join("profile"))?;
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace)?;
+        let project = library.add_project(&workspace)?;
+        let memory = crate::storage::open(&library, "default", true)?.unwrap();
+        let mut chat = library.create_session(None, None)?;
+        let from = memory.binding_for_new_session(&chat)?.unwrap();
+        chat.project_id = Some(project.id);
+        let to = memory.binding_for_new_session(&chat)?.unwrap();
+        let (source, reader) = memory.route(&from)?;
+        let (destination, _) = memory.route(&to)?;
+        assert_ne!(source, destination);
+        // No vectors means there is no embedding identity to copy.
+        memory.bind_move_embeddings(&from, &to)?;
+
+        let token = "move-vector-fixture-management-token";
+        let (auth, _) = TrustedHostAdmission::new([HostCredentialBinding::new(
+            &from.principal_id, token, [OwnerGrant::ManageRel(source), OwnerGrant::OperateRel(source)],
+        )]).install(&memory.gateway)?;
+        let manager = auth.authenticate(token)?;
+        manager.workspace_management(source)?.create_memory(
+            "Seed".into(), "Vector fixture".into(), "fact".into(), "project".into(), 1,
+        )?;
+        let (runtime, _) = fixture_runtime();
+        manager.build_vectors(source, &runtime, 16)?;
+        assert!(reader.has_active_vectors(source)?);
+        memory.bind_move_embeddings(&from, &from)?;
+        assert!(memory.bind_move_embeddings(&from, &to).is_err());
+
+        let identities = memory.directory.join("embedding-identities-v1");
+        ensure_directory(&identities)?;
+        let identity = json!({"provider":"fixture", "model":"fixture", "dimensions":2,
+            "normalization":"none", "input_type_handling":"shared"});
+        let source_path = identities.join(format!("{source}.json"));
+        let target_path = identities.join(format!("{destination}.json"));
+        save_new_state(&source_path, &identity)?;
+        memory.bind_move_embeddings(&from, &to)?;
+        assert_eq!(read_state::<serde_json::Value>(File::open(&target_path)?)?, identity);
+        let mut changed = identity;
+        changed["model"] = json!("incompatible");
+        save_state(&source_path, &changed, true)?;
+        assert!(memory.bind_move_embeddings(&from, &to).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_after_switching_topologies_deletes_the_original_copied_archive() {
+        use std::sync::atomic::Ordering;
+        let (runtime, contacts) = fixture_runtime();
         for (persistent, shared_project) in [(false,false),(true,false),(true,true)] {
             let temp = tempfile::tempdir().unwrap();
             let library = hermes_library::Library::open(temp.path().join("profile")).unwrap();
@@ -1698,7 +1777,7 @@ mod tests {
                 assert!(memory.copied_source_owner(&wrong_project).is_err());
             }
             let config = Config {base_url:String::new(),model:String::new(),api_key:String::new(), ..Default::default() };
-            let contacts = endpoint.0.load(Ordering::Relaxed);
+            let before = contacts.load(Ordering::Relaxed);
             if persistent {
                 // A rejected Core operation must restore the knowledge reader before returning.
                 let mut source: CopiedSource = read_state(File::open(&path).unwrap()).unwrap();
@@ -1713,7 +1792,7 @@ mod tests {
             }
             assert!(memory.terminal_source(&chat.id,&config).unwrap());
             assert!(read_state::<CopiedSource>(File::open(path).unwrap()).unwrap().tombstoned);
-            assert_eq!(endpoint.0.load(Ordering::Relaxed),contacts,"deletion must not contact a provider");
+            assert_eq!(contacts.load(Ordering::Relaxed),before,"deletion must not contact a provider");
             if persistent {
                 let query_owner = memory.projects[&project.id];
                 assert_eq!(memory.instances[&query_owner].pin_anchor(reliquary_memory::EgoScope::Rel(query_owner),"forbidden".into(),None)
@@ -1902,5 +1981,8 @@ mod tests {
         assert_eq!(contacts.load(Ordering::SeqCst), 0);
     }
 
+    mod removal;
     mod replay;
+    mod resume;
+    mod transfer;
 }

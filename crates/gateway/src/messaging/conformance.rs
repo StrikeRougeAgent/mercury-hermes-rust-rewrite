@@ -1811,8 +1811,9 @@ async fn webhook_filters_coalescing_and_multi_profile_routes_isolate_destination
             }],
             coalesce: Some(CoalesceConfig {
                 key: "pr.number".into(),
-                window_seconds: 0.12,
-                max_wait_seconds: 1.0,
+                // Both signed requests and their durable writes must fit in one burst on busy runners.
+                window_seconds: 2.0,
+                max_wait_seconds: 5.0,
             }),
             ..Default::default()
         })
@@ -1883,6 +1884,7 @@ async fn webhook_filters_coalescing_and_multi_profile_routes_isolate_destination
     .await
     .unwrap();
     assert_eq!(ev2.status(), 202);
+    assert_eq!(ev2.json::<Value>().await.unwrap()["coalesced_count"], 2);
     let delivered_a = push_a.sent().await;
     assert_eq!(delivered_a.attempt.payload.room.chat, "alpha-dest");
     assert!(
