@@ -16,6 +16,11 @@
 //! Outside a git repository only the workspace itself is read, so a file in a
 //! parent folder never reaches an unrelated conversation. A file, or a link,
 //! that resolves outside the project is ignored.
+//!
+//! Subfolders are discovered as the agent works in them, as Hermes does: the
+//! first time a tool call names a path below the workspace, the nearest
+//! instruction file between that path and the workspace is added to the tool's
+//! result. The system prompt never changes, so the prompt cache is kept.
 use std::{
     fs,
     io::Read,
@@ -27,6 +32,29 @@ const MAX_FILE_CHARS: usize = 20_000;
 /// How much of an instruction file is read before truncation.
 const MAX_READ_BYTES: u64 = 1024 * 1024;
 const MAX_CURSOR_RULES: usize = 32;
+/// The arguments that name a path the tool works on.
+const PATH_ARGUMENTS: [&str; 3] = ["path", "file_path", "workdir"];
+/// How many folders above a named path are checked for an instruction file.
+const MAX_HINT_DEPTH: usize = 5;
+/// Each folder's hint file, first match wins.
+const HINT_FILES: [&str; 4] = [
+    "AGENTS.override.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".cursorrules",
+];
+/// Folders that hold copies of other projects, never this project's instructions.
+const SKIPPED_FOLDERS: [&str; 9] = [
+    ".git",
+    "node_modules",
+    "target",
+    "vendor",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    "__pycache__",
+];
 
 /// The project context section for `workspace`, if it has instruction files.
 pub(crate) fn load(workspace: &Path) -> Option<String> {
@@ -67,6 +95,66 @@ pub(crate) fn load(workspace: &Path) -> Option<String> {
     (!sections.is_empty()).then(|| {
         format!(
             "# Project Context\n\nThese project instruction files apply to the workspace. Later files are more specific.\n\n{}",
+            sections.join("\n\n")
+        )
+    })
+}
+
+/// Hint sections for the folders below `workspace` that a tool call's arguments name and
+/// `hinted` has not seen yet. Every folder checked is remembered, with or without a file.
+pub(crate) fn hints(
+    workspace: &Path,
+    arguments: &str,
+    hinted: &mut std::collections::HashSet<PathBuf>,
+) -> Option<String> {
+    let arguments: serde_json::Value = serde_json::from_str(arguments).ok()?;
+    let mut sections = Vec::new();
+    for raw in PATH_ARGUMENTS
+        .iter()
+        .filter_map(|key| arguments.get(key)?.as_str())
+    {
+        let Ok(path) = workspace.join(raw).canonicalize() else {
+            continue;
+        };
+        let start = if path.is_dir() {
+            path.as_path()
+        } else {
+            path.parent()?
+        };
+        for folder in start.ancestors().take(MAX_HINT_DEPTH) {
+            if folder == workspace || !folder.starts_with(workspace) {
+                break;
+            }
+            let skipped = folder.strip_prefix(workspace).is_ok_and(|inner| {
+                inner
+                    .iter()
+                    .any(|part| SKIPPED_FOLDERS.iter().any(|name| part == *name))
+            });
+            if skipped || !hinted.insert(folder.to_path_buf()) {
+                continue;
+            }
+            let found = HINT_FILES
+                .iter()
+                .map(|name| folder.join(name))
+                .find(|file| file.is_file());
+            if let Some(file) = found
+                && let Some(text) =
+                    read_inside(&file, workspace).filter(|text| !text.trim().is_empty())
+            {
+                let label = file
+                    .strip_prefix(workspace)
+                    .unwrap_or(&file)
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                sections.push(format!("## {label}\n\n{}", truncate(text.trim())));
+            }
+        }
+    }
+    (!sections.is_empty()).then(|| {
+        format!(
+            "\n\n[Project instructions for the folders this call reached. They are more specific than the workspace's.]\n\n{}",
             sections.join("\n\n")
         )
     })

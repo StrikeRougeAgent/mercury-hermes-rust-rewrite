@@ -310,7 +310,7 @@ cargo test --locked --workspace
 
 The packaging scripts are `scripts/package-macos.sh`, `scripts/package-linux.sh` and `scripts/package-windows.ps1`. Pushing a `v*` tag builds all three platforms and publishes them as a GitHub Release. Tags containing a hyphen (such as `v0.2.0-rc.1`) publish prereleases; other `v*` tags publish full releases.
 
-At 9:15 a.m. Pacific, the [daily prerelease workflow](.github/workflows/daily-prerelease.yml) publishes packages from the latest passing `main` build if there is a newer build to ship.
+The [prerelease workflow](.github/workflows/daily-prerelease.yml) is scheduled for 9:15 a.m. and 9:15 p.m. Pacific. It publishes packages from the latest passing `main` build if there is a newer build to ship.
 
 ## Layout
 

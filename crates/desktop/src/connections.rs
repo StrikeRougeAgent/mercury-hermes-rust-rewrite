@@ -16,7 +16,7 @@ pub(super) enum Mode { #[default] Local, Remote, Cloud, Ssh }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub(super) struct Ssh { pub host: String, pub user: String, pub port: String, pub key: String, pub hermes_path: String }
+pub(super) struct Ssh { pub host: String, pub user: String, pub port: String, pub key: String, pub hermes_path: String, pub profile: String }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,7 +28,7 @@ pub(super) struct Config { pub mode: Mode, pub url: String, pub ssh: Ssh, pub sa
 
 #[derive(Clone, Debug)]
 pub(super) enum Action {
-    Mode(Mode), Url(String), Token(String), TlsCa(String), Host(String), User(String), Port(String), Key(String), HermesPath(String),
+    Mode(Mode), Url(String), Token(String), TlsCa(String), Host(String), User(String), Port(String), Key(String), HermesPath(String), RemoteProfile(String),
     Save, TestRemote, TestSsh, ConnectSsh, SshConnected(uuid::Uuid, Result<super::ssh_tunnel::Tunnel, String>), DisconnectSsh, Tested(u64, Result<String, String>), SaveAs(String), SaveNamed, UseSaved(usize), ConnectSaved(usize), DisconnectSaved(usize), ConnectedSaved(String, String, Result<(), String>), RemoveSaved(usize), OpenLogs,
     GatewaySignIn(String), GatewaySignedIn(uuid::Uuid, String, Result<(), String>), GatewaySignOut, GatewaySignedOut(String, Result<(), String>), CopyEnrollmentCode, HandoffUri(String), HandoffApprove, HandoffApproved(String, Result<(), String>), AskResetGatewaySignIns(bool), ResetUnreadableGatewaySignIns,
     CloudDiscover(Option<String>), CloudLoaded(u64, Result<hermes_engine::portal::CloudDiscovery, String>), CloudConnect(String), StockProfile(String),
@@ -221,6 +221,9 @@ impl State {
     fn save_selected(&mut self, root: &Path) -> Result<String, String> {
         if self.selected_mode == Mode::Remote && self.draft_url.trim().is_empty() {
             return Err("Enter a remote URL before saving.".into());
+        }
+        if self.selected_mode == Mode::Ssh {
+            super::ssh_tunnel::profile_flag(&self.draft_ssh.profile)?;
         }
         if !self.token.trim().is_empty() {
             save_token(root, &self.draft_url, self.token.trim())?;
@@ -592,6 +595,7 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
         Action::Port(v) => state.draft_ssh.port = v.chars().filter(char::is_ascii_digit).take(5).collect(),
         Action::Key(v) => state.draft_ssh.key = v,
         Action::HermesPath(v) => state.draft_ssh.hermes_path = v,
+        Action::RemoteProfile(v) => state.draft_ssh.profile = v,
         Action::SaveAs(v) => { state.name = v; changed = false; }
         Action::Save => {
             changed = false;
@@ -602,6 +606,12 @@ pub(super) fn update(app: &mut Hermes, action: Action) -> Task<Message> {
             changed = false;
             let name = state.name.trim().to_owned();
             if name.is_empty() { state.result = Some(Err("Name this connection first.".into())); return Task::none(); }
+            if state.selected_mode == Mode::Ssh
+                && let Err(error) = super::ssh_tunnel::profile_flag(&state.draft_ssh.profile)
+            {
+                state.result = Some(Err(error));
+                return Task::none();
+            }
             let entry = Saved { name: name.clone(), mode: state.selected_mode, url: state.draft_url.clone(), ssh: state.draft_ssh.clone(), tls_ca: state.draft_tls_ca.clone() };
             let mut config = state.config.clone();
             config.saved.retain(|s| s.name != name);
@@ -934,6 +944,7 @@ pub(super) fn view(app: &Hermes) -> Element<'_, Message> {
                 settings::card_row("Port", "Blank = 22 or the ~/.ssh/config port.", input("22", &state.draft_ssh.port, Action::Port).into(), dark),
                 settings::card_row("Identity file", "Private key path. Blank = ssh-agent or ~/.ssh/config.", input("~/.ssh/id_ed25519", &state.draft_ssh.key, Action::Key).into(), dark),
                 settings::card_row("Hermes path (optional)", "Full path to the remote hermes binary. Blank = auto-detect.", input("auto-detect", &state.draft_ssh.hermes_path, Action::HermesPath).into(), dark),
+                settings::card_row("Remote profile (optional)", "Run a named Hermes profile on that machine. Blank uses its default profile.", input("default", &state.draft_ssh.profile, Action::RemoteProfile).into(), dark),
             ], dark)).push(text("The first presented host key is trusted and pinned; later changes fail closed.").size(12).color(p.muted));
             body = body.push(Space::new().height(12)).push(provider_card(state, dark));
         }
@@ -1111,6 +1122,55 @@ mod tests {
             assert!(!shows(&app, code));
             assert!(!shows(&app, NOT_A_SIGN_IN_LINK));
         });
+    }
+
+    #[test]
+    fn named_ssh_save_refuses_an_invalid_profile_without_replacing_the_saved_row() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Hermes::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            app.connections.selected_mode = Mode::Ssh;
+            app.connections.name = "Office".into();
+            app.connections.draft_ssh.profile = "work-2".into();
+            let _ = update(&mut app, Action::SaveNamed);
+            assert_eq!(State::load(&root).config.saved[0].ssh.profile, "work-2");
+            app.connections.name = "Office".into();
+            app.connections.draft_ssh.profile = "team.eu".into();
+            let _ = update(&mut app, Action::SaveNamed);
+            assert!(app.connections.result.as_ref().unwrap().as_ref().unwrap_err().contains("not a profile name"));
+            assert_eq!(app.connections.config.saved[0].ssh.profile, "work-2");
+            assert_eq!(State::load(&root).config.saved[0].ssh.profile, "work-2");
+            app.connections.selected_mode = Mode::Remote;
+            app.connections.draft_url = "https://work.example".into();
+            let _ = update(&mut app, Action::SaveNamed);
+            assert_eq!(State::load(&root).config.saved[0].mode, Mode::Remote);
+            app.connections.selected_mode = Mode::Ssh;
+            app.connections.name = "Office".into();
+            app.connections.draft_ssh.profile.clear();
+            let _ = update(&mut app, Action::SaveNamed);
+            assert_eq!(State::load(&root).config.saved[0].ssh.profile, "");
+        });
+    }
+
+    #[test]
+    fn a_remote_profile_is_validated_before_saving() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let mut state = State::default();
+        state.selected_mode = Mode::Ssh;
+        state.draft_ssh = Ssh { host: "box".into(), profile: "work/other".into(), ..Default::default() };
+        let error = state.save_selected(root).unwrap_err();
+        assert!(error.contains("not a profile name"), "{error}");
+        state.draft_ssh.profile = "work-2".into();
+        state.save_selected(root).unwrap();
+        state.draft_ssh.profile = String::new();
+        state.save_selected(root).unwrap();
+        // A profile is an SSH detail: a remote row keeps one in its draft and
+        // still saves, which is what the check must not reject.
+        state.selected_mode = Mode::Remote;
+        state.draft_url = "https://work.example".into();
+        state.draft_ssh.profile = "not/a/profile".into();
+        state.save_selected(root).unwrap();
     }
 
     #[test]

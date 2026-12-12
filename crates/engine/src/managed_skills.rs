@@ -24,6 +24,7 @@ pub(crate) use index::clip as clip_description;
 
 mod curation;
 mod provenance;
+mod rollback;
 
 pub use curation::{CuratorPolicy, CuratorStatus};
 pub use provenance::{ProposalOrigin, ProposalSource, SkillSource, SkillUse};
@@ -322,9 +323,14 @@ impl Store {
                         skill.revision,
                         provenance::RevisionEvent::approved(operation.action, &source, id, now_ms),
                     )?;
-                    if prior.is_none_or(|old| old.files != skill.files)
-                        || matches!(operation.action, SkillAction::Restore)
-                    {
+                    let files_changed = prior.is_none_or(|old| old.files != skill.files);
+                    if files_changed {
+                        if let Some(old) = prior {
+                            rollback::keep_files(change, name, old.revision, &old.files)?;
+                        }
+                        rollback::keep_files(change, name, skill.revision, &skill.files)?;
+                    }
+                    if files_changed || matches!(operation.action, SkillAction::Restore) {
                         curation::touch(change, name, &source.origin, prior.is_none(), now_ms)?;
                     }
                 }

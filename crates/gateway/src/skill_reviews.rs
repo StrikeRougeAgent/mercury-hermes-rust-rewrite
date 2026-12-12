@@ -80,6 +80,12 @@ impl Shared {
                         .ok_or_else(|| RpcError::invalid("protected must be a boolean"))?;
                     render(store.set_protected(name, expected_revision(&params)?, protected))
                 }
+                "skill.rollback" => {
+                    let revision = params["revision"]
+                        .as_u64()
+                        .ok_or_else(|| RpcError::invalid("revision must be a skill revision"))?;
+                    render(store.propose_rollback(required_string(&params, "name")?, revision))
+                }
                 "skill.learning.graph" => {
                     let installed = skill_catalog::installed_skills(&root).map_err(review_error)?;
                     let name = optional_string(&params, "name")?;

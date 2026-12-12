@@ -9,7 +9,7 @@ use hermes_engine::{Entry, Status, ToolCall, Turn};
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::Read,
     time::{Duration, SystemTime},
 };

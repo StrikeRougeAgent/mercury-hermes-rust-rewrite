@@ -106,6 +106,16 @@ CREATE TABLE skill_curator (
 );
 ";
 
+/// Copies of a managed skill's files at the revisions that changed them, for rolling back.
+const SKILL_FILES_SCHEMA: &str = "
+CREATE TABLE skill_revision_files (
+    name TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    files TEXT NOT NULL,
+    PRIMARY KEY (name, revision)
+);
+";
+
 /// The profile a chat directory belongs to, and the chat's name in that profile's database.
 pub(crate) fn place(directory: &Path) -> (PathBuf, String) {
     if let (Some(parent), Some(name)) = (directory.parent(), directory.file_name())
@@ -157,6 +167,8 @@ pub fn open_existing(root: &Path) -> Result<Option<Connection>> {
     let mut db = connect(&path)?;
     ensure_extension(&mut db, "skill_proposal_sources", SKILL_SCHEMA)
         .context("Could not set up managed skill history")?;
+    ensure_extension(&mut db, "skill_revision_files", SKILL_FILES_SCHEMA)
+        .context("Could not set up managed skill history")?;
     Ok(Some(db))
 }
 
@@ -175,6 +187,8 @@ pub fn open(root: &Path) -> Result<Connection> {
     }
     let mut db = connect(&path)?;
     ensure_extension(&mut db, "skill_proposal_sources", SKILL_SCHEMA)
+        .context("Could not set up managed skill history")?;
+    ensure_extension(&mut db, "skill_revision_files", SKILL_FILES_SCHEMA)
         .context("Could not set up managed skill history")?;
     Ok(db)
 }

@@ -159,3 +159,93 @@ fn a_file_is_read_up_to_one_mebibyte() {
     let omitted = 1024 * 1024 - MAX_FILE_CHARS * 7 / 10 - MAX_FILE_CHARS / 5;
     assert!(context.contains(&format!("[… {omitted} characters omitted …]")));
 }
+
+#[test]
+fn a_subfolder_hint_arrives_once_on_the_first_call_that_reaches_it() {
+    let (_directory, root) = repository();
+    write(&root.join("AGENTS.md"), "repo rules");
+    write(&root.join("backend/AGENTS.md"), "backend rules");
+    write(&root.join("backend/AGENTS.override.md"), "my backend rules");
+    write(&root.join("backend/src/main.rs"), "fn main() {}");
+    write(&root.join("frontend/CLAUDE.md"), "frontend rules");
+    write(&root.join("frontend/app.ts"), "");
+    write(&root.join("node_modules/pkg/AGENTS.md"), "vendored rules");
+    write(&root.join("node_modules/pkg/index.js"), "");
+    let workspace = root.canonicalize().unwrap();
+    let mut hinted = std::collections::HashSet::new();
+
+    let first = hints(&workspace, r#"{"path":"backend/src/main.rs"}"#, &mut hinted).unwrap();
+    assert!(
+        first.contains("## backend/AGENTS.override.md\n\nmy backend rules"),
+        "{first}"
+    );
+    for absent in ["\nbackend rules", "repo rules", "frontend"] {
+        assert!(!first.contains(absent), "{absent:?} leaked: {first}");
+    }
+    assert_eq!(
+        hints(&workspace, r#"{"path":"backend/src"}"#, &mut hinted),
+        None
+    );
+
+    let other = hints(
+        &workspace,
+        r#"{"file_path":"frontend/app.ts","command":"ls"}"#,
+        &mut hinted,
+    )
+    .unwrap();
+    assert!(
+        other.contains("## frontend/CLAUDE.md\n\nfrontend rules"),
+        "{other}"
+    );
+    assert_eq!(
+        hints(
+            &workspace,
+            r#"{"path":"node_modules/pkg/index.js"}"#,
+            &mut hinted
+        ),
+        None
+    );
+}
+
+#[test]
+fn the_workspace_itself_and_paths_outside_it_bring_no_hint() {
+    let (directory, root) = repository();
+    write(&root.join("AGENTS.md"), "repo rules");
+    write(&root.join("notes.md"), "");
+    write(&directory.path().join("outside/AGENTS.md"), "outside rules");
+    write(&directory.path().join("outside/file.md"), "");
+    let workspace = root.canonicalize().unwrap();
+    let mut hinted = std::collections::HashSet::new();
+
+    for arguments in [
+        r#"{"path":"notes.md"}"#,
+        r#"{"path":"."}"#,
+        r#"{"path":"../outside/file.md"}"#,
+        r#"{"path":"missing/file.md"}"#,
+        "not json",
+    ] {
+        assert_eq!(
+            hints(&workspace, arguments, &mut hinted),
+            None,
+            "{arguments}"
+        );
+    }
+}
+
+#[test]
+fn a_session_and_its_cloned_tools_share_the_folders_already_hinted() {
+    let (_directory, root) = repository();
+    write(&root.join("backend/AGENTS.md"), "backend rules");
+    write(&root.join("backend/main.rs"), "");
+    let tools = crate::tools::Context::new(&root).unwrap();
+    let clone = tools.clone();
+
+    let hint = tools
+        .project_hints(r#"{"path":"backend/main.rs"}"#)
+        .unwrap();
+    assert!(
+        hint.contains("## backend/AGENTS.md\n\nbackend rules"),
+        "{hint}"
+    );
+    assert_eq!(clone.project_hints(r#"{"path":"backend"}"#), None);
+}

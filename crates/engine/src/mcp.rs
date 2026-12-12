@@ -57,6 +57,8 @@ pub(crate) struct Mcp {
     /// Hermes lifecycle hooks the server serves through `hermes/hook` (hermes-python-host).
     hooks: Vec<String>,
     authority: Option<Authority>,
+    /// Which of the server's tools are offered, kept across a refresh of the list.
+    filter: crate::settings::McpToolFilter,
 }
 
 #[derive(Clone)]
@@ -96,7 +98,7 @@ impl Mcp {
         let url=crate::connector::validated(url)?;
         let client = Client::builder().connect_timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build()?;
         let transport = Transport::Http(Http::new(client, url, token, headers));
-        Self { transport, admission, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![], authority: None }.handshake().await
+        Self { transport, admission, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![], authority: None, filter: Default::default() }.handshake().await
     }
 
     pub(crate) async fn connect_installed_stdio(spec: Stdio, prefix: &str, admission: PluginAdmission) -> Result<Self> {
@@ -114,7 +116,7 @@ impl Mcp {
         let mut child = command.spawn().with_context(|| format!("Could not start {}", spec.command))?;
         let stdin = child.stdin.take().context("No stdin")?;
         let lines = BufReader::new(child.stdout.take().context("No stdout")?).lines();
-        Self { transport: Transport::Stdio { child, stdin, lines }, admission, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![], authority: None }.handshake().await
+        Self { transport: Transport::Stdio { child, stdin, lines }, admission, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![], authority: None, filter: Default::default() }.handshake().await
     }
 
     pub(crate) async fn connect_plugin(worker: Worker, prefix: &str) -> Result<Self> {
@@ -127,6 +129,7 @@ impl Mcp {
             prefix: prefix.into(),
             hooks: vec![],
             authority: None,
+            filter: Default::default(),
         }.handshake().await
     }
 
@@ -144,6 +147,7 @@ impl Mcp {
             prefix: self.prefix.clone(),
             hooks: self.hooks.clone(),
             authority: self.authority.clone(),
+            filter: self.filter.clone(),
         };
         let listed = tokio::time::timeout(Duration::from_secs(5), view.list_tools()).await;
         worker.check_admission().ok()?;
@@ -177,6 +181,9 @@ impl Mcp {
                 let exposed = format!("{}__{name}", self.prefix);
                 ensure!(!name.is_empty() && exposed.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'_'|b'-')), "MCP tool name cannot be exposed to this model");
                 ensure!(tool["inputSchema"].is_object(), "Missing MCP tool input schema");
+                if !self.filter.allows(name) {
+                    continue;
+                }
                 ensure!(self.tools.insert(exposed, tool.clone()).is_none(), "Duplicate MCP tool name");
             }
             ensure!(self.tools.len() <= 128, "MCP server exposes more than 128 tools");
@@ -292,6 +299,12 @@ impl Mcp {
             bail!("MCP {method} failed (code {})", error["code"]);
         }
         msg.get("result").cloned().context("Missing MCP result")
+    }
+
+    /// Offer only the tools `filter` allows, now and whenever the list is refreshed.
+    pub(crate) fn filter_tools(&mut self, filter: crate::settings::McpToolFilter) {
+        self.tools.retain(|_, tool| tool["name"].as_str().is_some_and(|name| filter.allows(name)));
+        self.filter = filter;
     }
 
     pub fn specs(&self) -> Vec<Value> {
@@ -464,7 +477,7 @@ mod tests {
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).kill_on_drop(true).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut server = Mcp { transport: Transport::Stdio { child, stdin, lines }, admission: None, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: "t".into(), hooks: vec![], authority: None };
+        let mut server = Mcp { transport: Transport::Stdio { child, stdin, lines }, admission: None, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: "t".into(), hooks: vec![], authority: None, filter: Default::default() };
         let error = server.request_within("tools/call", json!({}), Duration::from_millis(200)).await.unwrap_err();
         assert!(error.to_string().contains("did not answer"), "{error}");
     }
@@ -485,7 +498,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
         let stdin = child.stdin.take().unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let mut server = Mcp { transport: Transport::Stdio { child, stdin, lines }, admission: None, version: VERSION.into(),
-            next_id: 0, tools: BTreeMap::new(), prefix: "test".into(), hooks: vec![], authority: None };
+            next_id: 0, tools: BTreeMap::new(), prefix: "test".into(), hooks: vec![], authority: None, filter: Default::default() };
         let reply = server.request_within("tools/call", json!({}), Duration::from_secs(2)).await.unwrap();
         assert_eq!(reply["finished"], true);
     }

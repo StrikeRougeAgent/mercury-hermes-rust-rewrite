@@ -149,6 +149,90 @@ fn mercury_keeps_its_own_persona_and_notes() {
 }
 
 #[test]
+fn a_skill_turned_off_in_hermes_stays_behind_and_the_preview_says_so() {
+    let fixture = profile();
+    for (folder, name) in [
+        ("ops/deploy-check", "deploy-check"),
+        ("ops/old-deploy", "legacy-deploy"),
+        ("notes/by-path", "by-path"),
+        ("meta/hermes-agent", "hermes-agent"),
+    ] {
+        write(
+            &fixture.root.join(format!("skills/{folder}/SKILL.md")),
+            &SKILL.replace("deploy-check", name),
+        );
+    }
+    // By declared name, by path inside skills/, and Hermes's own skill, which it never turns off.
+    write(
+        &fixture.root.join("config.yaml"),
+        "skills:\n  disabled: [legacy-deploy, notes/by-path, hermes-agent, old-deploy]\n",
+    );
+    let preview = preview_hermes_profile(&fixture.root).unwrap();
+    let skill = |label: &str| {
+        preview
+            .items
+            .iter()
+            .find(|item| item.kind == PreviewKind::Skill && item.label == label)
+            .unwrap()
+    };
+    for label in ["ops/old-deploy", "notes/by-path"] {
+        let item = skill(label);
+        assert_eq!(item.disposition, Disposition::Skip, "{label}");
+        assert_eq!(item.destination, None, "{label}");
+        assert!(
+            item.reason.contains("turned off in Hermes"),
+            "{}",
+            item.reason
+        );
+    }
+    for label in ["ops/deploy-check", "meta/hermes-agent"] {
+        assert_eq!(skill(label).disposition, Disposition::Preserve, "{label}");
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let library = Library::open(directory.path().join("mercury")).unwrap();
+    let report = library
+        .import_hermes_profile(&fixture.root, &preview)
+        .unwrap();
+    let mut staged: Vec<&str> = report
+        .reviews
+        .iter()
+        .map(|(item, _)| item.label.as_str())
+        .collect();
+    staged.sort_unstable();
+    assert_eq!(staged, ["meta/hermes-agent", "ops/deploy-check"]);
+    assert!(
+        report
+            .pending
+            .iter()
+            .chain(&report.copied)
+            .all(|item| !item.label.ends_with("old-deploy") && !item.label.ends_with("by-path"))
+    );
+}
+
+#[test]
+fn a_disabled_list_written_as_one_name_or_a_string_is_read_like_hermes_does() {
+    for disabled in ["legacy-deploy", "'[\"legacy-deploy\"]'"] {
+        let fixture = profile();
+        write(
+            &fixture.root.join("skills/ops/old-deploy/SKILL.md"),
+            &SKILL.replace("deploy-check", "legacy-deploy"),
+        );
+        write(
+            &fixture.root.join("config.yaml"),
+            &format!("skills:\n  disabled: {disabled}\n"),
+        );
+        let preview = preview_hermes_profile(&fixture.root).unwrap();
+        let item = preview
+            .items
+            .iter()
+            .find(|item| item.label == "ops/old-deploy")
+            .unwrap();
+        assert_eq!(item.disposition, Disposition::Skip, "{disabled}");
+    }
+}
+
+#[test]
 fn a_skill_over_sixty_four_files_stays_behind() {
     let fixture = profile();
     write(

@@ -368,11 +368,20 @@ struct State {
     retry_at: Option<Instant>,
 }
 
-#[derive(Default)]
 struct Cache {
     seed: Once,
     state: Mutex<State>,
     refresh: Arc<AsyncMutex<()>>,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self {
+            seed: Once::new(),
+            state: Mutex::new(State::default()),
+            refresh: Arc::new(AsyncMutex::new(())),
+        }
+    }
 }
 
 static CATALOGS: LazyLock<Mutex<VecDeque<(CatalogKey, Arc<Cache>)>>> =

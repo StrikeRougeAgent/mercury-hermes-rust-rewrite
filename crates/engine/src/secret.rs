@@ -90,6 +90,32 @@ fn load_or_create() -> Result<Key> {
     }
 }
 
+/// Where a profile's saved credentials are kept, and why.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "storage", rename_all = "snake_case")]
+pub enum StoragePolicy {
+    /// Encrypted with a key held in the system's credential store.
+    SystemStore,
+    /// In files only the user's account can read. `reason` says why and how to change it.
+    OwnerOnlyFiles { reason: &'static str },
+}
+
+/// How credentials saved in `dir` are stored. For the app's own data this asks for the storage
+/// key, which the system may take a moment to answer, once per process.
+pub fn policy(dir: &Path) -> StoragePolicy {
+    if !own_directory(dir) {
+        return StoragePolicy::OwnerOnlyFiles {
+            reason: "This profile is outside the app's data folder, so the system credential store is not used for it",
+        };
+    }
+    match key() {
+        Some(_) => StoragePolicy::SystemStore,
+        None => StoragePolicy::OwnerOnlyFiles {
+            reason: "The system credential store is locked or unavailable. Unlock it, or start a Secret Service on a headless Linux host, then restart the gateway; credentials saved meanwhile stay in owner-only files",
+        },
+    }
+}
+
 /// Ask for the storage key now if `dir` uses it. The system may wait for the user, and nobody else
 /// should have to wait for a lock held meanwhile.
 pub fn prepare(dir: &Path) {
@@ -165,6 +191,9 @@ mod tests {
     fn other_directories_do_not_use_the_credential_store() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(seal(dir.path(), "value").unwrap(), "value");
+        assert!(matches!(policy(dir.path()), StoragePolicy::OwnerOnlyFiles { reason } if reason.contains("outside the app's data folder")));
+        std::fs::write(dir.path().join(".sealed-in-tests"), "").unwrap();
+        assert_eq!(policy(dir.path()), StoragePolicy::SystemStore);
     }
 
     #[test]

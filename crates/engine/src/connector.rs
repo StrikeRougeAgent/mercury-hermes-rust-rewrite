@@ -59,9 +59,17 @@ pub(crate) async fn connect(root:&Path)->Result<Option<Mcp>>{
     let owner = crate::prompt_snapshot::identity(&[
         "profile MCP", url.as_str(), endpoint.token.as_deref().unwrap_or_default(),
     ]);
-    let server = Mcp::connect(url.as_str(), token).await?;
+    let mut server = Mcp::connect(url.as_str(), token).await?;
+    let filter = crate::settings::ProfileSettings::load(root)?
+        .mcp_server_settings
+        .remove(url.as_str())
+        .unwrap_or_default()
+        .tools;
+    server.filter_tools(filter.clone());
     Ok(Some(server.bound(root, owner, move |profile, settings| {
-        settings.connect_profile_mcp() && effective(profile).is_ok_and(|(current, _)| current == endpoint)
+        settings.connect_profile_mcp()
+            && settings.mcp_server_settings.get(url.as_str()).map(|s| &s.tools).unwrap_or(&Default::default()) == &filter
+            && effective(profile).is_ok_and(|(current, _)| current == endpoint)
     })))
 }
 pub async fn discover(root:&Path)->Result<Vec<String>>{
@@ -73,6 +81,71 @@ pub async fn discover(root:&Path)->Result<Vec<String>>{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server with three tools that answers without credentials.
+    async fn three_tools() -> String {
+        use axum::{Json, Router, response::IntoResponse, routing::post};
+        let route = post(|Json(msg): Json<serde_json::Value>| async move {
+            let reply = |result: serde_json::Value| {
+                Json(serde_json::json!({"jsonrpc":"2.0","id":msg["id"],"result":result})).into_response()
+            };
+            match msg["method"].as_str().unwrap_or_default() {
+                "initialize" => reply(serde_json::json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}})),
+                "tools/list" => {
+                    let tools = ["read_file", "write_file", "delete_file"]
+                        .map(|name| serde_json::json!({"name":name,"inputSchema":{"type":"object"}}));
+                    reply(serde_json::json!({ "tools": tools }))
+                }
+                _ => axum::http::StatusCode::ACCEPTED.into_response(),
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", route)).await.unwrap() });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_filtered_tool_is_neither_offered_nor_callable() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = three_tools().await;
+        save(dir.path(), &url, "", false).unwrap();
+        let canonical = validated(&url).unwrap().to_string();
+        let filter = |tools: serde_json::Value| {
+            let settings = serde_json::json!({"mcp_server_settings":{(canonical.clone()):{"tools":tools}}});
+            crate::settings::ProfileSettings::update(dir.path(), settings.as_object().unwrap()).unwrap();
+        };
+        let names = |dir: &Path| {
+            let dir = dir.to_owned();
+            async move {
+                let mut names = discover(&dir).await.unwrap();
+                names.sort();
+                names
+            }
+        };
+        assert_eq!(names(dir.path()).await, ["mcp__delete_file", "mcp__read_file", "mcp__write_file"]);
+
+        filter(serde_json::json!({"exclude":["delete_*"]}));
+        assert_eq!(names(dir.path()).await, ["mcp__read_file", "mcp__write_file"]);
+        let mut server = connect(dir.path()).await.unwrap().unwrap();
+        assert!(!server.contains("mcp__delete_file"));
+        assert!(server.call("mcp__delete_file", &serde_json::json!({})).await.is_err());
+        // A turn lists the tools again before each call; the filter still applies.
+        server.refresh_tools().await.unwrap();
+        assert!(!server.contains("mcp__delete_file"));
+        assert!(server.contains("mcp__write_file"));
+        let current = || server.current(dir.path(), &crate::settings::ProfileSettings::load(dir.path()).unwrap());
+        assert!(current());
+        filter(serde_json::json!({"include":["read_file"]}));
+        assert!(!current(), "the previous connection must not authorize a newly excluded tool");
+        server.close().await;
+
+        // include wins over exclude, and an empty include keeps nothing.
+        filter(serde_json::json!({"include":["read_file"],"exclude":["read_file"]}));
+        assert_eq!(names(dir.path()).await, ["mcp__read_file"]);
+        filter(serde_json::json!({"include":[]}));
+        assert!(names(dir.path()).await.is_empty());
+    }
 
     #[test]
     fn the_saved_token_is_encrypted_and_kept_until_the_server_changes() {

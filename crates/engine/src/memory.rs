@@ -177,6 +177,15 @@ impl MemoryStore {
         Ok(store)
     }
 
+    /// Static listing schema with both targets enabled, for callers that
+    /// must describe the built-in tool without a loaded store (`tools.show`).
+    pub fn builtin_tool_spec() -> Value {
+        let mut schema: Value = serde_json::from_str(include_str!("memory/schema.json"))
+            .expect("official static memory schema");
+        schema["parameters"]["properties"]["target"]["enum"] = json!(["memory", "user"]);
+        json!({"type": "function", "function": schema})
+    }
+
     /// The exact public tool schema, narrowed when one target is disabled.
     pub fn tool_spec(&self) -> Option<Value> {
         let targets = [Target::Memory, Target::User]

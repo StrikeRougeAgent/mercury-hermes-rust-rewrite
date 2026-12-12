@@ -3,7 +3,7 @@ name: Upstream sync
 # upstream/UPSTREAM_REF and opens a draft PR here to port them to Rust. The PR starts with the
 # porting brief (scripts/upstream-brief.sh) and the new upstream ref; the Rust-only check in
 # build.yml fails it until the port is in Rust, or its brief says no port is needed. Merging it
-# makes it eligible for the daily prerelease the app offers as an update.
+# makes it eligible for a scheduled prerelease the app offers as an update.
 #
 # One sync PR is open at a time, so batches land in order. PRs opened with the default token do not
 # start other workflows; set a SYNC_TOKEN secret (a fine-grained token with contents and pull
@@ -18,7 +18,7 @@ on:
       batch:
         description: Most upstream commits (first-parent) in one PR
         type: number
-        default: 100
+        default: 1200
 permissions:
   contents: write
   pull-requests: write
@@ -29,7 +29,7 @@ jobs:
   sync:
     runs-on: ubuntu-24.04
     env:
-      BATCH: ${{ github.event.inputs.batch || '100' }}
+      BATCH: ${{ github.event.inputs.batch || '1200' }}
     steps:
       # No credentials are left in .git; the push below passes the token for that one command.
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -80,6 +80,13 @@ jobs:
           auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
           echo "::add-mask::$auth"
           git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" push origin "$branch"
-          head -c 60000 "$brief" > "$RUNNER_TEMP/body.md"
+          if (( $(wc -c < "$brief") > 60000 )); then
+            sed '/^## Commits$/,$d' "$brief"
+            brief_commit=$(git rev-parse HEAD)
+            printf '[Full porting brief](%s/%s/blob/%s/%s)\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$brief_commit" "$brief"
+          else
+            cat "$brief"
+          fi > "$RUNNER_TEMP/body.md"
           gh pr create --repo "$GITHUB_REPOSITORY" --draft --base main --head "$branch" \
             --title "Port upstream Hermes Agent ${from:0:10}..${to:0:10} to Rust" --body-file "$RUNNER_TEMP/body.md"

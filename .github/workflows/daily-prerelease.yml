@@ -1,7 +1,7 @@
-name: Daily prerelease
+name: Scheduled prerelease
 on:
   schedule:
-    - cron: '15 9 * * *'
+    - cron: '15 9,21 * * *'
       timezone: America/Vancouver
 
 permissions: {}

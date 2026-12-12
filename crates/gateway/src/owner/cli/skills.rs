@@ -16,7 +16,8 @@ hermes-gateway gateway skills graph [NAME] [--offset N] [--limit N] [--history-o
 hermes-gateway gateway skills curator status|pause|resume [--data-dir PATH]
 hermes-gateway gateway skills curator configure --idle-seconds N --interval-seconds N --stale-days N --archive-days N [--data-dir PATH]
 hermes-gateway gateway skills curator consolidate TARGET MEMBER... [--data-dir PATH]
-hermes-gateway gateway skills pin|unpin|restore NAME SKILL_REVISION [--data-dir PATH] [--bot NAME]";
+hermes-gateway gateway skills pin|unpin|restore NAME SKILL_REVISION [--data-dir PATH] [--bot NAME]
+hermes-gateway gateway skills rollback NAME SKILL_REVISION [--data-dir PATH] [--bot NAME]";
 
 pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let command = args.next().unwrap_or_else(|| "--help".into());
@@ -126,6 +127,13 @@ pub(super) async fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                     json!({"name": name, "expected_revision": revision, "pinned": command == "pin"}),
                 )
             }
+        }
+        ("rollback", [name, revision]) => {
+            let revision = revision.parse::<u64>().context("Invalid skill revision")?;
+            (
+                "skill.rollback",
+                json!({"name": name, "revision": revision}),
+            )
         }
         ("list", []) => ("skill.review.list", json!({})),
         ("show", [id]) => ("skill.review.get", json!({"proposal_id": id})),

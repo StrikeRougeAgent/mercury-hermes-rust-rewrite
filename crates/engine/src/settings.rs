@@ -1,6 +1,6 @@
 //! Profile-scoped controls used by native sessions, including sessions opened
 //! through the gateway. The field names correspond to the desktop settings.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, fs, io::Write, path::{Path,PathBuf}, sync::LazyLock, collections::BTreeMap};
 
@@ -171,6 +171,38 @@ pub struct McpServerSettings {
     pub supports_parallel_tool_calls: bool,
     pub sampling: McpCallbackSettings,
     pub elicitation: McpCallbackSettings,
+    pub tools: McpToolFilter,
+}
+
+/// Which of a server's tools the agent may use, by the server's own tool names. Entries are exact
+/// names or `*`/`?` patterns. `include` keeps only matching tools (an empty list keeps none) and
+/// wins over `exclude`, which drops matching tools.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpToolFilter {
+    // Keep explicit clears visible when config.set checks the round trip.
+    pub include: Option<Vec<String>>,
+    pub exclude: Vec<String>,
+}
+
+impl McpToolFilter {
+    pub fn allows(&self, tool: &str) -> bool {
+        let matches = |patterns: &[String]| patterns.iter().any(|pattern| crate::tools::glob_matches(pattern, tool));
+        match &self.include {
+            Some(include) => matches(include),
+            None => !matches(&self.exclude),
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        let entries: Vec<&String> = self.include.iter().flatten().chain(&self.exclude).collect();
+        ensure!(entries.len() <= 256, "An MCP tool filter can hold at most 256 names");
+        ensure!(
+            entries.iter().all(|entry| !entry.trim().is_empty() && entry.len() <= 128),
+            "MCP tool filter names must be 1 to 128 characters"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -195,6 +227,20 @@ impl Default for ProfileSettings {
         delegation: crate::subagents::DelegationSettings::default(),
         auto_archive:false,auto_archive_days:3,keep_awake:false,plugin_auto_update:true }}
 }
+// A typed setting may add defaults. No requested field may disappear,
+// including fields inside map entries or lists of objects.
+fn settings_retained(want: &serde_json::Value, got: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (want, got) {
+        (Value::Object(fields), Value::Object(saved)) => fields.iter().all(|(k, v)| {
+            saved.get(k).is_some_and(|value| settings_retained(v, value))
+        }),
+        (Value::Array(items), Value::Array(saved)) => items.len() == saved.len()
+            && items.iter().zip(saved).all(|(a, b)| settings_retained(a, b)),
+        _ => want == got,
+    }
+}
+
 impl ProfileSettings {
     pub fn load(root:&Path)->Result<Self>{
         match fs::File::open(root.join("agent-settings.json")) {
@@ -210,10 +256,11 @@ impl ProfileSettings {
         }
     }
     pub fn validate(&self)->Result<()>{
-        for url in self.mcp_server_settings.keys() {
+        for (url, server) in &self.mcp_server_settings {
             let endpoint = crate::connector::validated(url)
                 .context("Invalid MCP server settings URL")?;
             ensure!(endpoint.as_str() == url, "Use the canonical MCP server settings URL {endpoint}");
+            server.tools.validate()?;
         }
         if let Some(routes) = &self.fallback_providers {
             crate::fallback::validate(routes)?;
@@ -260,6 +307,66 @@ impl ProfileSettings {
             if next.memory_provider != previous.memory_provider {
                 next.advance_memory_provider_revision()?;
             }
+            Ok(next)
+        })
+    }
+
+    /// Set one dotted key against the settings re-read inside the file lock, so
+    /// sibling edits made concurrently are never overwritten by a stale copy.
+    /// Supported fields omitted from the serialized settings while unset
+    /// (`fallback_providers`, `provider_routing`) may be set first.
+    pub fn update_dotted(root:&Path, key:&str, value:serde_json::Value)->Result<Self>{
+        Self::update_locked(root, |previous| {
+            let mut current=serde_json::to_value(previous)?;
+            let mut segments=key.split('.');
+            let top=segments.next().unwrap_or_default();
+            ensure!(!matches!(top,"memory_provider_revision"|"settings_version"),"Unknown config key {key}");
+            let path:Vec<&str>=segments.collect();
+            let expected=value.clone();
+            // A clear of a saved leaf whose type omits it when unset (e.g.
+            // FallbackProvider::provider_group) round-trips to absent, not
+            // null. Support is proven by the leaf existing before the clear.
+            let prior_present={
+                let mut node=current.get(top);
+                for segment in &path {
+                    node=node.and_then(serde_json::Value::as_object).and_then(|fields| fields.get(*segment));
+                }
+                node.is_some()
+            };
+            let fields=current.as_object_mut().context("Invalid profile settings")?;
+            if path.is_empty() {
+                ensure!(fields.contains_key(top) || matches!(top,"fallback_providers"|"provider_routing"),"Unknown config key {key}");
+                fields.insert(top.to_owned(),value);
+            } else {
+                if !fields.contains_key(top) { bail!("Unknown config key {key}"); }
+                let mut node=fields.get_mut(top).expect("checked above");
+                for segment in &path[..path.len()-1] {
+                    node=match node {
+                        serde_json::Value::Object(fields)=>fields.get_mut(*segment).ok_or_else(|| anyhow::anyhow!("Unknown config key {key}"))?,
+                        _=>bail!("Unknown config key {key}"),
+                    };
+                }
+                match (path.last(),node) {
+                    (Some(leaf),serde_json::Value::Object(fields))=>{ fields.insert((*leaf).to_owned(),value); }
+                    _=>bail!("Unknown config key {key}"),
+                }
+            }
+            let mut next:Self=serde_json::from_value(current)?;
+            if next.memory_provider != previous.memory_provider {
+                next.advance_memory_provider_revision()?;
+            }
+            let serialized_next=serde_json::to_value(&next)?;
+            let mut found=serialized_next.get(top);
+            for segment in &path {
+                found=found.and_then(serde_json::Value::as_object).and_then(|fields| fields.get(*segment));
+            }
+            let valid=match (&expected,found) {
+                (_,Some(actual)) if path.is_empty() => settings_retained(&expected,actual),
+                (_,Some(actual)) => actual==&expected,
+                (serde_json::Value::Null,None) => prior_present,
+                _=>false,
+            };
+            ensure!(valid,"Unknown config key {key}");
             Ok(next)
         })
     }
@@ -606,6 +713,101 @@ mod memory_provider_tests {
         let unknown = json!({"memory_provider": "typo"});
         assert!(ProfileSettings::update(profile.path(), unknown.as_object().unwrap()).is_err());
         assert_eq!(ProfileSettings::load(profile.path()).unwrap().memory_provider, MemoryProvider::Notes);
+    }
+
+    #[test]
+    fn list_settings_allow_added_defaults_but_require_each_input_in_order() {
+        let requested = json!([{"model":"first"}, {"model":"second"}]);
+        let saved = json!([{"model":"first","provider":"chat"}, {"model":"second"}]);
+        assert!(settings_retained(&requested, &saved));
+        assert!(!settings_retained(&saved, &requested));
+        assert!(!settings_retained(&requested, &json!([{"model":"first"}])));
+        assert!(!settings_retained(&requested, &json!([{"model":"second"}, {"model":"first"}])));
+        assert!(!settings_retained(&json!([{"model":"first"}]), &saved));
+    }
+
+    #[test]
+    fn config_can_clear_an_mcp_exclusion_list_without_ignoring_unknown_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://example.org/mcp";
+        let update = |tools| ProfileSettings::update_dotted(
+            root.path(), "mcp_server_settings", json!({(url):{"tools":tools}}),
+        );
+        let first = update(json!({"exclude":["write_*"]})).unwrap();
+        assert!(!first.mcp_server_settings[url].tools.allows("write_file"));
+        assert!(update(json!({"excldue":[]})).is_err());
+        assert!(!ProfileSettings::load(root.path()).unwrap().mcp_server_settings[url].tools.allows("write_file"));
+        let cleared = update(json!({"exclude":[]})).unwrap();
+        assert!(cleared.mcp_server_settings[url].tools.allows("write_file"));
+        let denied = update(json!({"include":[]})).unwrap();
+        assert!(!denied.mcp_server_settings[url].tools.allows("write_file"));
+        let reset = update(json!({"include":null})).unwrap();
+        assert!(reset.mcp_server_settings[url].tools.allows("write_file"));
+    }
+
+    #[test]
+    fn top_level_updates_keep_defaults_but_reject_unrecognized_nested_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let update = |value| ProfileSettings::update_dotted(root.path(), "mcp_server_settings", value);
+        let good = json!({"https://example.org/mcp":{"sampling":{"enabled":true}}});
+        let prior = update(good).unwrap();
+        assert!(prior.mcp_server_settings["https://example.org/mcp"].sampling.enabled);
+        for value in [
+            json!({"https://example.org/mcp":{"sampling":{"enabled":false,"typo":null}}}),
+            json!({"https://example.org/mcp":{"wrong":true}}),
+        ] {
+            assert!(update(value).is_err());
+            assert_eq!(ProfileSettings::load(root.path()).unwrap().mcp_server_settings, prior.mcp_server_settings);
+        }
+        let routing = json!({"only":["vendor-a","vendor-b"]});
+        let next = ProfileSettings::update_dotted(root.path(), "provider_routing", routing.clone()).unwrap();
+        assert_eq!(json!(next.provider_routing), routing);
+    }
+
+    #[test]
+    fn dotted_updates_keep_sibling_keys_under_concurrency_and_set_unset_fallbacks() {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path().to_owned();
+        let mut handles = vec![];
+        for worker in 0..8 {
+            let root = root.clone();
+            handles.push(std::thread::spawn(move || {
+                for round in 0..5 {
+                    ProfileSettings::update_dotted(&root, &format!("memory_shared_project_rels.t{worker}_{round}"), json!(round.to_string())).unwrap();
+                }
+            }));
+        }
+        for handle in handles { handle.join().unwrap(); }
+        let saved = ProfileSettings::load(&root).unwrap();
+        assert_eq!(saved.memory_shared_project_rels.len(), 40);
+
+        let fallbacks = json!([{"provider": "chat", "model": "fixture-model"}]);
+        ProfileSettings::update_dotted(&root, "fallback_providers", fallbacks.clone()).unwrap();
+        assert_eq!(json!(ProfileSettings::load(&root).unwrap().fallback_providers), fallbacks);
+        let delegation = json!([{"provider": "chat", "model": "fixture-model-2"}]);
+        ProfileSettings::update_dotted(&root, "delegation_fallback_providers", delegation.clone()).unwrap();
+        assert_eq!(json!(ProfileSettings::load(&root).unwrap().delegation_fallback_providers), delegation);
+        assert!(ProfileSettings::update_dotted(&root, "nope", json!(1)).is_err());
+        assert!(ProfileSettings::update_dotted(&root, "settings_version", json!(9)).is_err());
+
+        // Clearing a saved skip-serialized leaf succeeds and saves; clearing
+        // an unknown leaf under the same parent still errors.
+        ProfileSettings::update_dotted(&root, "delegation", json!({"routes":{"backup":{"provider":"chat","model":"fixture-model","provider_group":"team"}}})).unwrap();
+        ProfileSettings::update_dotted(&root, "delegation.routes.backup.provider_group", serde_json::Value::Null).unwrap();
+        assert_eq!(ProfileSettings::load(&root).unwrap().delegation.routes["backup"].provider_group, None);
+        assert!(ProfileSettings::update_dotted(&root, "delegation.routes.backup.typo", serde_json::Value::Null).is_err());
+
+        // Changing memory_provider advances its revision exactly once per
+        // actual change; rewriting the same value does not.
+        let before = ProfileSettings::load(&root).unwrap().memory_provider_revision;
+        ProfileSettings::update_dotted(&root, "memory_provider", json!("off")).unwrap();
+        assert_eq!(ProfileSettings::load(&root).unwrap().memory_provider_revision, before + 1);
+        ProfileSettings::update_dotted(&root, "memory_provider", json!("off")).unwrap();
+        assert_eq!(ProfileSettings::load(&root).unwrap().memory_provider_revision, before + 1);
+
+        // A nested object leaf must round-trip exactly; a partial object
+        // whose serialization fills defaults is not a silent success.
+        assert!(ProfileSettings::update_dotted(&root, "delegation.roles.backup", json!({"max_depth": 2})).is_err());
     }
 
     #[test]
@@ -1038,5 +1240,44 @@ mod tool_result_preview_tests {
         assert!(text.lines().all(|line| line.chars().count() <= 40), "every retained line obeys the character limit");
         assert!(text.lines().count() <= settings.tool_output_lines, "the line limit holds");
         assert!(text.contains("omitted"), "the elision is marked");
+    }
+}
+
+#[cfg(test)]
+mod mcp_tool_filter_tests {
+    use super::*;
+
+    #[test]
+    fn patterns_match_whole_names() {
+        for (pattern, name, matches) in [
+            ("delete_*", "delete_file", true),
+            ("delete_*", "undelete_file", false),
+            ("*_file", "read_file", true),
+            ("read_?ile", "read_file", true),
+            ("read", "read_file", false),
+            ("*", "anything", true),
+            ("a*b*c", "aXbYc", true),
+            ("a*b*c", "aXbY", false),
+            ("*ab", "aaab", true),
+            ("*ab", "aaa", false),
+            ("read_?ile", "read_ile", false),
+            ("read_*", "read_", true),
+        ] {
+            let filter = McpToolFilter { include: Some(vec![pattern.into()]), exclude: vec![] };
+            assert_eq!(filter.allows(name), matches, "{pattern} {name}");
+        }
+    }
+
+    #[test]
+    fn an_empty_or_oversized_filter_is_refused() {
+        let filter = |include: Option<Vec<&str>>, exclude: Vec<&str>| McpToolFilter {
+            include: include.map(|names| names.into_iter().map(str::to_owned).collect()),
+            exclude: exclude.into_iter().map(str::to_owned).collect(),
+        };
+        assert!(filter(None, vec![" "]).validate().is_err());
+        assert!(filter(None, vec!["x"; 257]).validate().is_err());
+        assert!(filter(Some(vec![]), vec!["write_*"]).validate().is_ok());
+        assert!(!filter(Some(vec![]), vec![]).allows("read_file"));
+        assert!(filter(None, vec![]).allows("read_file"));
     }
 }

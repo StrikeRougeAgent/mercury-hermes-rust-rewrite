@@ -1479,10 +1479,11 @@ impl Session {
             result
         };
         let page = skill_page::bound_tool(&call.name, result, &self.settings);
-        let result = match skill_read {
+        let mut result = match skill_read {
             Some(read) => record_delivered_skill_page(&self.profile_root, read, page)?,
             None => page,
         };
+        if approved && let Some(hints) = self.tools.project_hints(&call.arguments) { result.push_str(&hints); }
         self.history.turns[index].entries.push(Entry::Tool { id: call.id, name: call.name, approved, result, content });
         self.publish(events, defer_history)
     }

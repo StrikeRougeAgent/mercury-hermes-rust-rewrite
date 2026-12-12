@@ -59,6 +59,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "session.history"
         | "session.info"
         | "session.status"
+        | "session.export"
         | "session.events.since"
         | "session.context_breakdown"
         | "session.usage"
@@ -130,6 +131,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "rollback.restore" => on(Session, &["restore_snapshot"]),
         "model.options" => on(Profile, &["view_model_options"]),
         "llm.oneshot" => on(Profile, &["invoke_model"]),
+        "config.get" => on(Profile, &["read_configuration"]),
+        "config.set" => on(Profile, &["set_configuration"]),
         "config.show" => on(Profile, &["read_configuration"]),
         "provider.get" | "provider.set" => on(ProviderAdministration, &[]),
         "provider.usage" => on(Profile, &["view_model_options"]),
@@ -167,7 +170,8 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         | "skill.review.approve"
         | "skill.review.get"
         | "skill.review.list"
-        | "skill.review.reject" => on(UnscopedProfile, &[]),
+        | "skill.review.reject"
+        | "skill.rollback" => on(UnscopedProfile, &[]),
         "insights.get" => on(Profile, &["view_gateway_diagnostics"]),
         "setup.status" => on(Profile, &["view_setup"]),
         "setup.runtime_check" => on(Profile, &["check_runtime"]),
@@ -175,7 +179,7 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "commands.catalog" | "command.resolve" | "command.complete" => {
             on(Profile, &["discover_commands"])
         }
-        "tools.list" | "toolsets.list" => on(Profile, &["discover_tools"]),
+        "tools.list" | "tools.show" | "toolsets.list" => on(Profile, &["discover_tools"]),
         "plugins.list" => on(Profile, &["discover_plugins"]),
         "mcp.servers.list" => on(Profile, &["discover_mcp_servers"]),
         "memory.providers" => on(Profile, &["discover_memory_providers"]),
@@ -277,6 +281,9 @@ mod tests {
             classify("cron.manage", &json!({"action":false})),
             Err(ClassificationError::UnknownAction)
         );
+        let export = classify("session.export", &json!({"session_id":"session-1"})).unwrap();
+        assert_eq!(export.target, Target::Session);
+        assert_eq!(export.actions, &["view_session"]);
         assert_eq!(
             classify("unknown.operation", &json!({})),
             Err(ClassificationError::UnknownMethod)

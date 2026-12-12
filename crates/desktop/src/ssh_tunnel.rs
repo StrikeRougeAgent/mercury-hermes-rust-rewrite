@@ -31,6 +31,18 @@ impl Drop for Guard {
     }
 }
 
+/// Match the stock CLI's normalized profile IDs, including its explicit default alias.
+pub(super) fn profile_flag(profile: &str) -> Result<String, String> {
+    let name = profile.trim().to_ascii_lowercase();
+    if name.is_empty() { return Ok(String::new()); }
+    if name != "default" && (!hermes_library::profiles::valid_name(&name)
+        || matches!(name.as_str(), "hermes" | "test" | "tmp" | "root" | "sudo"))
+    {
+        return Err(format!("“{name}” is not a profile name. Use up to 64 letters, digits, - or _, starting with a letter or digit. Avoid reserved names."));
+    }
+    Ok(format!("-p {} ", quoted(&name)))
+}
+
 /// `value` as one POSIX shell word: an apostrophe in a path is kept, not dropped.
 pub(super) fn quoted(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -92,6 +104,13 @@ pub(super) fn ready_port(log: &str) -> Option<u16> {
     regex.captures_iter(log).last().and_then(|c| c[1].parse().ok()).filter(|p| *p > 0)
 }
 
+/// The detached launch on the far side. Split out so the profile flag and its
+/// quoting can be tested without an sshd.
+fn serve_command(hermes: &str, profile: &str, dir: &str, nonce: &str) -> String {
+    format!("cd \"$HOME\" || exit 1; nohup env HERMES_DESKTOP=1 {hermes} {profile}serve --isolated --host 127.0.0.1 --port 0 \
+        --ssh-session-token-file \"{dir}/{nonce}.token\" --ssh-owner-nonce {nonce} </dev/null >> \"{dir}/{nonce}.log\" 2>&1 & echo $! > \"{dir}/{nonce}.pid\"; cat \"{dir}/{nonce}.pid\"")
+}
+
 /// Start the remote serve and the local forward. Blocking: run off the UI thread.
 pub(super) fn connect(root: &Path, ssh: Ssh) -> Result<Tunnel, String> {
     let oid = ownership_id(root);
@@ -100,6 +119,9 @@ pub(super) fn connect(root: &Path, ssh: Ssh) -> Result<Tunnel, String> {
     let dir = format!("$HOME/.hermes/desktop-ssh/{oid}");
     let hermes = if ssh.hermes_path.trim().is_empty() { "\"$(command -v hermes || echo $HOME/.local/bin/hermes)\"".to_owned() }
         else { quoted(ssh.hermes_path.trim()) };
+    // A named profile runs that profile's own server on the far side, the way
+    // `hermes -p <name> serve` does locally. The default profile passes no flag.
+    let profile = profile_flag(&ssh.profile)?;
     // From the first remote write on, giving up removes what was left there, even if the launch
     // or its PID reply fails.
     let guard = Guard { remote_pid: Mutex::new(None), files: format!("{dir}/{nonce}"), ssh: ssh.clone(), forward: Mutex::new(None) };
@@ -108,8 +130,7 @@ pub(super) fn connect(root: &Path, ssh: Ssh) -> Result<Tunnel, String> {
     // 2. The serve, detached, logging its ready line.
     // `cd` stands alone: in `cd && nohup … &` a subshell would hold the session open until the serve
     // exits, and `$!` would be that subshell.
-    let spawn = format!("cd \"$HOME\" || exit 1; nohup env HERMES_DESKTOP=1 {hermes} serve --isolated --host 127.0.0.1 --port 0 \
-        --ssh-session-token-file \"{dir}/{nonce}.token\" --ssh-owner-nonce {nonce} </dev/null >> \"{dir}/{nonce}.log\" 2>&1 & echo $! > \"{dir}/{nonce}.pid\"; cat \"{dir}/{nonce}.pid\"");
+    let spawn = serve_command(&hermes, &profile, &dir, &nonce);
     let remote_pid = run(&ssh, &spawn, None)?.trim().to_owned();
     if remote_pid.is_empty() || !remote_pid.bytes().all(|b| b.is_ascii_digit()) { return Err("The remote Hermes did not start.".into()); }
     // From here on, giving up also stops what was started.
@@ -232,6 +253,25 @@ mod tests {
         assert!(Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(at("other")).status().unwrap().success());
         let refused = connect(dir.path(), Ssh { key: at("other").display().to_string(), ..ssh }).unwrap_err();
         assert!(refused.contains("refused this key"), "{refused}");
+    }
+
+    #[test]
+    fn the_launch_names_a_profile_only_when_one_is_chosen() {
+        assert!(serve_command("hermes", "", "$D", &hex(16)).contains("hermes serve --isolated"));
+        assert!(serve_command("hermes", "-p 'work' ", "$D", &hex(16)).contains("hermes -p 'work' serve --isolated"));
+        for name in ["work", "work-2", "a_b", "2team", "default"] {
+            assert_eq!(profile_flag(name).unwrap(), format!("-p '{name}' "));
+        }
+        assert!(profile_flag(&"a".repeat(64)).is_ok());
+        assert!(profile_flag(&"a".repeat(65)).is_err());
+        assert_eq!(profile_flag("").unwrap(), "");
+        assert_eq!(profile_flag("  ").unwrap(), "");
+        assert_eq!(profile_flag(" WoRK ").unwrap(), "-p 'work' ");
+        for name in ["-rf", "_work", "work/other", "a b", "..", ".", "team.eu", "hermes", "Test", "tmp", "root", "sudo"] {
+            assert!(profile_flag(name).is_err(), "{name}");
+        }
+        let hostile = format!("-p {} ", quoted("work; echo hi"));
+        assert!(serve_command("hermes", &hostile, "$D", &hex(16)).contains("-p 'work; echo hi' serve"), "a shell metacharacter stays inside the quoted argument");
     }
 
     #[test]
