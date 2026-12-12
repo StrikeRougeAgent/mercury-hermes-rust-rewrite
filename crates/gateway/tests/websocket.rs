@@ -1148,11 +1148,16 @@ async fn conversation_move_round_trip_reopens_and_continues_capture() {
     let moved = gateway.private_request("catalog.session.move",json!({"session_id":id,"project_id":project.id})).await;
     assert_eq!(moved["session"]["project_id"],project.id);
     let source = || {
-        std::fs::read_dir(store.join("native-capture-sources-v1")).unwrap().filter_map(|entry|{
-            let bytes = std::fs::read(entry.ok()?.path()).ok()?;
+        std::fs::read_dir(store.join("native-capture-sources-v1")).unwrap().find_map(|entry| {
+            let path = entry.ok()?.path();
+            // A .terminal deletion marker has the same session_id as the JSON source record.
+            if path.extension()? != "json" {
+                return None;
+            }
+            let bytes = std::fs::read(path).ok()?;
             let value:Value = serde_json::from_slice(&bytes).ok()?;
             (value["session_id"]==id).then_some(value)
-        }).next().expect("missing copied-source index")
+        }).expect("missing copied-source index")
     };
     let before = saved_json(&dir);
     let origin = &before["authority"]["receipts"][0]["capture"]["binding"]["rel_id"];
