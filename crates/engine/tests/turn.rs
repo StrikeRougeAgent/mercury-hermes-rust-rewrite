@@ -1566,3 +1566,145 @@ async fn conversations_pin_the_instructions_of_their_own_worktree() {
     ask(&root.path().join("chat-2"), &worktrees[0], &profile, &config).await;
     assert!(system(3).contains("Edited main instructions."), "a new conversation reads the edit");
 }
+
+#[tokio::test]
+async fn an_advertised_web_tool_runs_on_its_route_and_cites_its_results() {
+    async fn search() -> Json<Value> {
+        Json(json!({"results":[{"title":"Mercury docs","url":"https://example.com/mercury","content":"native rewrite"}]}))
+    }
+    async fn model(State(requests): State<Requests>, Json(body): Json<Value>) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
+        requests.lock().unwrap().push(body.clone());
+        let offers = |name: &str| body["tools"].as_array().unwrap().iter().any(|spec| spec["function"]["name"] == name);
+        let last = body["messages"].as_array().unwrap().last().cloned().unwrap();
+        let (delta, finish) = if last["role"] == "tool" {
+            let result = last["content"].as_str().unwrap_or_default();
+            assert!(result.contains("https://example.com/mercury"), "{result}");
+            (json!({"content":"Mercury is a native rewrite."}), "stop")
+        } else {
+            assert!(offers("web_search"), "an available route is advertised");
+            let call = json!({"index":0,"id":"search-1","type":"function","function":{"name":"web_search","arguments":"{\"query\":\"mercury\"}"}});
+            (json!({"tool_calls":[call]}), "tool_calls")
+        };
+        let data = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+        Sse::new(stream::iter([Ok(SseEvent::default().data(data.to_string()))]))
+    }
+    let requests = Requests::default();
+    let router = Router::new()
+        .route("/search", axum::routing::get(search))
+        .route("/v1/chat/completions", post(model))
+        .with_state(requests.clone());
+    let profile = tempdir().unwrap();
+    let dir = tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    use hermes_engine::settings::ProfileSettings;
+    let settings = json!({"web_search_url": origin, "web_tools": true, "media_tools": false, "approval_mode": "off"});
+    ProfileSettings::update(profile.path(), settings.as_object().unwrap()).unwrap();
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: format!("{origin}/v1"), model: "fixture".into(), api_key: String::new() };
+    let mut session = Session::open_for_profile(dir.path(), None, profile.path()).unwrap();
+    let (events, _received) = async_channel::unbounded();
+    session.turn(config, "research mercury".into(), events, CancellationToken::new()).await.unwrap();
+    let turn = session.history().turns.last().unwrap();
+    assert_eq!(turn.status, Status::Complete);
+    let tool = turn.entries.iter().find_map(|entry| match entry {
+        Entry::Tool { name, result, .. } => Some((name.clone(), result.clone())),
+        _ => None,
+    }).expect("web_search ran");
+    assert_eq!(tool.0, "web_search");
+    assert!(tool.1.contains("https://example.com/mercury"), "{}", tool.1);
+    assert_eq!(requests.lock().unwrap().len(), 2, "one call, then a cited answer");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_disabled_web_route_is_not_advertised_and_answers_unavailable() {
+    async fn model(State(requests): State<Requests>, Json(body): Json<Value>) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
+        requests.lock().unwrap().push(body.clone());
+        let offers = |name: &str| body["tools"].as_array().unwrap().iter().any(|spec| spec["function"]["name"] == name);
+        let last = body["messages"].as_array().unwrap().last().cloned().unwrap();
+        let (delta, finish) = if last["role"] == "tool" {
+            assert!(last["content"].as_str().unwrap().contains("Tool is unavailable for this turn"));
+            (json!({"content":"No web access."}), "stop")
+        } else {
+            assert!(!offers("web_search"), "a disabled route is not advertised");
+            let call = json!({"index":0,"id":"search-1","type":"function","function":{"name":"web_search","arguments":"{\"query\":\"mercury\"}"}});
+            (json!({"tool_calls":[call]}), "tool_calls")
+        };
+        let data = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+        Sse::new(stream::iter([Ok(SseEvent::default().data(data.to_string()))]))
+    }
+    let requests = Requests::default();
+    let router = Router::new().route("/v1/chat/completions", post(model)).with_state(requests.clone());
+    let profile = tempdir().unwrap();
+    let dir = tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let settings = json!({"web_tools": false, "media_tools": false, "approval_mode": "off"});
+    use hermes_engine::settings::ProfileSettings;
+    ProfileSettings::update(profile.path(), settings.as_object().unwrap()).unwrap();
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: format!("{origin}/v1"), model: "fixture".into(), api_key: String::new() };
+    let mut session = Session::open_for_profile(dir.path(), None, profile.path()).unwrap();
+    let (events, _received) = async_channel::unbounded();
+    session.turn(config, "research mercury".into(), events, CancellationToken::new()).await.unwrap();
+    let turn = session.history().turns.last().unwrap();
+    assert_eq!(turn.status, Status::Complete);
+    let result = turn.entries.iter().find_map(|entry| match entry {
+        Entry::Tool { name, result, .. } if name == "web_search" => Some(result.clone()),
+        _ => None,
+    }).expect("the stale call was answered");
+    assert!(result.contains("Tool is unavailable for this turn"), "{result}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_web_tool_in_manual_mode_waits_for_approval_either_way() {
+    async fn search() -> Json<Value> {
+        Json(json!({"results":[{"title":"Mercury docs","url":"https://example.com/mercury","content":"native rewrite"}]}))
+    }
+    async fn model(Json(body): Json<Value>) -> Sse<impl futures_util::Stream<Item = Result<SseEvent, Infallible>>> {
+        let last = body["messages"].as_array().unwrap().last().cloned().unwrap();
+        let (delta, finish) = if last["role"] == "tool" {
+            let result = last["content"].as_str().unwrap_or_default().to_owned();
+            let answer = if result.contains("https://example.com/mercury") { "cited" } else { "denied" };
+            (json!({"content": answer}), "stop")
+        } else {
+            let call = json!({"index":0,"id":"search-1","type":"function","function":{"name":"web_search","arguments":"{\"query\":\"mercury\"}"}});
+            (json!({"tool_calls":[call]}), "tool_calls")
+        };
+        let data = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+        Sse::new(stream::iter([Ok(SseEvent::default().data(data.to_string()))]))
+    }
+    let router = Router::new().route("/search", axum::routing::get(search)).route("/v1/chat/completions", post(model));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let profile = tempdir().unwrap();
+    let dir = tempdir().unwrap();
+    use hermes_engine::settings::ProfileSettings;
+    let settings = json!({"web_search_url": origin, "web_tools": true, "media_tools": false, "approval_mode": "manual"});
+    ProfileSettings::update(profile.path(), settings.as_object().unwrap()).unwrap();
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: format!("{origin}/v1"), model: "fixture".into(), api_key: String::new() };
+    for (answer, expect) in [(true, "https://example.com/mercury"), (false, "denied")] {
+        let mut session = Session::open_for_profile(dir.path(), None, profile.path()).unwrap();
+        let (events, receiver) = async_channel::unbounded();
+        let config = config.clone();
+        let task = tokio::spawn(async move {
+            session.turn(config, "research mercury".into(), events, CancellationToken::new()).await.unwrap();
+            session
+        });
+        while let Ok(event) = receiver.recv().await {
+            if let Event::Approval { answer: reply, .. } = event {
+                reply.send(answer).await.unwrap();
+            }
+        }
+        let session = task.await.unwrap();
+        let result = session.history().turns.last().unwrap().entries.iter().find_map(|entry| match entry {
+            Entry::Tool { name, result, .. } if name == "web_search" => Some(result.clone()),
+            _ => None,
+        }).expect("the approval path answered");
+        assert!(result.contains(expect), "approved={answer}: {result}");
+    }
+    server.abort();
+}

@@ -59,7 +59,7 @@ fn media_type(data: &[u8]) -> Result<&'static str> {
     );
     Ok("text/plain")
 }
-fn tool_type(data: &[u8]) -> Result<&'static str> {
+pub(crate) fn tool_type(data: &[u8]) -> Result<&'static str> {
     if data.starts_with(b"%PDF-") { return Ok("application/pdf"); }
     if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE") { return Ok("audio/wav"); }
     if data.starts_with(b"ID3") || (data.first() == Some(&0xff) && data.get(1).is_some_and(|b| b & 0xe0 == 0xe0 && b & 6 != 0)) {
@@ -178,6 +178,11 @@ impl Attachment {
 
     pub fn data(&self, session: &Path) -> Result<Vec<u8>> {
         self.read_verified(session, media_type)
+    }
+
+    /// The verified bytes of a tool result this turn stored, for delivery to a client.
+    pub fn tool_media(&self, session: &Path) -> Result<Vec<u8>> {
+        self.tool_data(session)
     }
 
     pub(crate) fn tool_data(&self, session: &Path) -> Result<Vec<u8>> {
@@ -361,5 +366,19 @@ mod tests {
         assert!(Attachment::validate_set(&[large.clone(), large, small.clone()]).is_err());
         assert!(Attachment::validate_set(&vec![small.clone(); MAX_ATTACHMENTS]).is_ok());
         assert!(Attachment::validate_set(&vec![small; MAX_ATTACHMENTS + 1]).is_err());
+    }
+
+    #[test]
+    fn a_tool_media_attachment_returns_its_verified_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let png: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, b'I', b'H', b'D', b'R'];
+        let attachment = Attachment::capture_tool_media(dir.path(), "image/png", png).unwrap();
+        assert_eq!(attachment.name, "tool-result.png");
+        assert_eq!(attachment.tool_media(dir.path()).unwrap(), png);
+        // A blob that no longer matches its digest is refused, not returned.
+        let blob = std::fs::read_dir(dir.path().join("attachments")).unwrap()
+            .next().unwrap().unwrap().path();
+        std::fs::write(&blob, b"tampered").unwrap();
+        assert!(attachment.tool_media(dir.path()).is_err());
     }
 }

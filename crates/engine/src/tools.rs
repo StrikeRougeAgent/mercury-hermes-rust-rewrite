@@ -645,7 +645,7 @@ fn check_pagination(offset: usize, limit: usize) -> Result<()> {
     Ok(())
 }
 
-fn relative_path(context: &Context, raw: &str) -> Result<PathBuf> {
+pub(crate) fn relative_path(context: &Context, raw: &str) -> Result<PathBuf> {
     ensure!(
         !raw.is_empty() && raw.len() <= MAX_PATH_BYTES && !raw.chars().any(char::is_control),
         "path must contain 1 to {MAX_PATH_BYTES} printable bytes"
@@ -745,7 +745,7 @@ fn check_regular_file(context: &Context, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_text(context: &Context, path: &Path) -> Result<String> {
+fn read_bytes(context: &Context, path: &Path) -> Result<Vec<u8>> {
     check_regular_file(context, path)?;
     let file = context
         .dir
@@ -762,11 +762,26 @@ fn read_text(context: &Context, path: &Path) -> Result<String> {
         bytes.len() <= MAX_READ_BYTES,
         "File exceeds the 1 MiB read limit"
     );
+    Ok(bytes)
+}
+
+fn read_text(context: &Context, path: &Path) -> Result<String> {
+    let bytes = read_bytes(context, path)?;
     ensure!(
         !bytes.contains(&0),
         "Binary files are not supported; file contains a NUL byte"
     );
     String::from_utf8(bytes).context("File is not UTF-8 text")
+}
+
+/// The bytes of one regular workspace file, for a tool that sends media rather
+/// than text. Resolves the same workspace path a file tool accepts and keeps the
+/// same confinement and read bound as [`read_text`].
+pub(crate) fn read_attachment(context: &Context, raw: &str) -> Result<Vec<u8>> {
+    let path = relative_path(context, raw)?;
+    let bytes = read_bytes(context, &path)?;
+    ensure!(!bytes.is_empty(), "File is empty");
+    Ok(bytes)
 }
 
 #[derive(Debug)]

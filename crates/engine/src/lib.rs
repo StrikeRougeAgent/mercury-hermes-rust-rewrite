@@ -78,6 +78,9 @@ pub mod subagents;
 pub mod usage;
 pub mod prompt_cache;
 pub mod petgen;
+pub mod media_tools;
+mod skill_dispatch;
+use skill_dispatch::{merge_skills, record_delivered_skill_page, record_skill_read, skill_use};
 
 pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_may_have_turns, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
 pub mod cliproxyapi;
@@ -744,6 +747,9 @@ impl Session {
                 record_skill_read(&self.profile_root, &mut document)?;
                 Ok::<_, anyhow::Error>(text)
             }).transpose()?;
+        // The selected route, captured before any fallback: a web or media tool keeps this
+        // endpoint, wire, model and account even when the chat reply moves to another route.
+        let media_route = media_tools::Route::of(&provider);
         let channel_instructions = channel_policy.and_then(|policy| policy.prompt.as_deref())
             .into_iter().chain(selected_skill.as_deref()).collect::<Vec<_>>().join("\n\n");
         let runtime = allow_tools.then(|| self.plugin_runtime.get_or_insert_with(|| {
@@ -836,6 +842,9 @@ impl Session {
             if self.processes.is_some() && self.settings.terminal_tools {
                 prompt_snapshot::add_tools(&mut live, "processes", processes::specs());
             }
+            // A web or media tool is advertised only for a route that can run now:
+            // its capability and entitlement are published by `media_tools::reports`.
+            prompt_snapshot::add_tools(&mut live, "media", media_tools::advertised(&self.settings, &media_route));
             #[cfg(feature = "warlock")]
             if let Some(turn) = &warlock {
                 prompt_snapshot::add_tools(&mut live, "native-warlock", turn.tool_specs());
@@ -1305,6 +1314,7 @@ impl Session {
                                 && native_memory::MemoryTool::from_name(&call.name).is_some_and(|tool| native_tools.contains(&tool)),
                             #[cfg(feature = "warlock")]
                             Some("native-warlock") => warlock.as_ref().is_some_and(|turn| turn.allowed(&current)),
+                            Some("media") => media_tools::available(&call.name, &current, &media_route),
                             Some("stock" | "delegate" | "processes") => true,
                             _ => external.is_some_and(|server| server.current(&self.profile_root, &current)),
                         }
@@ -1439,8 +1449,9 @@ impl Session {
                         session_id,
                         skill_read: &mut skill_read,
                     };
-                    let (approved, output) = handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.settings, &self.profile_root, contract).await?;
-                    if approved && tool_media::has_media(&output) && mcp.iter().any(|server| server.contains(&call.name)) {
+                    let (approved, output) = handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.settings, &self.profile_root, &media_route, contract).await?;
+                    if approved && tool_media::has_media(&output)
+                        && (media_tools::Capability::of(&call.name).is_some() || mcp.iter().any(|server| server.contains(&call.name))) {
                         media_result = Some(output);
                         (approved, String::new())
                     } else {
@@ -1574,7 +1585,7 @@ fn redact_system(system: &mut String, redact: bool, provider: &Config) {
     }
 }
 
-async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, context: &tools::Context, processes: Option<&mut processes::Registry>, memory: Option<&mut memory::MemoryStore>, mcp: &mut [mcp::Mcp], settings: &settings::ProfileSettings, profile: &Path, contract: ToolContract<'_>) -> Result<(bool, Value)> {
+async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, context: &tools::Context, processes: Option<&mut processes::Registry>, memory: Option<&mut memory::MemoryStore>, mcp: &mut [mcp::Mcp], settings: &settings::ProfileSettings, profile: &Path, media_route: &media_tools::Route, contract: ToolContract<'_>) -> Result<(bool, Value)> {
     if !tool_enabled_now(profile, &call.name) { return Ok((false, unavailable_tool())); }
     let args: Value = match serde_json::from_str(&call.arguments) {
         Ok(Value::Object(map)) => Value::Object(map),
@@ -1651,6 +1662,22 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
     } else {
         None
     };
+    // A built-in name never takes a call that belongs to an external server.
+    if external.is_none() && media_tools::Capability::of(&call.name).is_some() {
+        if settings.needs_approval(&call.name, false, false) {
+            let approved = request_approval(call.clone(), events, settings.approval_timeout).await?;
+            if !approved {
+                return Ok((false, denial_result()));
+            }
+        }
+        let _effect = hosted_effects::enter()?;
+        let transport = media_tools::Http;
+        let request = media_tools::Request { settings, route: media_route, context };
+        let value = media_tools::invoke(&call.name, &args, &request, &transport)
+            .await
+            .unwrap_or_else(|error| json!({"error":format!("{error:#}")}));
+        return Ok((true, value));
+    }
     let mutates = if external.is_none() {
         match tools::validate(&call.name, &args, context) {
             Ok(approval) => approval.mutates_workspace,
@@ -1712,83 +1739,6 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
     Ok((true, value))
 }
 
-/// Combine bounded workspace discovery, the existing catalog, and profile-owned
-/// managed skills at the one service boundary used by every engine caller.
-fn merge_skills(profile: &Path, name: &str, args: &Value, local: Result<Value>) -> Result<Value> {
-    if name == "skill_view" && args["name"].as_str().is_some_and(|id| id.starts_with("managed:")) {
-        return managed_skill_tool::read(profile, args);
-    }
-    let value = match skill_catalog::merge(profile, name, args, local) {
-        // Models often name an approved skill without its `managed:` prefix.
-        Err(error) if name == "skill_view" && error.is::<tools::WorkspaceSkillNotFound>() => {
-            return managed_skill_tool::read_by_name(profile, args).unwrap_or(Err(error));
-        }
-        value => value?,
-    };
-    let mut value = managed_skill_tool::merge(profile, name, args, value)?;
-    if name == "skills_list" && let Some(rows) = value["skills"].as_array_mut() {
-        let limit = managed_skills::description_limit(profile);
-        for row in rows {
-            if let Some(description) = row["description"].as_str() {
-                row["description"] = managed_skills::clip_description(description, limit).into();
-            }
-        }
-    }
-    Ok(value)
-}
-
-/// Record the original native read once the fitted, transformed page carries content.
-fn record_delivered_skill_page(
-    profile: &Path,
-    read: managed_skills::SkillUse,
-    page: String,
-) -> Result<String> {
-    let delivered = serde_json::from_str::<Value>(&page).is_ok_and(|value| {
-        value.get("error").is_none()
-            && value["lines_returned"].as_u64().map_or_else(
-                || value["content"].as_str().is_some_and(|content| !content.is_empty()),
-                |lines| lines > 0,
-            )
-    });
-    if delivered {
-        let _effect = hosted_effects::enter()?;
-        if let Err(error) = managed_skills::Store::new(profile).record_use(read) {
-            return Ok(json!({"error":format!("{error:#}")}).to_string());
-        }
-    }
-    Ok(page)
-}
-
-// Usage reflects successful content reads, never task outcomes. Do not expose
-// content if its usage record cannot be committed.
-fn record_skill_read(profile: &Path, value: &mut Value) -> Result<()> {
-    if let Some(read) = skill_use(value) { managed_skills::Store::new(profile).record_use(read)?; }
-    Ok(())
-}
-
-/// Take the revision metadata a skill read carries, and the use it would record if the content
-/// reaches the model. Strip the private fields before returning the public page.
-fn skill_use(value: &mut Value) -> Option<managed_skills::SkillUse> {
-    use managed_skills::{SkillSource, SkillUse};
-    let qualified_id = value.as_object_mut().and_then(|v| v.remove("_skill_id"))
-        .and_then(|v| v.as_str().map(str::to_owned));
-    let scope = value.as_object_mut().and_then(|v| v.remove("_skill_scope"))
-        .and_then(|v| v.as_str().map(str::to_owned));
-    let fingerprint = value.as_object_mut().and_then(|v| v.remove("_skill_revision"))
-        .and_then(|v| v.as_str().map(str::to_owned));
-    if value["lines_returned"].as_u64() == Some(0) && value["total_lines"].as_u64().unwrap_or(0) > 0 { return None; }
-    let id = qualified_id.as_deref().or_else(|| value["id"].as_str())?;
-    let name = value["name"].as_str().unwrap_or(id);
-    let (source, revision) = if id.starts_with("managed:") {
-        (SkillSource::Managed, value["revision"].as_u64()?.to_string())
-    } else if id.starts_with("catalog:") {
-        (SkillSource::Installed, fingerprint?)
-    } else {
-        (SkillSource::External, fingerprint?)
-    };
-    let id = if matches!(source, SkillSource::External) { format!("workspace:{}:{id}", scope.unwrap_or_default()) } else if matches!(source, SkillSource::Managed) { id.strip_prefix("managed:").unwrap_or(id).to_owned() } else { id.to_owned() };
-    Some(SkillUse { source, id, name: name.to_owned(), revision })
-}
 
 #[cfg(test)]
 mod skill_usage_tests {

@@ -883,7 +883,45 @@ fn outbound_message(scope: &Ingress, session: &Path, text: &str, tools: bool) ->
             message.text.push_str(line);
         }
     }
+    if tools && scope.capabilities().attachments {
+        tool_media(scope, session, &mut message);
+    }
     message
+}
+
+/// Tool results that produced media (a generated image or a spoken note) reach the
+/// originating channel as attachments of the same turn, next to any `MEDIA:` file.
+fn tool_media(scope: &Ingress, session: &Path, message: &mut Message) {
+    for (name, _, bytes) in turn_tool_media(session, 8usize.saturating_sub(message.attachments.len())) {
+        if let Ok(reference) = scope.store.put_attachment(&scope.connection, name, &bytes) {
+            message.attachments.push(reference);
+        }
+    }
+}
+
+/// The image and audio bytes the last turn's tool results produced, bounded by `limit`.
+fn turn_tool_media(session: &Path, limit: usize) -> Vec<(String, String, Vec<u8>)> {
+    let mut media = Vec::new();
+    if limit == 0 {
+        return media;
+    }
+    let Ok(history) = hermes_engine::read_history(session) else { return media };
+    let Some(turn) = history.turns.last() else { return media };
+    for entry in &turn.entries {
+        let hermes_engine::Entry::Tool { content: Some(content), .. } = entry else { continue };
+        for attachment in content.attachments() {
+            if media.len() >= limit {
+                return media;
+            }
+            if !(attachment.media_type.starts_with("image/") || attachment.media_type.starts_with("audio/")) {
+                continue;
+            }
+            if let Ok(bytes) = attachment.tool_media(session) {
+                media.push((attachment.name.clone(), attachment.media_type.clone(), bytes));
+            }
+        }
+    }
+    media
 }
 
 fn reply_file(scope: &Ingress, workspace: &Path, path: &str) -> Option<AttachmentRef> {
@@ -910,4 +948,48 @@ fn reply_file(scope: &Ingress, workspace: &Path, path: &str) -> Option<Attachmen
         .store
         .put_attachment(&scope.connection, name, &bytes)
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, b'I', b'H', b'D', b'R'];
+
+    fn session_with_tool_media() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let image = Attachment::capture_bytes(dir.path(), "tool-result.png".into(), PNG).unwrap();
+        let notes = Attachment::capture_bytes(dir.path(), "notes.txt".into(), b"plain text").unwrap();
+        let content = serde_json::json!({"blocks": [
+            {"type": "media", "file": image},
+            {"type": "media", "file": notes},
+        ], "is_error": false});
+        let history = serde_json::json!({"version": 1, "turns": [{
+            "prompt": "draw it", "model": "m",
+            "entries": [
+                {"role": "tool", "id": "a", "name": "image_generate", "approved": true,
+                 "result": "Image generated.", "content": content},
+                {"role": "tool", "id": "b", "name": "read_file", "approved": true, "result": "text"},
+            ],
+            "attachments": [],
+            "status": {"state": "complete"},
+        }]});
+        hermes_engine::restore_conversation(dir.path(), history).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_turns_tool_media_is_delivered_and_text_results_are_not() {
+        let dir = session_with_tool_media();
+        let media = turn_tool_media(dir.path(), 8);
+        assert_eq!(media.len(), 1, "only the image result is delivered");
+        assert_eq!(media[0].0, "tool-result.png");
+        assert_eq!(media[0].1, "image/png");
+        assert_eq!(media[0].2, PNG);
+
+        assert!(turn_tool_media(dir.path(), 0).is_empty(), "no room, no attachments");
+        assert_eq!(turn_tool_media(dir.path(), 1).len(), 1);
+        let empty = tempfile::tempdir().unwrap();
+        assert!(turn_tool_media(empty.path(), 8).is_empty(), "a session with no history delivers nothing");
+    }
 }
