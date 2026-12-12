@@ -5,6 +5,7 @@
 //! [`Library::touch_session`] after a turn to refresh its title and activity time.
 mod bots;
 mod branches;
+mod projects;
 pub mod webhooks;
 pub mod profiles;
 pub mod memory_plugin;

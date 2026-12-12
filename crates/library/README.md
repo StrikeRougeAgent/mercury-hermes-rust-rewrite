@@ -99,6 +99,10 @@ copied into the catalog once. Its source file is retained unchanged.
 
 The branch records where it came from. `branch_origin(id)` returns the parent and the number of turns copied, and `branches(id)` lists a conversation's branches, oldest first. Both survive a restart. A branch pins its own system instructions when its first new turn starts, so it reads the project instructions of its own workspace.
 
+## Move a conversation
+
+`Library::move_session(id, project)` moves a stored conversation into another project, or out of every project with `None`. Only the catalog's project reference changes: the conversation directory, transcript, attachments, title, creation and activity times and branch lineage stay as they were, so a moved chat keeps its own files and its place in the sidebar. `workspace_for_session(id)` answers the destination project's folder afterwards, so a closed chat runs in that workspace and reads its project instruction files when it is opened again. A bot chat belongs to its roster and is refused, as is a destination the catalog does not have.
+
 ## Roster transcripts
 
 Creating a named profile reports an occupied name when another profile owns the destination. A storage failure such as denied write access includes the operating system error.
@@ -231,7 +235,7 @@ kept and nothing is duplicated. Credentials remain in `pending`.
 - Legacy unmarked compression forks and advanced upstream display/checkpoint
   reconstruction can differ from upstream's full presentation layer. The raw
   archive preserves the selected lineage for inspection.
-- Project removal and project moves remain follow-up work.
+- Project removal remains follow-up work.
 
 ## Run the tests
 
