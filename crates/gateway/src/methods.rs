@@ -1196,6 +1196,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_prompt_refresh_aborts_the_move_and_a_retry_repairs_it() {
+        use rusqlite::Connection;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (site, docs) = (dir.path().join("site"), dir.path().join("docs"));
+        fs::create_dir(&site).unwrap();
+        fs::create_dir(&docs).unwrap();
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let root = dir.path().join("profile");
+        let gateway = Gateway::start(GatewayConfig::new(&root, config)).await.unwrap();
+        let shared = gateway.shared.clone();
+        let local = peer(true);
+        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+
+        let site_id = call("projects.create", json!({"primary_path":site,"name":"Site"})).await.unwrap()["project"]["id"].as_str().unwrap().to_owned();
+        let docs_id = call("projects.create", json!({"primary_path":docs,"name":"Docs"})).await.unwrap()["project"]["id"].as_str().unwrap().to_owned();
+        let id = call("session.create", json!({"title":"Plan","project_id":site_id})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+        call("session.close", json!({"session_id":id})).await.unwrap();
+        let session_dir = shared.library.session_dir(&id).unwrap();
+        let db_path = root.join("mercury.db");
+        let conversation = format!("sessions/{id}");
+
+        // Pin a snapshot that names the source workspace's instructions. A move must clear it.
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(r#"
+                CREATE TABLE IF NOT EXISTS conversation_prompt_snapshots (
+                    conversation TEXT NOT NULL, scope TEXT NOT NULL, body TEXT NOT NULL,
+                    PRIMARY KEY (conversation, scope))
+            "#).unwrap();
+            db.execute(
+                "INSERT INTO conversation_prompt_snapshots (conversation, scope, body)
+                 VALUES (?1, ?2, ?3) ON CONFLICT (conversation, scope) DO UPDATE SET body = excluded.body",
+                rusqlite::params![conversation, "native", serde_json::to_string(&json!({"system":"source workspace instructions","tools":[]})).unwrap()],
+            ).unwrap();
+        }
+        let snapshot_rows = || -> i64 {
+            Connection::open(&db_path).unwrap().query_row(
+                "SELECT count(*) FROM conversation_prompt_snapshots WHERE conversation = ?1",
+                [&conversation], |row| row.get(0),
+            ).unwrap()
+        };
+        assert_eq!(snapshot_rows(), 1, "the source snapshot must be pinned before the move");
+        let before_cwd = Settings::read(&session_dir).unwrap().cwd;
+
+        // Fail only the snapshot clear: the trigger aborts its DELETE while catalog and settings
+        // writes would still succeed. The old unwrap_or(false) called that a successful move.
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch(r#"
+                CREATE TRIGGER reject_snapshot_clear BEFORE DELETE ON conversation_prompt_snapshots
+                BEGIN SELECT RAISE(ABORT, 'fixture rejected the prompt snapshot write'); END;
+            "#).unwrap();
+        }
+        let failed = call("catalog.session.move", json!({"session_id":id,"project_id":docs_id})).await.unwrap_err();
+        assert_eq!(failed.code, -32603, "{failed:?}");
+        assert_eq!(shared.library.session(&id).unwrap().project_id.as_deref(), Some(site_id.as_str()), "a failed refresh must not publish the destination");
+        assert_eq!(Settings::read(&session_dir).unwrap().cwd, before_cwd, "settings must not change on a failed refresh");
+        assert_eq!(snapshot_rows(), 1, "the stale source snapshot must survive for the retry");
+
+        // Drop the fixture and retry: the move clears the snapshot and lands in the destination.
+        {
+            let db = Connection::open(&db_path).unwrap();
+            db.execute_batch("DROP TRIGGER reject_snapshot_clear;").unwrap();
+        }
+        let moved = call("catalog.session.move", json!({"session_id":id,"project_id":docs_id})).await.unwrap();
+        assert_eq!(moved["moved"], json!(true));
+        assert_eq!(moved["context_refreshed"], json!(true));
+        assert_eq!(moved["session"]["project_id"], json!(docs_id));
+        assert_eq!(snapshot_rows(), 0, "the retry repaired the stale source snapshot");
+        assert_ne!(Settings::read(&session_dir).unwrap().cwd, before_cwd);
+
+        drop(shared);
+        gateway.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn cron_manage_keeps_the_limit_and_zone_it_is_given_and_never_guesses_a_name() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };

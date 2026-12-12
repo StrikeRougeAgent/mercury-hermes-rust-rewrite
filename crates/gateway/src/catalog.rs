@@ -182,15 +182,18 @@ impl Shared {
                         })?;
                         let mut saved = Settings::read(&summary.directory).map_err(RpcError::internal)?;
                         moved_settings(&mut saved, workspace, binding, &summary.directory)?;
+                        // The pinned prompt still names the old workspace's instruction files, so
+                        // clear it under the writer lock before the catalog publishes the destination.
+                        // A failed write must abort the move: reporting success with the old snapshot
+                        // leaves the source workspace's instructions live in the destination, and a
+                        // retry stops at the same-project check without ever repairing it.
+                        let refreshed = writer.clear_prompt_snapshots().map_err(RpcError::internal)?;
                         let moved = owner.library.move_session(&id, destination.as_deref()).map_err(RpcError::internal)?;
                         if let Err(error) = saved.save(&summary.directory) {
                             // The destination settings never landed, so the chat goes back where it was.
                             let _ = owner.library.move_session(&id, from.as_deref());
                             return Err(RpcError::internal(error));
                         }
-                        // The pinned prompt still names the old workspace's instruction files; the
-                        // next turn reads the destination's.
-                        let refreshed = writer.clear_prompt_snapshots().unwrap_or(false);
                         Ok((moved, refreshed))
                     })
                 }).await.map_err(RpcError::internal)??;
