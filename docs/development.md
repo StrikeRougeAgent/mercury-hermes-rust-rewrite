@@ -12,7 +12,9 @@ The [contributor guide](../CONTRIBUTING.md) starts with a local library test. Us
 
 ## What CI runs
 
-[PR triage](../.github/workflows/pr-triage.yml) updates one comment with the current commit, change size and review prompts. It reads GitHub metadata using [the default branch's script](../scripts/pr_triage.py). Opening, reopening, editing the draft state or pushing to a PR starts no builds.
+[PR triage](../.github/workflows/pr-triage.yml) updates one comment with the current commit, change size and review prompts. It reads GitHub metadata using [the default branch's script](../scripts/pr_triage.py). Opening, reopening, editing the draft state or pushing to a PR starts no builds. A fork that runs the
+workflow set for its own harness may name one advisory to `cargo audit --ignore` while the shared run has
+not adopted it; the shared workflow itself never ignores an advisory.
 
 After reviewing the current diff, apply the **run-ci** label in GitHub or run `gh pr edit NUMBER --add-label run-ci`. This requests Build, Standards and Security together on the PR merge revision, including for forks. A fork may also need GitHub's **Approve and run workflows** action. Triage removes the label so it can be applied again. A new push always needs another review and request. If the label is still present, remove and reapply it. Resolve merge conflicts before requesting CI.
 
