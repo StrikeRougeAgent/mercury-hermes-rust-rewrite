@@ -6,6 +6,7 @@ mod external_routine;
 mod groups;
 mod images;
 mod profile;
+mod prompt_history;
 mod request_answer;
 mod resume_queue;
 mod session_undo;
@@ -619,6 +620,8 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     assert!(call("profiles.list", json!({})).await.unwrap()["profiles"].as_array().unwrap().iter().any(|p| p["name"] == "work"));
     assert_eq!(call("config.get", json!({"key":"approval_mode"})).await.unwrap()["value"], "smart");
     assert_eq!(call("config.set", json!({"key":"approval_mode","value":"smart"})).await.unwrap()["value"], "smart");
+    assert_eq!(call("prompt.history.add", json!({"text":"shape prompt"})).await.unwrap(), json!({"ok":true}));
+    assert_eq!(call("prompt.history.list", json!({})).await.unwrap()["entries"][0], "shape prompt");
 
     // Spawn-tree snapshots: list answers {} in the loop below, but save and
     // load need their arguments exercised here.
@@ -824,6 +827,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "inbox.read", "skill.rollback", "terminal.resize", "i18n.catalog",
         "request.answer", "command.dispatch",
         "image.attach", "image.attach_bytes", "image.detach",
+        "prompt.history.add",
     ];
     for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
         && !exercised_with_arguments.contains(name))

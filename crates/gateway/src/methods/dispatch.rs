@@ -1078,6 +1078,8 @@ impl Shared {
                 }
             }
             "prompt.btw" => self.prompt_btw(params, peer).await,
+            "prompt.history.add" => self.prompt_history_add(params, peer).await,
+            "prompt.history.list" => self.prompt_history_list(params, peer).await,
             "cron.manage" => self.manage_cron(params).await,
             "inbox.list" => self.inbox_list(params).await,
             "inbox.read" => self.inbox_read(params).await,

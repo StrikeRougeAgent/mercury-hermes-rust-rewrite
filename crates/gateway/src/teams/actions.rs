@@ -100,7 +100,9 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         // Cross-session by bare request id, with no session to scope it to:
         // owner-only, like the other unscoped profile effects. A member who
         // missed a prompt frame answers through the session-scoped verbs.
-        "request.answer" => on(UnscopedProfile, &[]),
+        | "request.answer"
+        | "prompt.history.add"
+        | "prompt.history.list" => on(UnscopedProfile, &[]),
         "prompt.resume_parked" | "prompt.resume_queue" => on(Session, &["resume_parked_turn"]),
         "session.title" => on(Session, &["rename_session"]),
         "session.cwd.set" => on(Session, &["set_session_cwd"]),

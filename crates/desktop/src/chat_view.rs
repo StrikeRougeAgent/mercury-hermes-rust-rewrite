@@ -972,6 +972,32 @@ impl Mercury {
         self.chat.thinking.entry((index, entry)).or_default().push_str(delta);
     }
 
+    /// Read this route's shared prompt history once. Suggestions are optional: a gateway that
+    /// does not support the method, or a route that is not the owner, answers an error that
+    /// leaves the composer working without suggestions.
+    pub(super) fn load_prompt_history(&mut self) -> Task<Message> {
+        if !self.profile_settings.saved.prompt_history_suggestions {
+            return Task::none();
+        }
+        let Some(connection) = self.chat.connection.clone() else { return Task::none() };
+        let key = format!(
+            "{}|{}",
+            connection.route.view_key().unwrap_or_default(),
+            self.current.as_ref().map(|current| current.id.as_str()).unwrap_or_default()
+        );
+        if !self.prompt_history.wants(&key) {
+            return Task::none();
+        }
+        self.prompt_history.begin(key.clone());
+        Task::perform(
+            async move {
+                let result = connection.request("prompt.history.list", json!({})).await;
+                (key, result)
+            },
+            |(key, result)| Message::PromptHistoryLoaded(key, result),
+        )
+    }
+
     pub fn gateway_update(&mut self, update: remote::Update) -> Task<Message> {
         use remote::Update;
         let mut followup = Task::none();
@@ -1292,7 +1318,9 @@ impl Mercury {
                 }
                 let reply = if was_running && !self.running { self.read_finished_reply() } else { Task::none() };
                 let scroll = if self.follow_stream { self.schedule_chat_scroll_restore() } else { Task::none() };
-                followup = Task::batch([plugin, super::slash::refresh(self), reply, scroll]);
+                let slash = super::slash::refresh(self);
+                let prompt_history = self.load_prompt_history();
+                followup = Task::batch([plugin, slash, reply, scroll, prompt_history]);
                 self.approvals = snapshot["prompts"]
                     .as_array()
                     .map(|v| v.iter().collect::<Vec<_>>())
@@ -1393,9 +1421,11 @@ impl Mercury {
                 }
             }
             Update::Offline(e) => {
+                self.prompt_history.clear();
                 if matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
                     if self.chat.ready { let _ = self.save_draft(); }
                     self.bots.clear_remote();
+                    self.prompt_history.clear();
                     self.history = History::default(); self.rebuild_markdown(); self.chat.thinking.clear();
                     self.approvals.clear(); self.subagents.clear(); self.sessions.clear();
                     self.chat.pending_queue.clear(); self.chat.pending_plugin=None; self.chat.quick_prompt=None;
@@ -1472,6 +1502,19 @@ impl Mercury {
                         self.tabs.committed(&current.id);
                     }
                     self.save_tabs();
+                    // Only a prompt the gateway accepted is history: a failed or unsent draft
+                    // never is. The local copy leads the file read that follows.
+                    if let Some(text) = pending.params["text"].as_str().filter(|text| !text.trim().is_empty()) {
+                        self.prompt_history.remember(text);
+                        if let Some(connection) = self.chat.connection.clone() {
+                            let text = text.to_owned();
+                            followup = Task::perform(
+                                async move { connection.request("prompt.history.add", json!({"text": text})).await },
+                                Message::PromptHistoryRemembered,
+                            );
+                        }
+                    }
+                    self.prompt_history.refresh(&self.composer.text(), self.profile_settings.saved.prompt_history_suggestions);
                 }
             }
         }

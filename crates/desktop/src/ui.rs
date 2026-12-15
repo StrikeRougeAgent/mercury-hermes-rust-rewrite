@@ -670,6 +670,18 @@ impl Mercury {
         !self.composer.text().trim().is_empty() || !self.draft_files.files.is_empty()
     }
 
+    /// Whether a suggestion may be accepted into the draft: the caret is collapsed at the very
+    /// end, so appending the suffix cannot land in the middle of what was typed.
+    pub(super) fn composer_at_end(&self) -> bool {
+        let cursor = self.composer.cursor();
+        if cursor.selection.is_some() {
+            return false;
+        }
+        let last = self.composer.line_count().saturating_sub(1);
+        cursor.position.line == last
+            && self.composer.line(last).is_some_and(|line| cursor.position.column >= line.text.len())
+    }
+
     /// Estimate retained context, including expanded references and attachments, after compaction.
     pub(super) fn context_parts(&self) -> [(&'static str, u64); 4] {
         let (mut yours, mut replies, mut tools) = (0usize, 0usize, 0usize);
@@ -1065,6 +1077,7 @@ impl Mercury {
         let p = palette(self.dark);
         let bindings = self.shortcuts.bindings();
         let slash_open = !slash::items(self).is_empty();
+        let suggestion = self.prompt_history.suffix().is_some() && !self.composer_menu;
         let capturing_shortcut = self.shortcuts.is_capturing();
         let lines = self.composer.line_count().clamp(1, 7) as f32;
         let height = (lines * appearance::chat_size(18.0) + 8.0).clamp(26.0, appearance::chat_size(150.0));
@@ -1080,6 +1093,13 @@ impl Mercury {
                         keyboard::Key::Named(Named::ArrowDown) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Down))),
                         keyboard::Key::Named(Named::Tab | Named::Enter) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Accept))),
                         keyboard::Key::Named(Named::Escape) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Dismiss))),
+                        _ => {}
+                    }
+                }
+                if suggestion && !press.modifiers.command() && !press.modifiers.shift() && !press.modifiers.alt() {
+                    match press.key {
+                        keyboard::Key::Named(Named::Tab) => return Some(text_editor::Binding::Custom(Message::PromptHistoryAccept)),
+                        keyboard::Key::Named(Named::Escape) => return Some(text_editor::Binding::Custom(Message::PromptHistoryDismiss)),
                         _ => {}
                     }
                 }
@@ -1168,6 +1188,12 @@ impl Mercury {
             let branch = self.git.branch_label().unwrap_or(self.chat_project().map(|p| p.name.as_str()).unwrap_or(tr("No workspace")));
             dock = dock.push(button(row![icon("git-branch", 12, hex(0x1f8a65)), text(branch).size(11).color(p.muted)].spacing(5).align_y(Alignment::Center))
                 .on_press(Message::Navigate(Screen::Git)).padding([2, 6]).style(quiet_button));
+        }
+        if let Some(suffix) = self.prompt_history.suffix() {
+            let first = suffix.lines().next().unwrap_or_default();
+            dock = dock.push(row![icon("sparkle", 11, p.muted), text(short(first, 120)).size(12).color(p.muted), Space::new().width(Fill),
+                button(text(tr("Tab")).size(11)).on_press(Message::PromptHistoryAccept).padding([2, 6]).style(quiet_button),
+                icon_button("close", tr("Dismiss"), Message::PromptHistoryDismiss, p)].spacing(6).align_y(Alignment::Center));
         }
         if let Some(popup) = slash::popup(self) { dock = dock.push(popup); }
         if self.composer_menu {

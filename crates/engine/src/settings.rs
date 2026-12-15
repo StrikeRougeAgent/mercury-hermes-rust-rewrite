@@ -145,6 +145,8 @@ pub struct ProfileSettings {
     pub plugin_auto_update: bool,
     /// `auto`, `5m` or `1h`: how long prompt cache marks ask the provider to keep the prefix.
     pub prompt_cache_ttl: String,
+    /// Complete the composer from prompts the owner sent before on any surface.
+    pub prompt_history_suggestions: bool,
     /// Which defaults the saved file was written with. Not a user setting.
     pub settings_version: u32,
 }
@@ -231,7 +233,7 @@ impl Default for ProfileSettings {
         user_char_limit:crate::memory::DEFAULT_USER_CHAR_LIMIT, approval_timeout:300, approval_mode:"smart".into(), max_turns:DEFAULT_MAX_TURNS, settings_version:SETTINGS_VERSION,
         file_read_max_chars:100_000,tool_output_bytes:50000,tool_output_lines:2000,tool_output_line_length:2000,
         delegation: crate::subagents::DelegationSettings::default(),
-        auto_archive:false,auto_archive_days:3,keep_awake:false,plugin_auto_update:true, prompt_cache_ttl:"auto".into() }}
+        auto_archive:false,auto_archive_days:3,keep_awake:false,plugin_auto_update:true, prompt_cache_ttl:"auto".into(), prompt_history_suggestions:true }}
 }
 // A typed setting may add defaults. No requested field may disappear,
 // including fields inside map entries or lists of objects.

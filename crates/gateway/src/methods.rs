@@ -3,6 +3,8 @@
 use super::*;
 use mercury_engine::{bot_desktop, cron, free_tier::{self, FreeTier}, plugins, settings::ProfileSettings, skill_catalog, tools};
 
+mod prompt_history;
+
 pub(super) const METHODS: &[&str] = &[
     "agents.list",
     "bot_delivery.list",
@@ -67,6 +69,8 @@ pub(super) const METHODS: &[&str] = &[
     "projects.set_active",
     "projects.update",
     "prompt.btw",
+    "prompt.history.add",
+    "prompt.history.list",
     "reload.env",
     "reload.mcp",
     "rollback.diff",
@@ -128,6 +132,8 @@ const PRIVATE: &[&str] = &[
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
     "worker.adopt", "worker.persist", "worker.register",
+    // Spans every chat in the profile, so it never leaves the owner's client.
+    "prompt.history.add", "prompt.history.list",
 ];
 
 /// Settings keys a member peer may read, mirroring the `config.show` member filter.

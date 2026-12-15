@@ -27,7 +27,7 @@ The [HTTP Runs API](crates/gateway/src/http_runs.rs) accepts submissions, approv
 The default gateway combines the [gateway](crates/gateway/src/lib.rs), [profile](crates/gateway/src/methods.rs), [Teams](crates/gateway/src/teams.rs), [roster](crates/gateway/src/roster_sessions.rs) and [governed memory](crates/gateway/src/governed_memory.rs) tables. This includes the Reliquary method `plugins.memory.source_read`. The four-table comparison at `e2fef0cd09` counted 209 distinct names before adding that conditional registration.
 
 <!-- gateway-inventory:begin -->
-Mercury declares **227** static methods in the default build. **143** match names in the pinned contract and **84** fall outside its two lists.
+Mercury declares **229** static methods in the default build. **143** match names in the pinned contract and **86** fall outside its two lists.
 
 | Stock list | Unique names | In Mercury's static tables | Absent |
 | --- | ---: | ---: | ---: |

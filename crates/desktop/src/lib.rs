@@ -71,6 +71,7 @@ mod machine_versions;
 mod remote;
 mod stream_pacing;
 mod reply_pause;
+mod prompt_history;
 mod settings_hold;
 mod chat_view;
 mod tool_summary;
@@ -486,6 +487,7 @@ enum Message {
     SessionMenu(String), TogglePin(String), ArchiveSession(String, bool),
     MessageMenu(u64, usize, usize), Resend(u64, usize), ToggleToolRun(u64, usize, usize, bool), TogglePinnedSection, ToggleAgentChats(String), ToggleFolder(String),
     ComposerMenu, ComposerCut, ComposerCopy, ComposerPaste, ComposerSelectAll, PasteIntoComposer(u64, Option<String>),
+    PromptHistoryLoaded(String, Result<serde_json::Value, String>), PromptHistoryRemembered(Result<serde_json::Value, String>), PromptHistoryAccept, PromptHistoryDismiss,
     CatalogPinned(u64, String, bool, Result<serde_json::Value, String>),
     /// Reordering pinned chats by dragging (reorderable-list.tsx).
     PinDrag(PinDrag),
@@ -541,6 +543,7 @@ impl fmt::Debug for Message {
             Self::SessionMenu(_) => "SessionMenu", Self::TogglePin(_) => "TogglePin", Self::ArchiveSession(..) => "ArchiveSession",
             Self::MessageMenu(..) => "MessageMenu", Self::Resend(..) => "Resend", Self::ToggleToolRun(..) => "ToggleToolRun", Self::TogglePinnedSection => "TogglePinnedSection", Self::ToggleAgentChats(_) => "ToggleAgentChats", Self::ToggleFolder(_) => "ToggleFolder",
             Self::ComposerMenu => "ComposerMenu", Self::ComposerCut => "ComposerCut", Self::ComposerCopy => "ComposerCopy", Self::ComposerPaste => "ComposerPaste", Self::ComposerSelectAll => "ComposerSelectAll", Self::PasteIntoComposer(..) => "PasteIntoComposer",
+            Self::PromptHistoryLoaded(..) => "PromptHistoryLoaded", Self::PromptHistoryRemembered(_) => "PromptHistoryRemembered", Self::PromptHistoryAccept => "PromptHistoryAccept", Self::PromptHistoryDismiss => "PromptHistoryDismiss",
             Self::CatalogPinned(..) => "CatalogPinned", Self::PinDrag(_) => "PinDrag", Self::FreeTier(action) => return write!(f, "{action:?}"), Self::PinMoved(..) => "PinMoved", Self::CatalogSessionChanged(..) => "CatalogSessionChanged", Self::RenameFor(_) => "RenameFor", Self::ToggleSessionFilter => "ToggleSessionFilter", Self::ToggleAgentsMenu => "ToggleAgentsMenu", Self::PickAgent(_) => "PickAgent", Self::ToggleThinking(..) => "ToggleThinking", Self::PasteImageCheck(..) => "PasteImageCheck", Self::PastedImage(..) => "PastedImage", Self::ArchiveFilter(_) => "ArchiveFilter", Self::SessionOrder(_) => "SessionOrder",
             Self::CommandSearch(_) => "CommandSearch", Self::CommandSource(_) => "CommandSource", Self::CommandRefresh => "CommandRefresh", Self::CommandOpenSession(_) => "CommandOpenSession",
             Self::Statusbar(_) => "Statusbar",
@@ -578,6 +581,7 @@ struct Mercury {
     workspace_rename: Option<(String, String)>,
     archive_results: Option<(ArchiveScope, Vec<(String, String)>)>,
     banner: Option<Banner>, approvals: Vec<Approval>, chat: chat_view::View, tls_prompt: Option<tls_prompt::Prompt>,
+    prompt_history: prompt_history::State,
     run_id: u64, running: bool, stopping: bool, follow_stream: bool, chat_scroll: Option<widget::scrollable::AbsoluteOffset>, chat_anchor: Option<chat_scroll::Anchor>, pending_scroll_restore: bool, scroll_restore_epoch: u64, rename: Option<String>, browsing: bool,
     portal_login: Option<portal::DeviceLogin>, portal_cancel: Option<CancellationToken>, portal_starting: bool, portal_id: u64,
     files: files::Files, git: git::GitPanel, imports: imports::ImportPanel, terminal: terminal::TerminalPane, artifacts: artifacts::Artifacts,
@@ -640,7 +644,7 @@ impl Mercury {
             config: Preferences::load(), screen: Screen::Chat, search: String::new(), workspace_path: String::new(),
             workspace_rename: None,
             archive_results: None,
-            banner: None, approvals: vec![], chat: chat_view::View::default(), tls_prompt: None, run_id: 0, running: false, stopping: false,
+            banner: None, approvals: vec![], chat: chat_view::View::default(), tls_prompt: None, prompt_history: prompt_history::State::default(), run_id: 0, running: false, stopping: false,
             follow_stream: true, chat_scroll: None, chat_anchor: None, pending_scroll_restore: false, scroll_restore_epoch: 0, rename: None, browsing: false, portal_login: None, portal_cancel: None, portal_starting: false, portal_id: 0,
             files: files::Files::new(), git: git::GitPanel::new(PathBuf::new()), imports: imports::ImportPanel::default(), terminal: terminal::TerminalPane::new(), artifacts: artifacts::Artifacts::default(),
             dark: false, sidebar_open: true, flipped: false, right_pane: None, layout_menu: false, attach_menu: false,
@@ -1407,12 +1411,37 @@ impl Mercury {
                 let was_slash = self.composer.text().trim_start().starts_with('/');
                 let changed = action.is_edit(); self.composer.perform(action);
                 if changed {
+                    let draft = self.composer.text();
+                    self.prompt_history.refresh(&draft, self.profile_settings.saved.prompt_history_suggestions);
+                    if !self.composer_at_end() { self.prompt_history.hide(); }
                     self.slash.index = 0;
                     let entered_slash = !was_slash && self.composer.text().trim_start().starts_with('/');
                     self.draft_revision=self.draft_revision.wrapping_add(1);
                     if !self.draft_save_pending { self.draft_save_pending=true; return Task::batch([self.draft_timer(), if entered_slash { slash::refresh(self) } else { Task::none() }]); }
                     if entered_slash { return slash::refresh(self); }
                 }
+            }
+            Message::PromptHistoryLoaded(key, result) => {
+                let draft = self.composer.text();
+                self.prompt_history.loaded(key, result, &draft, self.profile_settings.saved.prompt_history_suggestions);
+                if !self.composer_at_end() { self.prompt_history.hide(); }
+            }
+            // Best effort: the suggestion already came from what was sent, and a gateway that
+            // cannot store it must not turn a successful send into an error.
+            Message::PromptHistoryRemembered(_) => {}
+            Message::PromptHistoryAccept => {
+                if !self.composer_at_end() { return Task::none(); }
+                let draft = self.composer.text();
+                let enabled = self.profile_settings.saved.prompt_history_suggestions;
+                if let Some(suffix) = self.prompt_history.accept(&draft, enabled) {
+                    // Accepting goes through the ordinary edit path: it edits the draft only,
+                    // refreshes the suggestion and saves the draft; it never sends.
+                    return self.update_inner(Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(std::sync::Arc::new(suffix)))));
+                }
+            }
+            Message::PromptHistoryDismiss => {
+                let draft = self.composer.text();
+                self.prompt_history.dismiss(&draft);
             }
             Message::IntroSize(size) => self.intro_width=size.width,
             Message::ToggleBackdrop => {
@@ -2359,7 +2388,17 @@ impl Mercury {
                 if let Err(e) = shell_art::choose(&root, shell_art::Choice { classic: Some(classic), ..Default::default() }) { self.error(crate::tr_format!("Could not save the layout: {e}", "无法保存布局：{e}", "無法儲存版面配置：{e}")); }
                 self.artwork = shell_art::shell_artwork(&root, &shell_art::load_choices(&root));
             }
-            Message::ProfileSetting(action)=>return profiles::with_owner(self, |app| profile_settings::update(app,action)),
+            Message::ProfileSetting(action)=>{
+                let task = profiles::with_owner(self, |app| profile_settings::update(app,action));
+                let enabled = self.profile_settings.saved.prompt_history_suggestions;
+                if enabled {
+                    self.prompt_history.refresh(&self.composer.text(), true);
+                    let history = self.load_prompt_history();
+                    return Task::batch([task, history]);
+                }
+                self.prompt_history.clear();
+                return task;
+            }
             Message::Checkpoint(action)=>return checkpoint_ui::update(self,action),
             Message::SettingsView(view) if self.hud.on => {
                 // Settings pages belong in the app window, just like other full-page destinations.

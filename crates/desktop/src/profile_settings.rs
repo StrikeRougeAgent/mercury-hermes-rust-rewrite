@@ -18,7 +18,7 @@ enum Kind { Text, Count, Check, Personality, Directory }
 struct Field { page:View, key:&'static str, label:&'static str, description:&'static str, kind:Kind }
 const fn field(page:View,key:&'static str,label:&'static str,description:&'static str,kind:Kind)->Field{Field{page,key,label,description,kind}}
 const FIELDS:&[Field]=&[
-    field(View::Chat,"personality","Personality","Default assistant style for new sessions.",Kind::Personality),
+    field(View::Chat,"prompt_history_suggestions","Prompt suggestions","Complete what you type from prompts you sent before, on any surface. A suggestion only edits the draft until you accept it.",Kind::Check),
     field(View::Chat,"timezone","Timezone","Timezone for the agent and local clock. Leave blank for the system default.",Kind::Text),
     field(View::Workspace,"default_directory","Default project folder","Working directory for new chats outside a selected project.",Kind::Directory),
     field(View::Workspace,"file_read_max_chars","File read character limit","Maximum characters returned by one file read.",Kind::Count),
