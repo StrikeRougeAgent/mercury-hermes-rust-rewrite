@@ -59,6 +59,7 @@ mod drain;
 mod host;
 mod shutdown_bound;
 mod readiness;
+mod storage_notice;
 mod status_report;
 pub use status_report::capture_report_environment;
 mod socket_events;
@@ -4153,11 +4154,29 @@ impl Shared {
                     return false;
                 }
                 // A failed commit leaves the on-disk claim uncertain. Fence this
-                // session until the owner reopens and reconciles it.
+                // session until the owner reopens and reconciles it: the reopen
+                // marks the started receipt unknown instead of retrying the turn.
+                let cause = storage_notice::cause(&error);
+                eprintln!("Could not commit turn {}: {error:#}", admission.id);
+                if let Some(receipt) = view.authority.receipts.iter_mut().find(|receipt| receipt.id == admission.id) {
+                    receipt.status = "unknown".into();
+                }
                 view.running = false;
                 view.cancel = None;
+                // The reply already streamed to the client is real output, but it is not
+                // durable. Say so on the terminal frame rather than a bare error, and never
+                // offer a resume that would come back without it.
+                self.emit_scoped_locked(&session, &id, &mut view, "message.complete", json!({
+                    "text": payload["text"].clone(),
+                    "status": "error",
+                    "error": storage_notice::unsaved_warning(cause),
+                    "partial": true,
+                    "saved": false,
+                    "code": cause.code(),
+                    "turn_id": admission.id,
+                }), EventScope::Session);
                 drop(view);
-                self.emit(&session, "error", json!({"message":format!("Could not commit turn: {error:#}")}));
+                self.emit(&session, "session.info", self.info(&session));
                 return false;
             }
             view.history = history.clone();
@@ -4196,7 +4215,18 @@ impl Shared {
         if has_python_capture { self.schedule_python_delivery(&id); }
         match self.library.touch_session(&id) {
             Ok(summary)=>*lock(&session.summary)=summary,
-            Err(error)=>self.emit(&session,"error",json!({"message":format!("Conversation saved, but catalog update failed: {error:#}")})),
+            Err(error)=>{
+                // The conversation above is durable; only the catalog row lagged. Report it as a
+                // warning so a client keeps showing the saved reply, and keep the raw cause in
+                // the operator log instead of the client frame (it can name storage paths).
+                eprintln!("Catalog update failed for {id}: {error:#}");
+                self.emit(&session,"message.warning",json!({
+                    "message":storage_notice::catalog_warning(),
+                    "code":"catalog_update_failed",
+                    "saved":true,
+                    "session_id":id.as_str(),
+                }));
+            }
         }
         self.emit(&session, "session.info", self.info(&session));
         true

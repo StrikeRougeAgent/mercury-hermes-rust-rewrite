@@ -1,0 +1,259 @@
+//! What a client hears when the durable write behind a streamed reply fails.
+//!
+//! The failure is injected in the profile database, not in the gateway: a trigger rejects exactly
+//! the write under test, so the rest of the turn (and the restart that follows) still works.
+
+use axum::{Json, Router, body::Body, extract::State, http::header, response::Response, routing::post};
+use mercury_engine::Config;
+use mercury_gateway::{
+    GatewayConfig, GatewayHost,
+    client::{ClientMessage, ClientOptions, GatewayClient},
+};
+use mercury_library::Library;
+use serde_json::{Value, json};
+use std::{
+    net::SocketAddr,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
+
+const REPLY: &str = "Fixture reply that streamed before the failed write.";
+
+#[derive(Clone, Default)]
+struct ProviderState {
+    requests: Arc<AtomicUsize>,
+}
+
+struct Provider {
+    base_url: String,
+    state: ProviderState,
+    task: JoinHandle<()>,
+}
+
+impl Provider {
+    async fn start() -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let state = ProviderState::default();
+        let served = state.clone();
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/chat/completions", post(complete))
+                    .with_state(served),
+            )
+            .await
+            .unwrap();
+        });
+        Self { base_url: format!("http://{address}/v1"), state, task }
+    }
+
+    fn requests(&self) -> usize {
+        self.state.requests.load(Ordering::Relaxed)
+    }
+
+    fn config(&self) -> Config {
+        Config { base_url: self.base_url.clone(), model: "storage-fixture".into(), api_key: "fixture-key".into(), ..Default::default() }
+    }
+}
+
+impl Drop for Provider {
+    fn drop(&mut self) { self.task.abort(); }
+}
+
+async fn complete(State(state): State<ProviderState>, Json(_request): Json<Value>) -> Response {
+    state.requests.fetch_add(1, Ordering::Relaxed);
+    let chunk = json!({"choices":[{"index":0,"delta":{"content":REPLY},"finish_reason":"stop"}]});
+    Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .body(Body::from(format!("data: {chunk}\n\ndata: [DONE]\n\n")))
+        .unwrap()
+}
+
+fn config(home: &Path, provider: &Provider) -> GatewayConfig {
+    GatewayConfig::new(home, provider.config())
+}
+
+async fn connect(owner: &mercury_gateway::owner::OwnerConnection) -> GatewayClient {
+    let client = GatewayClient::new(ClientOptions::default());
+    owner.connect(&client).await.unwrap();
+    client
+}
+
+async fn session(client: &GatewayClient, title: &str) -> String {
+    client.request("session.create", json!({"title":title,"source":"gui"})).await.unwrap()["session_id"]
+        .as_str().unwrap().to_owned()
+}
+
+/// Wait for the terminal frame of a turn, recording whether output was visible first.
+async fn wait_terminal(events: &mut tokio::sync::broadcast::Receiver<ClientMessage>) -> (bool, Value) {
+    let mut saw_delta = false;
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let ClientMessage::Event(event) = events.recv().await.unwrap() else { continue };
+            match event["type"].as_str().unwrap_or_default() {
+                "message.delta" => saw_delta = true,
+                "message.complete" => return (saw_delta, event),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the turn never settled")
+}
+
+async fn wait_event(events: &mut tokio::sync::broadcast::Receiver<ClientMessage>, kind: &str) -> Value {
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let ClientMessage::Event(event) = events.recv().await.unwrap() else { continue };
+            if event["type"] == kind { return event; }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {kind}"))
+}
+
+fn database(home: &Path) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(home.join("mercury.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    db
+}
+
+#[tokio::test]
+async fn a_failed_commit_marks_the_streamed_reply_unsaved_and_recovery_fences_it() {
+    let sandbox = TempDir::new().unwrap();
+    let profiles = Library::open(sandbox.path().join("data")).unwrap();
+    let home = profiles.create_profile("alpha").unwrap().path;
+    let provider = Provider::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+    let owner = host.start_profile(config(&home, &provider)).await.unwrap();
+    let client = connect(&owner).await;
+    let sid = session(&client, "unsaved reply fixture").await;
+    let mut events = client.subscribe();
+
+    // Only the row that carries the finished reply is refused; the prompt's own writes pass.
+    let db = database(&home);
+    db.execute_batch(&format!(
+        "CREATE TRIGGER reject_reply_insert BEFORE INSERT ON turns
+         WHEN NEW.conversation = 'sessions/{sid}' AND instr(NEW.body, 'Fixture reply') > 0
+         BEGIN SELECT RAISE(ABORT, 'fixture rejected the reply commit'); END;
+         CREATE TRIGGER reject_reply_update BEFORE UPDATE ON turns
+         WHEN NEW.conversation = 'sessions/{sid}' AND instr(NEW.body, 'Fixture reply') > 0
+         BEGIN SELECT RAISE(ABORT, 'fixture rejected the reply commit'); END;"
+    ))
+    .unwrap();
+
+    client
+        .request("prompt.submit", json!({"session_id":sid,"submission_id":"unsaved-reply","text":"say something"}))
+        .await
+        .unwrap();
+    let (saw_delta, terminal) = wait_terminal(&mut events).await;
+
+    assert!(saw_delta, "the failure was reported without any reply having been visible");
+    let payload = &terminal["payload"];
+    assert_eq!(payload["status"], "error", "{terminal}");
+    assert_eq!(payload["saved"], false, "{terminal}");
+    assert_eq!(payload["code"], "storage_unavailable", "{terminal}");
+    assert_eq!(payload["text"], REPLY, "the readable output rides on the terminal frame");
+    assert!(
+        payload["error"].as_str().unwrap().contains("was not saved"),
+        "the client must be told the reply is not durable: {terminal}"
+    );
+    assert!(terminal.get("admission_id").is_none(), "a terminal frame is session-scoped: {terminal}");
+    let info = wait_event(&mut events, "session.info").await;
+    assert_eq!(info["payload"]["running"], false, "{info}");
+    assert_eq!(info["payload"]["pending"][0]["status"], "unknown", "the fenced receipt is visible to the client: {info}");
+
+    // The reply is not durable, and the receipt the next owner finds is still the started one.
+    let turns: i64 = db
+        .query_row("SELECT count(*) FROM turns WHERE conversation = ?1 AND instr(body, 'Fixture reply') > 0", [format!("sessions/{sid}")], |row| row.get(0))
+        .unwrap();
+    assert_eq!(turns, 0, "the failed commit must not leave the reply on disk");
+    let receipt: String = db
+        .query_row("SELECT body FROM receipts WHERE conversation = ?1", [format!("sessions/{sid}")], |row| row.get(0))
+        .unwrap();
+    assert!(receipt.contains("\"status\":\"started\""), "{receipt}");
+
+    // A restart reconciles the started receipt as unknown instead of replaying the turn.
+    client.close();
+    owner.drain(Duration::from_secs(10)).await.unwrap();
+    db.execute_batch("DROP TRIGGER reject_reply_insert; DROP TRIGGER reject_reply_update;").unwrap();
+    let reopened = host.start_profile(config(&home, &provider)).await.unwrap();
+    let recovered = connect(&reopened).await;
+    recovered.request("session.resume", json!({"session_id":sid})).await.unwrap();
+    let info = recovered.request("session.info", json!({"session_id":sid})).await.unwrap();
+    let pending = info["pending"].as_array().unwrap();
+    assert_eq!(pending.len(), 1, "{info}");
+    assert_eq!(pending[0]["status"], "unknown", "{info}");
+    assert_eq!(provider.requests(), 1, "recovery must not repeat the model call");
+
+    // Durable evidence settles it: the turn is closed as interrupted and the next prompt runs.
+    recovered
+        .request("prompt.resolve_unknown", json!({
+            "session_id": sid,
+            "admission_id": pending[0]["admission_id"],
+            "execution_generation": pending[0]["execution_generation"],
+        }))
+        .await
+        .unwrap();
+    let mut events = recovered.subscribe();
+    recovered
+        .request("prompt.submit", json!({"session_id":sid,"submission_id":"after-recovery","text":"continue"}))
+        .await
+        .unwrap();
+    let (_, terminal) = wait_terminal(&mut events).await;
+    assert_eq!(terminal["payload"]["status"], "complete", "{terminal}");
+    assert_eq!(provider.requests(), 2);
+
+    recovered.close();
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_catalog_update_keeps_the_saved_reply() {
+    let sandbox = TempDir::new().unwrap();
+    let profiles = Library::open(sandbox.path().join("data")).unwrap();
+    let home = profiles.create_profile("alpha").unwrap().path;
+    let provider = Provider::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+    let owner = host.start_profile(config(&home, &provider)).await.unwrap();
+    let client = connect(&owner).await;
+    let sid = session(&client, "catalog fixture").await;
+    let mut events = client.subscribe();
+
+    // The catalog write is refused only once the reply itself is committed.
+    let db = database(&home);
+    db.execute_batch(&format!(
+        "CREATE TRIGGER reject_catalog_after_reply BEFORE UPDATE ON documents
+         WHEN NEW.name = 'catalog'
+          AND EXISTS (SELECT 1 FROM turns WHERE conversation = 'sessions/{sid}' AND instr(body, 'Fixture reply') > 0)
+         BEGIN SELECT RAISE(ABORT, 'fixture rejected the catalog update'); END;"
+    ))
+    .unwrap();
+
+    client
+        .request("prompt.submit", json!({"session_id":sid,"submission_id":"catalog-reply","text":"say something"}))
+        .await
+        .unwrap();
+    let complete = wait_event(&mut events, "message.complete").await;
+    assert_eq!(complete["payload"]["status"], "complete", "{complete}");
+    let warning = wait_event(&mut events, "message.warning").await;
+    assert_eq!(warning["payload"]["saved"], true, "{warning}");
+    assert_eq!(warning["payload"]["code"], "catalog_update_failed", "{warning}");
+    assert_eq!(warning["payload"]["session_id"], sid, "{warning}");
+
+    let turns: i64 = db
+        .query_row("SELECT count(*) FROM turns WHERE conversation = ?1 AND instr(body, 'Fixture reply') > 0", [format!("sessions/{sid}")], |row| row.get(0))
+        .unwrap();
+    assert_eq!(turns, 1, "the reply is durable even though the catalog write failed");
+
+    client.close();
+    host.shutdown().await.unwrap();
+}
