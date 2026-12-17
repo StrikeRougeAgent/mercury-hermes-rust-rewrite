@@ -4300,3 +4300,162 @@ async fn session_transcript_and_stats_match_history_and_refuse_unknown_sessions(
     }
     gateway.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn waiting_prompts_and_a_background_result_run_as_one_ordered_turn() {
+    let provider = Provider::start_observing_requests().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client.ok("session.create", json!({"title":"Batch drain"})).await["session_id"].as_str().unwrap().to_owned();
+    let head = client.ok("prompt.submit", json!({"session_id":sid,"text":"slow"})).await;
+    client.event("message.delta").await;
+    let first = client.ok("prompt.submit", json!({"session_id":sid,"submission_id":"first","text":"first queued","queued":true})).await;
+    let second = client.ok("prompt.submit", json!({"session_id":sid,"submission_id":"second","text":"second queued","queued":true})).await;
+    let note = client.ok("prompt.background", json!({"session_id":sid,"submission_id":"note","text":"background note"})).await;
+    for receipt in [&first, &second, &note] {
+        assert_eq!(receipt["status"], "queued", "{receipt}");
+    }
+    client.ok("session.interrupt", json!({"session_id":sid,"execution_generation":head["execution_generation"]})).await;
+    assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "interrupted");
+    client.ok("prompt.resume_queue", json!({"session_id":sid})).await;
+    let complete = client.event_with_timeout("message.complete", 20).await;
+    assert_eq!(complete["payload"]["status"], "complete", "{complete}");
+    let joined = {
+        let requests = provider.observed_requests.as_ref().unwrap().lock().unwrap();
+        requests.iter()
+            .filter_map(|request| request["messages"].as_array())
+            .flat_map(|messages| messages.iter())
+            .filter(|message| message["role"] == "user")
+            .filter_map(|message| message["content"].as_str())
+            .find(|content| content.contains("first queued"))
+            .expect("the claimed snapshot reached the provider")
+            .to_owned()
+    };
+    let positions = ["first queued", "second queued", "background note"]
+        .map(|part| joined.find(part).unwrap_or_else(|| panic!("{part} missing from {joined}")));
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{joined}");
+    let mut generations = Vec::new();
+    for (label, receipt) in [("first", &first), ("second", &second), ("note", &note)] {
+        let saved = client.ok("prompt.receipt", json!({"session_id":sid,"admission_id":receipt["admission_id"]})).await;
+        assert_eq!(saved["admission_id"], receipt["admission_id"], "{label}");
+        assert_eq!(saved["status"], "terminal", "{label}: {saved}");
+        assert_eq!(saved["outcome"], "complete", "{label}: {saved}");
+        generations.push(saved["execution_generation"].clone());
+    }
+    assert!(generations.windows(2).all(|pair| pair[0] == pair[1]), "one execution: {generations:?}");
+    let resumed = client.ok("session.resume", json!({"session_id":sid})).await;
+    assert!(resumed["pending"].as_array().unwrap().is_empty(), "{resumed}");
+    let turns = resumed["native_history"]["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2, "the snapshot is one turn: {turns:?}");
+    assert!(turns[1]["prompt"].as_str().unwrap().contains("background note"), "{}", turns[1]);
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn input_after_a_claimed_snapshot_waits_for_the_next_claim() {
+    let provider = Provider::start_observing_requests().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client.ok("session.create", json!({"title":"Batch boundary"})).await["session_id"].as_str().unwrap().to_owned();
+    let head = client.ok("prompt.submit", json!({"session_id":sid,"text":"slow"})).await;
+    client.event("message.delta").await;
+    let first = client.ok("prompt.submit", json!({"session_id":sid,"submission_id":"first","text":"read the clock","queued":true})).await;
+    let second = client.ok("prompt.submit", json!({"session_id":sid,"submission_id":"second","text":"second queued","queued":true})).await;
+    client.ok("session.interrupt", json!({"session_id":sid,"execution_generation":head["execution_generation"]})).await;
+    assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "interrupted");
+    client.ok("prompt.resume_queue", json!({"session_id":sid})).await;
+    // The batch holds on its tool approval, so later input arrives after the claim.
+    let approval = client.event_with_timeout("approval.request", 20).await;
+    let late = client.ok("prompt.submit", json!({"session_id":sid,"submission_id":"late","text":"late arrival","queued":true})).await;
+    assert_eq!(late["status"], "queued", "{late}");
+    let running = client.ok("session.resume", json!({"session_id":sid})).await;
+    let pending = running["pending"].as_array().unwrap();
+    let row = |id: &Value| pending.iter().find(|row| row["admission_id"] == *id).cloned().unwrap_or_else(|| panic!("{id} missing from {pending:?}"));
+    assert_eq!(row(&first["admission_id"])["status"], "started");
+    assert_eq!(row(&second["admission_id"])["status"], "started");
+    assert_eq!(row(&late["admission_id"])["status"], "queued", "later input waits for the next claim");
+    client.ok("approval.respond", json!({
+        "session_id": sid,
+        "prompt_id": approval["payload"]["prompt_id"],
+        "execution_generation": approval["execution_generation"],
+        "choice": "once",
+    })).await;
+    assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "complete");
+    assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "complete");
+    {
+        let requests = provider.observed_requests.as_ref().unwrap().lock().unwrap();
+        let prompt = |marker: &str| -> String {
+            requests.iter()
+                .filter_map(|request| request["messages"].as_array())
+                .flat_map(|messages| messages.iter())
+                .filter(|message| message["role"] == "user")
+                .filter_map(|message| message["content"].as_str())
+                .find(|content| content.contains(marker))
+                .unwrap_or_else(|| panic!("{marker} never reached the provider"))
+                .to_owned()
+        };
+        let batch = prompt("read the clock");
+        assert!(batch.contains("second queued"), "{batch}");
+        assert!(!batch.contains("late arrival"), "the snapshot ends before later input: {batch}");
+        let alone = prompt("late arrival");
+        assert!(!alone.contains("second queued"), "{alone}");
+    }
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn resolving_one_unknown_member_resolves_the_whole_execution_after_restart() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let recovery = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client.ok("session.create", json!({"title":"Grouped recovery"})).await["session_id"].as_str().unwrap().to_owned();
+    let head = client.ok("prompt.submit", json!({"session_id":sid,"text":"slow"})).await;
+    client.event("message.delta").await;
+    client.ok("prompt.submit", json!({"session_id":sid,"submission_id":"first","text":"read the clock","queued":true})).await;
+    client.ok("prompt.submit", json!({"session_id":sid,"submission_id":"second","text":"second queued","queued":true})).await;
+    client.ok("session.interrupt", json!({"session_id":sid,"execution_generation":head["execution_generation"]})).await;
+    assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "interrupted");
+    client.ok("prompt.resume_queue", json!({"session_id":sid})).await;
+    client.event_with_timeout("approval.request", 20).await;
+
+    // Copy the durable checkpoint while the grouped execution is still running.
+    let source = root.path().join("sessions").join(&sid);
+    let copied = recovery.path().join("sessions").join(&sid);
+    std::fs::create_dir_all(&copied).unwrap();
+    for file in ["mercury.db", "mercury.db-wal"] {
+        std::fs::copy(root.path().join(file), recovery.path().join(file)).unwrap();
+    }
+    std::fs::copy(source.join("gateway.json"), copied.join("gateway.json")).unwrap();
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+
+    let gateway = provider.gateway(&recovery).await;
+    let mut client = Client::native(&gateway).await;
+    let restored = client.ok("session.resume", json!({"session_id":sid})).await;
+    let pending = restored["pending"].as_array().unwrap().clone();
+    assert_eq!(pending.len(), 2, "{restored}");
+    assert!(pending.iter().all(|row| row["status"] == "unknown"), "{pending:?}");
+    assert_eq!(pending[0]["execution_generation"], pending[1]["execution_generation"]);
+    let requested = &pending[1];
+    let resolved = client.ok("prompt.resolve_unknown", json!({
+        "session_id": sid,
+        "admission_id": requested["admission_id"],
+        "execution_generation": requested["execution_generation"],
+    })).await;
+    assert_eq!(resolved["admission_id"], requested["admission_id"], "{resolved}");
+    for row in &pending {
+        let receipt = client.ok("prompt.receipt", json!({"session_id":sid,"admission_id":row["admission_id"]})).await;
+        assert_eq!(receipt["status"], "terminal", "{receipt}");
+        assert_eq!(receipt["outcome"], "interrupted", "{receipt}");
+    }
+    client.ok("prompt.submit", json!({"session_id":sid,"text":"after resolution"})).await;
+    assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "complete");
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}

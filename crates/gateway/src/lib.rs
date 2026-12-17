@@ -69,7 +69,7 @@ mod socket_dispatch;
 mod turn_control;
 mod client_hello;
 mod worker_executions;
-use authority::{Authority, Receipt};
+use authority::{Authority, Claim, Receipt};
 pub use host::GatewayHost;
 use shutdown_bound::{
     SHUTDOWN_PHASE_TIMEOUT, ShutdownFuture, await_profile_released, await_shutdown_group,
@@ -3779,18 +3779,15 @@ impl Shared {
         admission: &Receipt,
         cause: HostedTurnUncertainty,
     ) {
-        let Some(claim) = peer_routes::active_claim(view, admission) else {
+        if peer_routes::active_claim(view, admission).is_none() {
             return;
-        };
+        }
         let (reason, message) = match cause {
             HostedTurnUncertainty::LeaseExpired => ("room_lease_expired", "The hosted room execution lease ended"),
             HostedTurnUncertainty::EffectUnconfirmed => ("hosted_effect_unconfirmed", "A dispatched tool has an unconfirmed outcome"),
         };
         let mut authority = view.authority.clone();
-        let receipt = &mut authority.receipts[claim];
-        receipt.status = "unknown".into();
-        receipt.turn_index = None;
-        receipt.result = Some(json!({"status":"unknown","reason":reason,"unknown_execution":true}));
+        authority.fence_execution_unknown(&admission.id, &json!({"status":"unknown","reason":reason,"unknown_execution":true}));
         authority.cancel_unavailable_hosted_queue(self.hosted_rooms);
         let failed = authority.persist(&session.writer, None).err();
         // A failed write leaves the started claim on disk. Recovery also marks it unknown.
@@ -3815,9 +3812,11 @@ impl Shared {
         self: Arc<Self>,
         session: Arc<LiveSession>,
         mut config: Config,
-        mut admission: Receipt,
+        claim: Claim,
         cancel: CancellationToken,
     ) -> bool {
+        let Claim { head: mut admission, members } = claim;
+        let member_ids: Vec<String> = members.iter().map(|member| member.id.clone()).collect();
         let governed = self.governed_memory_selected().unwrap_or(true);
         let restricted = admission.member_turn.is_some() || governed;
         let summary = lock(&session.summary).clone();
@@ -3825,9 +3824,9 @@ impl Shared {
         if self.publish_member_turn(admission.member_turn.as_ref(), || ()).is_err() {
             let mut view = lock(&session.view);
             let mut authority = view.authority.clone();
-            if let Some(receipt) = authority.receipts.iter_mut().find(|receipt| receipt.id == admission.id) {
-                receipt.status = "parked".into();
-                receipt.turn_index = None;
+            let members = authority.member_indices(&member_ids);
+            if !members.is_empty() {
+                authority.park_members(&members);
                 if let Some(group) = &admission.group {
                     authority.cancel_group(&group.round);
                 }
@@ -4156,16 +4155,14 @@ impl Shared {
             let open_round = view.open_group_round(admission.group.as_ref().map(|group| group.round.as_str()));
             let mut authority = view.authority.clone();
             view.revision += 1;
+            let settled = authority.member_indices(&member_ids);
             let receipt = &mut authority.receipts[claim];
             if let Some(channel) = &mut receipt.channel {
                 channel.first_tool_feedback = None;
             }
-            receipt.status = "terminal".into();
-            receipt.outcome = Some(status.into());
-            receipt.result = Some(payload.clone());
             receipt.capture = capture;
-            receipt.committed_ns = committed_ns;
             receipt.python_delivery = python_capture;
+            authority.settle_members(&settled, status, &payload, committed_ns);
             if status != "complete" && let Some(group) = &admission.group { authority.cancel_group(&group.round); }
             if let Some(occurrence) = &admission.loop_occurrence
                 && let Some(state) = authority.session_loop.as_mut()
@@ -4208,14 +4205,7 @@ impl Shared {
                 Ok(result) => result,
                 Err(_) => {
                     payload = json!({"text":"","status":"interrupted","error":"Teams access changed","partial":true});
-                    if let Some(receipt) = authority.receipts.iter_mut().find(|receipt| receipt.id == admission.id) {
-                        receipt.outcome = Some("interrupted".into());
-                        receipt.turn_index = None;
-                        receipt.committed_ns = None;
-                        receipt.capture = None;
-                        receipt.python_delivery = None;
-                        receipt.result = Some(payload.clone());
-                    }
+                    authority.interrupt_members(&settled, &payload);
                     if let Some(group) = &admission.group { authority.cancel_group(&group.round); }
                     history = prior.clone();
                     if hosted {
@@ -4239,7 +4229,7 @@ impl Shared {
                 // marks the started receipt unknown instead of retrying the turn.
                 let cause = storage_notice::cause(&error);
                 eprintln!("Could not commit turn {} ({})", admission.id, cause.code());
-                view.authority.receipts[claim].status = "unknown".into();
+                view.authority.mark_members_unknown(&settled);
                 view.current_admission = None;
                 view.correction_receipts.clear();
                 payload = json!({

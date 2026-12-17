@@ -1,5 +1,7 @@
 //! Durable admission and ordered execution for a gateway-owned session.
 use super::*;
+mod batch;
+pub(super) use batch::Claim;
 mod recovery;
 use crate::peer_routes::{
     PeerAdmission, PeerIdentity, PeerRouteGrant, RouteHandoff, SessionRoute,
@@ -542,28 +544,26 @@ impl Authority {
         })
     }
 
-    fn claim(
-        &mut self, turns: usize, authority_epoch: u64, hosted_rooms: bool,
-        allow_loop: impl FnOnce() -> bool,
-    ) -> Option<Receipt> {
+    /// Start the FIFO head and the compatible queued prefix behind it as one execution,
+    /// at one generation, in one durable write. `allow_loop` is answered once, for a
+    /// scheduled head only; a loop wake is never batched with anything else.
+    fn claim(&mut self, turns: usize, authority_epoch: u64, hosted_rooms: bool,
+        drain: bool, allow_loop: impl FnOnce() -> bool) -> Option<Claim> {
         self.route.check_hosted_execution(hosted_rooms).ok()?;
         let allows_scheduled_work = self.allows_background();
-        let head = self
-            .receipts
-            .iter_mut()
-            .find(|item| item.status != "terminal")?;
+        let head_index = self.receipts.iter().position(|item| item.status != "terminal")?;
+        let head = &self.receipts[head_index];
         if head.status != "queued" || !self.route.matches_receipt(head)
             || (head.loop_occurrence.is_some() && (!allows_scheduled_work || !allow_loop()))
         {
             return None;
         }
-        self.generation += 1;
-        head.generation = self.generation;
-        head.owner_epoch = Some(authority_epoch);
-        head.status = "started".into();
-        head.turn_index = Some(turns);
-        if head.admitted_ns == 0 { head.admitted_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0); }
-        Some(head.clone())
+        let plan = if drain {
+            self.drain_plan(head_index)
+        } else {
+            vec![head_index]
+        };
+        Some(self.start_execution(&plan, turns, authority_epoch))
     }
 }
 
@@ -1038,7 +1038,7 @@ impl Shared {
         Ok(())
     }
 
-    pub(super) fn claim_channel(&self, session: &LiveSession, id: &str, permissions: ChannelExecution) -> Result<Option<Receipt>> {
+    pub(super) fn claim_channel(&self, session: &LiveSession, id: &str, permissions: ChannelExecution) -> Result<Option<Claim>> {
         ensure!(lock(&session.settings).channel_route.is_some(), "Expected a channel session");
         self.claim_pending_locked(session, Some((id, permissions)), QueueClaimSource::Connector)
     }
@@ -1082,7 +1082,7 @@ impl Shared {
         Ok(())
     }
 
-    pub(super) fn claim_telegram_turn(&self, session: &LiveSession) -> Result<Option<Receipt>> {
+    pub(super) fn claim_telegram_turn(&self, session: &LiveSession) -> Result<Option<Claim>> {
         ensure!(lock(&session.settings).is_telegram_session(), "Expected a Telegram conversation");
         self.claim_pending_locked(session, None, QueueClaimSource::Connector)
     }
@@ -1438,7 +1438,7 @@ impl Shared {
             let claim = if view.running || channel || telegram {
                 None
             } else {
-                next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms, || {
+                next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms, true, || {
                     if !matches!(origin, AdmissionOrigin::Loop(_)) {
                         catalog = self.catalog_edits.try_lock().ok();
                         if catalog.is_none() {
@@ -1458,12 +1458,15 @@ impl Shared {
             view.authority = next;
             view.revision += 1;
             self.skill_curator.note_activity();
-            if let Some(receipt) = claim {
-                if receipt.id == candidate.id {
-                    candidate = receipt.clone();
-                }
-                Self::begin(&mut view, &receipt, self.shutdown.child_token());
-                self.register_worker(session.clone(), receipt);
+            if let Some(claim) = claim {
+                // The reply names this submission's own receipt, even when the
+                // snapshot started it as a follower of an older head.
+                candidate = view.authority.receipts.iter()
+                    .find(|receipt| receipt.id == candidate.id)
+                    .cloned()
+                    .unwrap_or_else(|| claim.head.clone());
+                Self::begin(&mut view, &claim.head, self.shutdown.child_token());
+                self.register_worker(session.clone(), claim);
                 true
             } else {
                 false
@@ -1502,7 +1505,7 @@ impl Shared {
         Ok(())
     }
 
-    fn claim_next(&self, session: &LiveSession, source: QueueClaimSource) -> Result<Option<Receipt>> {
+    fn claim_next(&self, session: &LiveSession, source: QueueClaimSource) -> Result<Option<Claim>> {
         let connector_owned = {
             let settings = lock(&session.settings);
             settings.channel_route.is_some() || settings.is_telegram_session()
@@ -1536,7 +1539,7 @@ impl Shared {
 
     fn claim_pending_locked(
         &self, session: &LiveSession, channel: Option<(&str, ChannelExecution)>, source: QueueClaimSource,
-    ) -> Result<Option<Receipt>> {
+    ) -> Result<Option<Claim>> {
         let sid = lock(&session.summary).id.clone();
         let mut view = lock(&session.view);
         let report_failure = matches!(source, QueueClaimSource::Worker);
@@ -1564,7 +1567,8 @@ impl Shared {
             head.channel = Some(permissions);
         }
         let mut catalog = None;
-        let Some(claim) = next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms, || {
+        let drain = !matches!(source, QueueClaimSource::Connector);
+        let Some(claim) = next.claim(view.history.turns.len(), self.authority_epoch, self.hosted_rooms, drain, || {
             // Archive takes the opposite lock order. A busy catalog leaves the
             // loop queued for the scheduler to retry.
             catalog = self.catalog_edits.try_lock().ok();
@@ -1578,10 +1582,10 @@ impl Shared {
                 // The claim is not published, so use its identity from the
                 // attempted transaction, not the preceding turn or a later head.
                 let mut payload = json!({
-                    "reason":"queued_claim_failed","admission_id":claim.id,
+                    "reason":"queued_claim_failed","admission_id":claim.head.id,
                     "message":format!("Could not claim queued turn: {error:#}"),
                 });
-                if let Some(group) = &claim.group {
+                if let Some(group) = &claim.head.group {
                     payload["group_round_id"] = json!(group.round);
                 }
                 if report_failure {
@@ -1595,29 +1599,29 @@ impl Shared {
         view.authority = next;
         view.revision += 1;
         self.skill_curator.note_activity();
-        Self::begin(&mut view, &claim, self.shutdown.child_token());
+        Self::begin(&mut view, &claim.head, self.shutdown.child_token());
         Ok(Some(claim))
     }
 
     #[cfg(test)]
-    pub(super) async fn spawn_worker(self: &Arc<Self>, session: Arc<LiveSession>, first: Receipt) {
+    pub(super) async fn spawn_worker(self: &Arc<Self>, session: Arc<LiveSession>, first: Claim) {
         self.register_worker(session, first);
     }
 
-    fn register_worker(self: &Arc<Self>, session: Arc<LiveSession>, first: Receipt) {
+    fn register_worker(self: &Arc<Self>, session: Arc<LiveSession>, first: Claim) {
         let mut tasks = lock(&self.turns);
         tasks.retain(|t| !t.is_finished());
         let owner = self.clone();
         tasks.push(tokio::spawn(async move {
-            let mut admission = first;
+            let mut claim = first;
             loop {
-                let config = if let Some(provider) = admission.channel.as_ref().and_then(|channel| channel.provider.clone()) {
+                let config = if let Some(provider) = claim.head.channel.as_ref().and_then(|channel| channel.provider.clone()) {
                     provider
                 } else {
                     let current = lock(&session.config).clone();
-                    admission.bound_route(owner.library.root(), current)
+                    claim.head.bound_route(owner.library.root(), current)
                         .map(|route| route.config)
-                        .unwrap_or_else(|_| provider_catalog::changed_provider(admission.model.clone()))
+                        .unwrap_or_else(|_| provider_catalog::changed_provider(claim.head.model.clone()))
                 };
                 let cancel = lock(&session.view)
                     .cancel
@@ -1625,7 +1629,7 @@ impl Shared {
                     .expect("claimed turn has cancellation token");
                 let cont = owner
                     .clone()
-                    .run_turn(session.clone(), config, admission, cancel)
+                    .run_turn(session.clone(), config, claim, cancel)
                     .await;
                 // The turn ended: a key rotation deferred while it ran
                 // applies now, ahead of claiming the next receipt.
@@ -1638,7 +1642,7 @@ impl Shared {
                     owner.claim_next(&session, QueueClaimSource::Worker)
                 };
                 match claimed {
-                    Ok(Some(next)) => admission = next,
+                    Ok(Some(next)) => claim = next,
                     Ok(None) | Err(_) => break,
                 }
             }
@@ -1908,13 +1912,13 @@ impl Shared {
                 peer.check_native_route(&view)?;
             }
             let mut next = view.authority.clone();
-            let route = &next.route;
             let receipt = next
                 .receipts
-                .iter_mut()
+                .iter()
                 .find(|r| r.id == id)
+                .cloned()
                 .ok_or_else(|| RpcError::new(4004, "not_found", "No such admission"))?;
-            if !route.matches_receipt(receipt) {
+            if !next.route.matches_receipt(&receipt) {
                 return Err(stale_route(&view));
             }
             if receipt.generation != generation {
@@ -1946,12 +1950,11 @@ impl Shared {
             {
                 turn.status = Status::Interrupted;
             }
-            receipt.status = "terminal".into();
-            receipt.outcome = Some("interrupted".into());
-            receipt.result = Some(
-                json!({"status":"interrupted","unknown_execution":true,"text":"","partial":true}),
-            );
-            let result = receipt.value(&self.profile_id, &sid, self.authority_epoch, true);
+            // Every unknown member of the one execution resolves together; the answer
+            // is the member the client asked about.
+            let result = next.resolve_unknown_execution(&receipt.id)
+                .expect("the requested unknown member resolves")
+                .value(&self.profile_id, &sid, self.authority_epoch, true);
             let round = receipt.group.as_ref().map(|group| group.round.clone());
             let occurrence = receipt.loop_occurrence.clone();
             if let Some(round) = round { next.cancel_group(&round); }
