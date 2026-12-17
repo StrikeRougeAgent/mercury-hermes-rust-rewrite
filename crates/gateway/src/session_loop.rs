@@ -52,6 +52,24 @@ impl LoopSpec {
     }
 }
 
+/// A one-click dismissal carries the control revision it was offered on: the goal must still be the
+/// one that snapshot described, judged under the same lock that applies the change.
+fn recheck_control(
+    authority: &crate::authority::Authority,
+    expected: Option<&str>,
+) -> Result<(), RpcError> {
+    if let Some(expected) = expected
+        && Shared::control_snapshot_of(authority)["revision"].as_str() != Some(expected)
+    {
+        return Err(RpcError::new(
+            4001,
+            "stale_goal",
+            "The goal changed since that snapshot. Refresh and try again",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum LoopCommand {
     Status,
@@ -957,6 +975,9 @@ impl Shared {
         session: Arc<LiveSession>,
         command: LoopCommand,
         request_id: Option<&str>,
+        // The control revision the caller acted on, for `goal.clear`: the goal must still be the
+        // one that snapshot described. Checked under the same lock as the mutation.
+        expected_control: Option<&str>,
     ) -> RpcResult {
         if command == LoopCommand::Status {
             return Ok(loop_reply(
@@ -1025,6 +1046,8 @@ impl Shared {
             }
 
             let mut next = view.authority.clone();
+            // A dismissal offered on an older snapshot must not clear the goal that replaced it.
+            recheck_control(&next, expected_control)?;
             let now_ms = chrono::Utc::now().timestamp_millis();
             // Goal pause/clear retire queued wakeups only when a goal is
             // actually there to act on; over a plain loop they are no-ops.

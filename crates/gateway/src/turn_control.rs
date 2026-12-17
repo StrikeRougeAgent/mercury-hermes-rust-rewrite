@@ -38,6 +38,23 @@ fn clarification_answer(result: &Value) -> Result<String, RpcError> {
     Ok(answer)
 }
 
+/// The control revision a `goal.clear` was offered on, when the caller sent one. Only that action
+/// acts on it, and a revision that is not a non-empty string is refused before it reaches state.
+fn expected_control<'a>(action: &str, params: &'a Value) -> Result<Option<&'a str>, RpcError> {
+    if action != "goal.clear" {
+        return Ok(None);
+    }
+    match params["args"].get("revision") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(revision)) if !revision.trim().is_empty() => Ok(Some(revision.trim())),
+        Some(_) => Err(RpcError::new(
+            4004,
+            "invalid_params",
+            "args.revision must be a non-empty string",
+        )),
+    }
+}
+
 impl Shared {
     pub(super) async fn control_http_run(
         &self,
@@ -140,7 +157,14 @@ impl Shared {
 
     fn session_control_snapshot(session: &LiveSession) -> Value {
         let view = lock(&session.view);
-        let state = view.authority.session_loop.as_ref();
+        Self::control_snapshot_of(&view.authority)
+    }
+
+    /// The control snapshot of one authority record. `session_control_snapshot` reads it through
+    /// the session lock; a mutation that must recheck an expected revision compares against the
+    /// record it is about to change, under the same lock.
+    pub(super) fn control_snapshot_of(authority: &authority::Authority) -> Value {
+        let state = authority.session_loop.as_ref();
         let loop_snapshot = state.and_then(|state| state.control_snapshot());
         let goal_snapshot = state.and_then(|state| state.control_goal_snapshot());
         let updated_at = state
@@ -230,6 +254,9 @@ impl Shared {
                 "This session control requires the native gateway protocol",
             ));
         }
+        // A dismissal carries the control revision it was offered on. Core rechecks it under the
+        // session lock, so a delayed reply or a replacement goal never clears a different one.
+        let expected = expected_control(action, params)?;
         let session = self.attached(params, peer).await?;
         if UNSUPPORTED.contains(&action) {
             return Err(RpcError::unsupported(format!(
@@ -259,7 +286,7 @@ impl Shared {
             _ => LoopCommand::ClearCriteria,
         };
         let result = self
-            .control_session_loop(session.clone(), command, None)
+            .control_session_loop(session.clone(), command, None, expected)
             .await?;
         let control = Self::session_control_snapshot(&session);
         self.emit(

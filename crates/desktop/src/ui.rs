@@ -1169,6 +1169,7 @@ impl Mercury {
             dock = dock.push(button(row![icon("git-branch", 12, hex(0x1f8a65)), text(branch).size(11).color(p.muted)].spacing(5).align_y(Alignment::Center))
                 .on_press(Message::Navigate(Screen::Git)).padding([2, 6]).style(quiet_button));
         }
+        dock = dock.extend(self.goal_row());
         if let Some(popup) = slash::popup(self) { dock = dock.push(popup); }
         if self.composer_menu {
             let has_text = !self.composer.is_empty();
@@ -1182,6 +1183,31 @@ impl Mercury {
         // Keep the editor at a stable tree position as menus, suggestions and queued turns change.
         let dock = column![dock, surface].spacing(6);
         container(dock).padding(Padding { top: 8.0, right: 16.0, bottom: 10.0, left: 16.0 }).width(Fill).into()
+    }
+
+    /// The selected chat's standing goal: its state and progress, and a dismiss affordance only
+    /// while a fresh snapshot says it is idle. The decision is `chat_view::goal`'s; this draws it.
+    fn goal_row(&self) -> Option<Element<'_, Message>> {
+        use crate::chat_view::approval_mode::goal::{self, Status};
+        let now = goal::now_ms();
+        let snapshot = self.chat.goal.current(self.chat.session_id(), self.run_id)?;
+        let goal = snapshot.goal.as_ref()?;
+        let p = palette(self.dark);
+        let color = match goal.status {
+            Status::Active => p.accent,
+            Status::Paused => p.muted,
+            Status::Done => p.muted,
+        };
+        let mut line = row![
+            icon("zap", 12, color),
+            text(short(&goal.title, 60)).size(12).color(p.foreground),
+            text(goal::summary(snapshot, self.running, now).unwrap_or_default()).size(11).color(p.muted),
+            Space::new().width(Fill),
+        ].spacing(6).align_y(Alignment::Center);
+        if self.chat.goal.can_dismiss(self.chat.session_id(), self.run_id, now, self.running) {
+            line = line.push(icon_button("close", crate::tr_format!("Dismiss goal", "关闭目标", "關閉目標"), Message::Goal(goal::Action::Dismiss), p));
+        }
+        Some(line.into())
     }
 
     fn capabilities(&self) -> Element<'_, Message> {

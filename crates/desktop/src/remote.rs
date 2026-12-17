@@ -941,6 +941,7 @@ impl Connection {
                                                 | "subagent.progress"
                                                 | "memory.recall"
                                                 | "session.usage"
+                                                | "session.control.update"
                                         )
                                     {
                                         if out.send(Update::Event(event.clone())).await.is_err() {

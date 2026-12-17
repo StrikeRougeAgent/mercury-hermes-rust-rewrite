@@ -303,7 +303,7 @@ async fn session_control_drives_the_goal_lifecycle_and_it_survives_a_restart() {
     spec.interval_ms = Some(3_600_000);
     let started = gateway
         .shared
-        .control_session_loop(session.clone(), LoopCommand::Start(spec), None)
+        .control_session_loop(session.clone(), LoopCommand::Start(spec), None, None)
         .await
         .unwrap();
     assert!(started["output"].as_str().unwrap().starts_with("Goal running"), "{}", started["output"]);
@@ -391,6 +391,98 @@ async fn session_control_drives_the_goal_lifecycle_and_it_survives_a_restart() {
     let resumed = gateway2.shared.dispatch("session.control", &json!({"session_id":sid,"action":"goal.resume"}), &local2).await.unwrap();
     assert_eq!(resumed["control"]["goal"], Value::Null);
     gateway2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_goal_dismissal_rechecks_the_snapshot_it_was_offered_on() {
+    use crate::session_loop::{LoopCommand, LoopSpec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let sid = call("session.create", json!({"title":"Goal dismiss"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    call("session.resume", json!({"session_id":sid})).await.unwrap();
+    let start = async |objective: &str| {
+        let session = gateway.shared.session(&sid).await.unwrap();
+        let mut spec = LoopSpec::goal(objective.into());
+        spec.later = true;
+        spec.interval_ms = Some(3_600_000);
+        gateway.shared.control_session_loop(session, LoopCommand::Start(spec), None, None).await.unwrap();
+    };
+    start("Ship the fixture").await;
+
+    let offered = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+    let revision = offered["revision"].as_str().unwrap().to_owned();
+    assert!(!revision.is_empty());
+
+    // A revision that is not a non-empty string never reaches the state.
+    for bad in [json!(7), json!(""), json!("   ")] {
+        let refused = call("session.control", json!({"session_id":sid,"action":"goal.clear","args":{"revision":bad}})).await.unwrap_err();
+        assert_eq!(refused.code, 4004, "{bad}");
+    }
+
+    // A snapshot that no longer describes this goal cannot clear it.
+    let stale = call("session.control", json!({"session_id":sid,"action":"goal.clear","args":{"revision":"not-the-goal"}})).await.unwrap_err();
+    assert_eq!(stale.code, 4001);
+    assert_eq!(stale.data["reason"], "stale_goal");
+    assert_eq!(call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"]["goal"]["title"], "Ship the fixture");
+
+    // The goal clears on the revision it was offered on.
+    let cleared = call("session.control", json!({"session_id":sid,"action":"goal.clear","args":{"revision":revision}})).await.unwrap();
+    assert_eq!(cleared["control"]["goal"], Value::Null);
+    assert_eq!(cleared["control"]["loop"], Value::Null);
+
+    // A replacement goal keeps its own revision: the old one clears nothing.
+    start("Ship the replacement").await;
+    let replacement = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+    assert_ne!(replacement["revision"], offered["revision"]);
+    let late = call("session.control", json!({"session_id":sid,"action":"goal.clear","args":{"revision":revision}})).await.unwrap_err();
+    assert_eq!(late.data["reason"], "stale_goal");
+    assert_eq!(call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"]["goal"]["title"], "Ship the replacement");
+    // A plain clear (no revision) still works for the slash command path.
+    let plain = call("session.control", json!({"session_id":sid,"action":"goal.clear"})).await.unwrap();
+    assert_eq!(plain["control"]["goal"], Value::Null);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_continued_goal_cannot_be_dismissed_on_its_old_snapshot() {
+    use crate::session_loop::{LoopCommand, LoopSpec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new(), ..Default::default() };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let local = peer(true);
+    let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await;
+    let sid = call("session.create", json!({"title":"Goal continue"})).await.unwrap()["session_id"].as_str().unwrap().to_owned();
+    call("session.resume", json!({"session_id":sid})).await.unwrap();
+    let session = gateway.shared.session(&sid).await.unwrap();
+    let mut spec = LoopSpec::goal("Ship the fixture".into());
+    spec.later = true;
+    spec.interval_ms = Some(3_600_000);
+    gateway.shared.control_session_loop(session, LoopCommand::Start(spec), None, None).await.unwrap();
+    call("session.control", json!({"session_id":sid,"action":"goal.pause"})).await.unwrap();
+
+    // The desktop offered dismissal on the paused goal.
+    let offered = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+    let revision = offered["revision"].as_str().unwrap().to_owned();
+    assert_eq!(offered["goal"]["status"], "paused");
+
+    // The owner continues it instead: a fresh round keeps the goal and its evidence.
+    let session = gateway.shared.session(&sid).await.unwrap();
+    gateway.shared.control_session_loop(session, LoopCommand::Continue(None), None, None).await.unwrap();
+    let continued = call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"].clone();
+    assert_ne!(continued["revision"], offered["revision"], "continuing changes the snapshot");
+    assert_eq!(continued["goal"]["status"], "active");
+
+    // The old snapshot's dismissal is refused and the continued goal stays.
+    let late = call("session.control", json!({"session_id":sid,"action":"goal.clear","args":{"revision":revision}})).await.unwrap_err();
+    assert_eq!(late.code, 4001);
+    assert_eq!(late.data["reason"], "stale_goal");
+    assert_eq!(call("session.control.read", json!({"session_id":sid})).await.unwrap()["control"]["goal"]["title"], "Ship the fixture");
+    gateway.shutdown().await.unwrap();
 }
 
 #[tokio::test]
