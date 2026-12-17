@@ -66,10 +66,12 @@ mod summary_preparation;
 pub use status_report::capture_report_environment;
 mod socket_events;
 mod socket_dispatch;
+mod reply_hold;
 mod turn_control;
 mod client_hello;
 mod worker_executions;
 use authority::{Authority, Receipt};
+use reply_hold::ReplyHold;
 pub use host::GatewayHost;
 use shutdown_bound::{
     SHUTDOWN_PHASE_TIMEOUT, ShutdownFuture, await_profile_released, await_shutdown_group,
@@ -3153,12 +3155,12 @@ impl Shared {
                 rows.push(json!({"id":summary.id,"session_id":summary.id,"title":summary.title,"archived":summary.archived}));
                 continue;
             }
-            let (history, running) = if let Some(session) = sessions.get(&summary.id) {
+            let (history, running, authority) = if let Some(session) = sessions.get(&summary.id) {
                 let view = lock(&session.view);
-                (view.history.clone(), view.running)
+                (view.history.clone(), view.running, Some(view.authority.clone()))
             } else {
-                match read_history(&summary.directory) {
-                    Ok(history) => (history, false),
+                match read_record(&summary.directory) {
+                    Ok(record) => (record.history, false, record.authority),
                     Err(_) => {
                         eprintln!("Skipped conversation {} with an unreadable transcript", summary.id);
                         continue;
@@ -3174,12 +3176,7 @@ impl Shared {
                 .first()
                 .map(|t| shorten(&t.prompt, 160))
                 .unwrap_or_default();
-            let last_reply = history.turns.last().and_then(|t| {
-                t.entries.iter().rev().find_map(|e| match e {
-                    Entry::Assistant { text, .. } => Some(shorten(text, 160)),
-                    _ => None,
-                })
-            });
+            let last_reply = visible_last_reply(&history, authority.as_ref());
             if filter.compact {
                 rows.push(json!({"current":false,"id":summary.id,"last_active":epoch_time(&summary.updated_at),
                     "message_count":message_count,"model":model,"preview":preview,"session_key":summary.id,
@@ -3918,6 +3915,11 @@ impl Shared {
         };
         let feedback_stop = cancel.child_token();
         let _feedback_lifetime = feedback_stop.clone().drop_guard();
+        let unattended = admission.unattended
+            || admission.channel.as_ref().is_some_and(|policy| !policy.interactive);
+        // A manual routine run is still automation: nobody is chatting with it.
+        let silence_eligible = unattended
+            || admission.input_id.as_deref().is_some_and(|id| id.starts_with("cron:"));
         let mut stream = TurnStream {
             actor: admission.actor.clone().unwrap_or_else(|| EffectActor::producer("recovered")),
             workspace: admission.workspace.clone(),
@@ -3925,7 +3927,9 @@ impl Shared {
                 .and_then(|channel| channel.first_tool_feedback.take())
                 .map(|feedback| (feedback, feedback_stop.clone())),
             approval_context: admission.channel.as_ref().and_then(|channel| channel.approval_context.clone()),
-            unattended: admission.unattended || admission.channel.as_ref().is_some_and(|policy| !policy.interactive),
+            unattended,
+            silence_eligible,
+            hold: ReplyHold::for_turn(silence_eligible),
             id: admission.id.clone(),
             segment: 0,
             offset: 0,
@@ -4060,6 +4064,8 @@ impl Shared {
                 self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
             }
         }
+        // Publish the held answer once, unless it was an intentional silence.
+        self.settle_finish(&session, &mut stream, restricted);
         if restricted {
             let turn = history.turns.get(initial_count).cloned();
             history = prior.clone();
@@ -4085,16 +4091,9 @@ impl Shared {
                 ),
             },
         };
-        let text = history
-            .turns
-            .get(initial_count)
-            .and_then(|turn| {
-                turn.entries.iter().rev().find_map(|entry| match entry {
-                    Entry::Assistant { text, .. } => Some(text.clone()),
-                    _ => None,
-                })
-            })
-            .unwrap_or_default();
+        // A routine's intentional silence stays in the transcript and the receipt, but it is
+        // not a reply a viewer or a replay may receive.
+        let (text, quiet) = settled_reply(&stream, history.turns.get(initial_count), status);
         let verdict = if status == "complete" && let Some(config) = &judge_config {
             tokio::select! {
                 biased;
@@ -4111,6 +4110,7 @@ impl Shared {
         };
         let mut payload =
             json!({"text":text,"status":status,"error":error,"partial":status!="complete"});
+        mark_delivery(&mut payload, quiet, stream.hold.steered());
         if !restricted && let Some(route) = effective_route {
             payload["route"] = json!(route);
         }
@@ -4308,6 +4308,65 @@ impl Shared {
         true
     }
 
+    /// One streamed chunk: the durable transcript takes it at once, the viewer only
+    /// after the silence hold releases it.
+    fn stream_text(&self, session: &LiveSession, stream: &mut TurnStream, text: String) {
+        let id = lock(&session.summary).id.clone();
+        let mut view = lock(&session.view);
+        // A resume at this sequence must include the text that the peer will skip on replay.
+        if let Some(Entry::Assistant { text: partial, .. }) = view.history.turns.last_mut().and_then(|turn| turn.entries.last_mut()) {
+            partial.push_str(&text);
+        }
+        if let Some(text) = stream.hold.chunk(&text) {
+            self.emit_locked(session, &id, &mut view, "message.delta", json!({"text":text,"turn_id":stream.id,"segment":stream.segment,"offset":stream.offset}));
+            stream.offset += text.encode_utf16().count();
+        }
+    }
+
+    /// Publish held text as one unstreamed delta, keeping the segment offset consistent.
+    fn publish_held(&self, session: &LiveSession, stream: &mut TurnStream, text: String) {
+        self.emit(session, "message.delta", json!({"text":text,"turn_id":stream.id,
+            "segment":stream.segment,"offset":stream.offset,"unstreamed":true}));
+        stream.offset += text.encode_utf16().count();
+    }
+
+    /// The turn ended: publish what the hold still owns unless it was silence.
+    fn settle_finish(&self, session: &LiveSession, stream: &mut TurnStream, restricted: bool) {
+        // A restricted turn's reply is never broadcast, and a sent delta cannot be withdrawn.
+        if restricted {
+            return;
+        }
+        if let Some(held) = stream.hold.finish() {
+            self.publish_held(session, stream, held);
+        }
+    }
+
+    /// A steer closed the held reply: publish a real answer once, keep a marker quiet.
+    fn settle_boundary(&self, session: &LiveSession, stream: &mut TurnStream) {
+        if let Some(held) = stream.hold.boundary() {
+            self.publish_held(session, stream, held);
+        }
+    }
+
+    /// A snapshot is the authoritative text of the turn, including replies a non-streaming
+    /// provider never sent as chunks. A tool call ends the reply: publish its narration now
+    /// and keep holding the next one.
+    fn settle_snapshot(&self, session: &LiveSession, stream: &mut TurnStream, turn: Option<&mercury_engine::Turn>) {
+        if !stream.hold.holding() {
+            return;
+        }
+        let Some(last) = turn.and_then(|turn| turn.entries.last()) else { return };
+        match last {
+            Entry::Tool { .. } => {
+                if let Some(held) = stream.hold.before_tool() {
+                    self.publish_held(session, stream, held);
+                }
+            }
+            Entry::Assistant { text, .. } => stream.hold.reconcile(text),
+            Entry::User { .. } => {}
+        }
+    }
+
     fn handle_worker_event(
         self: &Arc<Self>,
         session: &Arc<LiveSession>,
@@ -4361,27 +4420,20 @@ impl Shared {
                 self.emit_locked(session, &id, &mut view, "clarify.request", payload);
             }
             Event::Correction { text } => {
+                self.settle_boundary(session, stream);
                 self.emit(session,"message.correction",json!({"text":text,"turn_id":stream.id,"segment":stream.segment}));
                 stream.segment += 1;
                 stream.offset = 0;
             }
-            Event::Text(text) => {
-                let id = lock(&session.summary).id.clone();
-                let mut view = lock(&session.view);
-                // A resume at this sequence must include the text that the peer will skip on replay.
-                if let Some(Entry::Assistant { text: partial, .. }) = view.history.turns.last_mut().and_then(|turn| turn.entries.last_mut()) {
-                    partial.push_str(&text);
-                }
-                self.emit_locked(session, &id, &mut view, "message.delta", json!({"text":text,"turn_id":stream.id,"segment":stream.segment,"offset":stream.offset}));
-                stream.offset += text.encode_utf16().count();
-            }
+            Event::Text(text) => self.stream_text(session, stream, text),
             Event::Snapshot(history) => {
                 if let Some(turn) = history.turns.last() {
                     for (index, entry) in turn.entries.iter().enumerate() {
                         match entry {
                             Entry::User { .. } => {}
                             Entry::Assistant { text, calls, .. } => {
-                                if !calls.is_empty()
+                                if !stream.hold.holding()
+                                    && !calls.is_empty()
                                     && !text.is_empty()
                                     && stream.sealed.insert(index)
                                 {
@@ -4410,6 +4462,7 @@ impl Shared {
                         }
                     }
                 }
+                self.settle_snapshot(session, stream, history.turns.last());
                 lock(&session.view).history = history;
             }
             Event::Approval { call, answer } => {
@@ -4495,6 +4548,11 @@ enum HostedTurnUncertainty {
 struct TurnStream {
     first_tool_feedback: Option<(messaging::FirstToolFeedback, CancellationToken)>,
     unattended: bool,
+    /// A turn whose reply is not addressed to a human viewer: automation, including a
+    /// routine the user triggered by hand. Interactive chats are never silence-eligible.
+    silence_eligible: bool,
+    /// Withholds a silence-eligible reply until its silence verdict is known.
+    hold: ReplyHold,
     /// Carried from the admission so each approval names the actor that asked.
     actor: EffectActor,
     workspace: Option<String>,
@@ -4618,6 +4676,86 @@ fn transcript_turn_id(sid: &str, turn_index: usize, receipt: Option<&Receipt>) -
     receipt.map(|receipt| receipt.id.clone()).unwrap_or_else(|| format!("{sid}-turn-{turn_index}"))
 }
 
+/// The reply text a viewer may receive and whether the turn was an intentional silence.
+/// Silence is a turn-level verdict: only the final non-empty reply decides it.
+fn settled_reply(stream: &TurnStream, turn: Option<&mercury_engine::Turn>, status: &str) -> (String, bool) {
+    // A human steer turns the rest of the turn into interactive delivery: its reply is
+    // answered to that person even when it is the literal marker they asked for.
+    let quiet = status == "complete"
+        && stream.silence_eligible
+        && !stream.hold.steered()
+        && turn.is_some_and(mercury_engine::cron::quiet_turn);
+    let text = if quiet {
+        String::new()
+    } else {
+        turn.and_then(|turn| {
+            turn.entries.iter().rev().find_map(|entry| match entry {
+                Entry::Assistant { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+        })
+        .unwrap_or_default()
+    };
+    (text, quiet)
+}
+
+/// A silenced completion is not a reply to announce or replay, and a steered one is
+/// interactive delivery recorded in the durable receipt.
+fn mark_delivery(payload: &mut Value, quiet: bool, steered: bool) {
+    if quiet {
+        payload["silenced"] = json!(true);
+    }
+    if steered {
+        payload["interactive"] = json!(true);
+    }
+}
+
+/// Whether a turn is automation: work the gateway started itself, or a routine run.
+fn automation(receipt: Option<&Receipt>) -> bool {
+    receipt.is_some_and(|receipt| receipt.unattended
+        || receipt.input_id.as_deref().is_some_and(|id| id.starts_with("cron:")))
+}
+
+/// A turn is still growing while its admission has no outcome (or the stored turn says so).
+fn turn_running(turn: &mercury_engine::Turn, receipt: Option<&Receipt>) -> bool {
+    matches!(turn.status, Status::Running) || receipt.is_some_and(|receipt| receipt.outcome.is_none())
+}
+
+/// Whether this reply must be withheld from a viewer. In an automation turn a silence
+/// marker is the model's control text, and while the turn runs anything that could still
+/// become one is withheld too.
+fn withheld_reply(text: &str, running: bool) -> bool {
+    if running {
+        mercury_engine::cron::could_be_quiet_reply(text)
+    } else {
+        mercury_engine::cron::is_quiet_reply(text)
+    }
+}
+
+/// The admission of a turn, from the durable authority.
+fn turn_receipt<'a>(authority: Option<&'a Authority>, turn_index: usize) -> Option<&'a Receipt> {
+    authority?.receipts.iter().rev().find(|receipt| receipt.turn_index == Some(turn_index))
+}
+
+/// The last reply a viewer may read. An automation turn's marker is not a reply, but an
+/// ordinary chat that prints the literal marker keeps it.
+fn visible_last_reply(history: &History, authority: Option<&Authority>) -> Option<String> {
+    let index = history.turns.len().checked_sub(1)?;
+    let turn = &history.turns[index];
+    let receipt = turn_receipt(authority, index);
+    // Select the row once, then decide about that exact row: an empty trailing entry must
+    // not hide an earlier marker from the check and then return it as the preview.
+    let position = turn.entries.iter().rposition(
+        |entry| matches!(entry, Entry::Assistant { text, .. } if !text.trim().is_empty()),
+    )?;
+    let mercury_engine::Entry::Assistant { text, .. } = &turn.entries[position] else { return None };
+    let steered = turn.entries[..position].iter().any(|entry| matches!(entry, Entry::User { .. }));
+    if automation(receipt) && !steered && withheld_reply(text, turn_running(turn, receipt)) {
+        return None;
+    }
+    Some(shorten(text, 160))
+}
+
 // The transcript emits one prompt row per turn and one row per entry.
 fn message_count(history: &History) -> usize {
     history.turns.iter().map(|turn| 1 + turn.entries.len()).sum()
@@ -4632,6 +4770,15 @@ fn turn_transcript<'a>(
     restored_at: Option<i64>, row_offset: usize, ordinals: std::ops::Range<usize>,
 ) -> impl Iterator<Item = Value> + 'a {
     let turn = &history.turns[turn_index];
+    // Only automation turns may be silent: work the gateway started itself (a schedule, a
+    // loop, a peer) or a routine run. The admission is durable, so a reconnect or restart
+    // projects the same hidden rows. Each reply is judged on its own, so a marker stays
+    // hidden after a steer adds a real answer, and a literal marker in a human chat stays
+    // visible.
+    let automation = automation(receipt);
+    let running = turn_running(turn, receipt);
+    // After a stored steer the turn is interactive delivery, whatever its admission said.
+    let steer_from = turn.entries.iter().position(|entry| matches!(entry, Entry::User { .. })).map(|index| index + 1);
     let compacted = u8::from(history.active_summary().is_some_and(|summary| turn_index < summary.through));
     transcript_page::entries(turn, receipt, restored_at, ordinals).map(move |(ordinal, entry, timestamp)| {
         #[cfg(test)]
@@ -4641,7 +4788,15 @@ fn turn_transcript<'a>(
                 "turn_index":turn_index,"attachments":turn.attachments,"model":turn.model,"status":turn.status}),
             Some(Entry::User { text }) => json!({"role":"user","text":text,"content":text}),
             Some(Entry::Assistant { text, calls, .. }) => {
-                let mut message = json!({"role":"assistant","text":text,"content":text});
+                // A routine's silence marker is the model's row, not a viewer's: keep its
+                // ordinal (so later row IDs and page cursors do not move) and withhold it.
+                let steered = steer_from.is_some_and(|start| ordinal >= start);
+                let hidden = automation && !steered && calls.is_empty() && withheld_reply(text, running);
+                let mut message = if hidden {
+                    json!({"role":"assistant","text":"","content":"","display_kind":"hidden"})
+                } else {
+                    json!({"role":"assistant","text":text,"content":text})
+                };
                 if !calls.is_empty() {
                     message["tool_calls"] = json!(calls.iter().map(|call|json!({"id":call.id,"type":"function",
                         "function":{"name":call.name,"arguments":call.arguments}})).collect::<Vec<_>>());

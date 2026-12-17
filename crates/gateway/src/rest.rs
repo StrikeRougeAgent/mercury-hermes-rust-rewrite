@@ -221,26 +221,18 @@ fn candidates(
 /// unavailable: left out, it would make a page shorter than its total says and hide the chats after it.
 fn row(shared: &Shared, candidate: &Candidate) -> Value {
     let Candidate { summary, settings, source, cwd, live } = candidate;
-    let (history, running, unavailable) = match live.as_ref().and_then(std::sync::Weak::upgrade) {
+    let (history, running, unavailable, authority) = match live.as_ref().and_then(std::sync::Weak::upgrade) {
         Some(session) => {
             let view = lock(&session.view);
-            (view.history.clone(), view.running, false)
+            (view.history.clone(), view.running, false, Some(view.authority.clone()))
         }
-        None => match read_history(&summary.directory) {
-            Ok(history) => (history, false, false),
-            Err(_) => (History::default(), false, true),
+        None => match read_record(&summary.directory) {
+            Ok(record) => (record.history, false, false, record.authority),
+            Err(_) => (History::default(), false, true, None),
         },
     };
     let preview = history.turns.first().map(|t| shorten(&t.prompt, 160));
-    let last_reply = history
-        .turns
-        .iter()
-        .rev()
-        .flat_map(|turn| turn.entries.iter().rev())
-        .find_map(|entry| match entry {
-            Entry::Assistant { text, .. } if !text.is_empty() => Some(shorten(text, 160)),
-            _ => None,
-        });
+    let last_reply = visible_last_reply(&history, authority.as_ref());
     let tool_call_count = history
         .turns
         .iter()

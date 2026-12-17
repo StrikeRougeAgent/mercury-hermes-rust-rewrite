@@ -139,25 +139,36 @@ async fn execute_inner(
     })
 }
 
-/// Collect delivery text from a completed agent turn. The transcript retains every entry.
-pub fn assistant_output(turn: &Turn) -> String {
-    let replies: Vec<_> = turn.entries.iter().filter_map(|entry| match entry {
+/// Every assistant reply in a turn, joined as a viewer would read them.
+pub fn replies(turn: &Turn) -> String {
+    turn.entries.iter().filter_map(|entry| match entry {
         Entry::Assistant { text, .. } => Some(text.as_str()),
         _ => None,
-    }).collect();
-    if replies.iter().rev().find(|text| !text.trim().is_empty()).is_some_and(|text| quiet_reply(text)) {
-        return String::new();
-    }
-    replies.join("\n")
+    }).collect::<Vec<_>>().join("\n")
 }
 
-fn quiet_reply(text: &str) -> bool {
+/// Collect delivery text from a completed agent turn. The transcript retains every entry.
+pub fn assistant_output(turn: &Turn) -> String {
+    if quiet_turn(turn) { String::new() } else { replies(turn) }
+}
+
+/// Whether the turn's final non-empty assistant reply is an intentional silence marker.
+/// A turn can carry visible work (tool narration) before that marker; only the final
+/// reply decides whether the run is quiet, exactly as [`assistant_output`] does.
+pub fn quiet_turn(turn: &Turn) -> bool {
+    turn.entries.iter().rev().find_map(|entry| match entry {
+        Entry::Assistant { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
+        _ => None,
+    }).is_some_and(is_quiet_reply)
+}
+
+/// Whether a reply is a whole silence marker, in any of the forms a model actually
+/// emits: fenced or inline-formatted, zero-width padded, truncated or transposed.
+/// Prose that merely mentions the marker is not quiet.
+pub fn is_quiet_reply(text: &str) -> bool {
     let text = text.trim();
     if text.len() > 96 { return false; }
-    let text: String = text.chars().filter(|character| !matches!(character,
-        '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' |
-        '\u{2060}'..='\u{2069}' | '\u{feff}'
-    )).collect();
+    let text: String = text.chars().filter(|character| !is_invisible(*character)).collect();
     let mut marker = text.trim();
     if let Some(fenced) = marker.strip_prefix("```").and_then(|body| body.strip_suffix("```")) {
         if let Some((_, body)) = fenced.split_once('\n') {
@@ -172,6 +183,58 @@ fn quiet_reply(text: &str) -> bool {
     let token = closed.unwrap_or(inner).trim().to_ascii_uppercase();
     matches!(token.as_str(), "SILENT" | "SLENT" | "SLIENT")
         || (closed.is_none() && "SILENT".starts_with(&token))
+}
+
+/// Whether more text could still turn this into a whole silence marker.
+///
+/// A running turn's reply is projected as it grows, so a partial marker (`[SI`, an
+/// opening backtick, an unclosed fence) must already be withheld; anything that has
+/// diverged from every marker form is not. It errs towards withholding: a false
+/// positive hides text only until it diverges.
+pub fn could_be_quiet_reply(text: &str) -> bool {
+    let text = text.trim();
+    // The length limit is checked before invisibles are stripped, and appending only grows it.
+    if text.len() > 96 { return false; }
+    let text: String = text.chars().filter(|character| !is_invisible(*character)).collect();
+    could_be_marker(text.trim())
+}
+
+fn could_be_marker(mut marker: &str) -> bool {
+    loop {
+        // A fenced block drops its language line; the closing fence may still be coming.
+        if let Some(fenced) = marker.strip_prefix("```") {
+            let Some((_, body)) = fenced.split_once('\n') else { return true };
+            marker = body.trim_end();
+            marker = match marker.strip_suffix("```") {
+                Some(body) => body.trim(),
+                // A closing fence may still be arriving; its backticks are not content.
+                None => marker.trim_end_matches('`').trim_end(),
+            };
+            continue;
+        }
+        // Inline code may still be waiting for its closing backtick.
+        let Some(inline) = marker.strip_prefix('`') else { break };
+        marker = match inline.strip_suffix('`') {
+            Some(inner) => inner.trim(),
+            None => inline.trim_start(),
+        };
+    }
+    // An empty remainder can still grow into a marker.
+    let Some(inner) = marker.strip_prefix('[') else { return marker.is_empty() };
+    match inner.strip_suffix(']') {
+        Some(closed) => matches!(closed.trim().to_ascii_uppercase().as_str(), "SILENT" | "SLENT" | "SLIENT"),
+        // The closing bracket may still come, and a damaged token only needs that bracket.
+        None => {
+            let token = inner.trim().to_ascii_uppercase();
+            ["SILENT", "SLENT", "SLIENT"].iter().any(|accepted| accepted.starts_with(&token))
+        }
+    }
+}
+
+fn is_invisible(character: char) -> bool {
+    matches!(character,
+        '\u{00ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' |
+        '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
 #[cfg(test)]
@@ -201,20 +264,62 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_is_quiet_only_when_its_final_reply_is_a_marker() {
+        let turn = |replies: &[&str]| Turn {
+            attachments: vec![], prompt: "scheduled".into(), context: String::new(),
+            model: "fixture".into(), status: Status::Complete, message_times: vec![],
+            entries: replies.iter().map(|text| Entry::Assistant {
+                text: text.to_string(), calls: vec![], continuation: None,
+            }).collect(),
+        };
+        for quiet in [
+            &["[SILENT]"][..], &["Checking the fixture.", "[SILENT]"][..],
+            &["`[SILENT]`", ""][..], &["done", "[SILENT]"][..],
+        ] {
+            assert!(quiet_turn(&turn(quiet)), "{quiet:?}");
+        }
+        for content in [
+            &[][..], &[""][..], &["[SILENT]", "Here is the report"][..],
+            &["Example [SILENT]"][..],
+        ] {
+            assert!(!quiet_turn(&turn(content)), "{content:?}");
+        }
+    }
+
+    #[test]
+    fn a_growing_reply_is_withheld_while_it_could_still_be_a_marker() {
+        for growing in [
+            "", "[", "[S", "[SI", "[SLENT", "[SLIENT", "[\u{200b}SI", "[ silent", "`", "`[SI",
+            "```", "```text", "```text\n[SI", "```text\n[SILENT]\n", "```text\n[SILENT]\n``",
+        ] {
+            assert!(could_be_quiet_reply(growing), "{growing:?}");
+        }
+        for content in [
+            "Hello", "[URGENT]", "[SILVER]", "[SILENT] then more", "`done`",
+            "```text\nReport", "Example [SILENT]",
+        ] {
+            assert!(!could_be_quiet_reply(content), "{content:?}");
+        }
+        // The 96-character bound is checked before appending can only grow the text.
+        assert!(could_be_quiet_reply(&format!("[{}SILENT]", " ".repeat(88))));
+        assert!(!could_be_quiet_reply(&format!("[{}SILENT]", " ".repeat(89))));
+    }
+
+    #[test]
     fn a_quiet_reply_is_a_whole_marker_even_when_formatted_or_damaged() {
         for quiet in [
             "[SILENT]", "[ silent ]", "`[\u{200b}SILENT]`", "```text\n[SILENT]\n```",
             "[SLENT]", "[SLIENT]", "[SIL", "[",
         ] {
-            assert!(quiet_reply(quiet), "{quiet:?}");
+            assert!(is_quiet_reply(quiet), "{quiet:?}");
         }
         for content in [
             "", "[]", "[URGENT]", "[SILVER]", "[SLIENT] was typed by mistake",
             "Example [SILENT]", "[SILENT]\nHere is the report", "```text\n[SILENT]\nReport content\n```",
         ] {
-            assert!(!quiet_reply(content), "{content:?}");
+            assert!(!is_quiet_reply(content), "{content:?}");
         }
-        assert!(quiet_reply(&format!("[{}SILENT]", " ".repeat(88))));
-        assert!(!quiet_reply(&format!("[{}SILENT]", " ".repeat(89))));
+        assert!(is_quiet_reply(&format!("[{}SILENT]", " ".repeat(88))));
+        assert!(!is_quiet_reply(&format!("[{}SILENT]", " ".repeat(89))));
     }
 }

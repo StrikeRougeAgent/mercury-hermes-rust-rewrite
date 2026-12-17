@@ -476,7 +476,7 @@ Invoke `slash.exec {"command":"/help"}` for text help. Add a command name to des
 
 Python plugin commands use the same chat identity as that chat's tool callbacks. A plugin can request a one-time approval for its own tool through the gateway's normal approval prompt. Unattended turns decline these requests.
 
-An agent routine can return `[SILENT]` as its final reply to skip delivery. The run completes and keeps its conversation history.
+An agent routine can return `[SILENT]` as its final reply to skip delivery. The run completes and keeps its conversation history for the model and the audit record, while local viewers receive no marker text or placeholder reply: a silence-eligible turn holds its reply text until the verdict, publishes a real answer once (also at a late steer), and projects the marker row as hidden with its row identity and paging intact. The stored receipt carries no reply text, so a replay or restart stays silent.
 
 ### Session loops
 
