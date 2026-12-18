@@ -1113,6 +1113,7 @@ impl Mercury {
                 if capturing_shortcut || bindings.action_for_key(&press.key, press.physical_key, press.modifiers, true).is_some() { None }
                 else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && press.modifiers.command() && press.modifiers.shift() { Some(text_editor::Binding::Custom(Message::QueueResume)) }
                 else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && press.modifiers.command() { Some(text_editor::Binding::Custom(Message::QueueCurrent)) }
+                else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && press.modifiers.alt() { Some(text_editor::Binding::Custom(Message::InterruptSend)) }
                 else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && !press.modifiers.shift() { Some(text_editor::Binding::Custom(Message::Send)) }
                 else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::SHIFT { Some(text_editor::Binding::Paste) }
                 else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::CTRL { Some(text_editor::Binding::Copy) }

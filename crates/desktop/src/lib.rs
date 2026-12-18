@@ -488,7 +488,7 @@ enum Message {
     Attachment(attachments::Action),
     ToggleBackdrop, BackdropLoaded(Result<iced::widget::image::Handle,String>),
     DraftIdle(u64), IntroSize(iced::Size),
-    QueueCurrent, QueueResume, QueuePause,
+    QueueCurrent, QueueResume, QueuePause, InterruptSend,
     SessionMenu(String), TogglePin(String), ArchiveSession(String, bool),
     MessageMenu(u64, usize, usize), Resend(u64, usize), ToggleToolRun(u64, usize, usize, bool), TogglePinnedSection, ToggleAgentChats(String), ToggleFolder(String),
     ComposerMenu, ComposerCut, ComposerCopy, ComposerPaste, ComposerSelectAll, PasteIntoComposer(u64, u64, Option<String>),
@@ -544,7 +544,7 @@ impl fmt::Debug for Message {
             Self::Terminal(_) => "Terminal", Self::OpenAgentTerminal(_) => "OpenAgentTerminal", Self::Artifacts(_) => "Artifacts",
             Self::ToggleBackdrop => "ToggleBackdrop", Self::BackdropLoaded(_) => "BackdropLoaded", Self::DraftIdle(_) => "DraftIdle", Self::IntroSize(_) => "IntroSize",
             Self::Attachment(_) => "Attachment", Self::Scheduled(_) => "Scheduled", Self::Messaging(_) => "Messaging", Self::LocalGateway(_) => "LocalGateway", Self::Backup(_) => "Backup",
-            Self::QueueCurrent => "QueueCurrent", Self::QueueResume => "QueueResume", Self::QueuePause => "QueuePause",
+            Self::QueueCurrent => "QueueCurrent", Self::QueueResume => "QueueResume", Self::QueuePause => "QueuePause", Self::InterruptSend => "InterruptSend",
             Self::SessionMenu(_) => "SessionMenu", Self::TogglePin(_) => "TogglePin", Self::ArchiveSession(..) => "ArchiveSession",
             Self::MessageMenu(..) => "MessageMenu", Self::Resend(..) => "Resend", Self::ToggleToolRun(..) => "ToggleToolRun", Self::TogglePinnedSection => "TogglePinnedSection", Self::ToggleAgentChats(_) => "ToggleAgentChats", Self::ToggleFolder(_) => "ToggleFolder",
             Self::ComposerMenu => "ComposerMenu", Self::ComposerCut => "ComposerCut", Self::ComposerCopy => "ComposerCopy", Self::ComposerPaste => "ComposerPaste", Self::ComposerSelectAll => "ComposerSelectAll", Self::PasteIntoComposer(..) => "PasteIntoComposer",
@@ -2518,6 +2518,13 @@ impl Mercury {
                 // The admission carries only finished files, so a loading one would be left behind.
                 if self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before queueing.")); return Task::none(); }
                 return self.submit_gateway(self.composer.text().trim().to_owned());
+            }
+            Message::InterruptSend => {
+                if !self.running { return self.send(); }
+                // The admission carries only finished files, so a loading one would be left behind.
+                if self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before queueing.")); return Task::none(); }
+                let prompt = self.composer.text().trim().to_owned();
+                return self.submit_gateway_interrupt(prompt);
             }
             Message::QueueResume => {
                 let Some(current) = self.current.as_ref() else { return Task::none(); };

@@ -104,6 +104,7 @@ When a turn reaches a tool requiring approval, Mercury shows **Approval required
 | Send from the focused composer | Enter | Return |
 | Insert a newline | Shift+Enter | Shift+Return |
 | Queue a message while a turn runs | Ctrl+Enter | Command+Return |
+| Send now, replacing the running reply (attachments included) | Alt+Enter | Option+Return |
 | Open a new session | Ctrl+N | Command+N |
 | Open the model picker | Ctrl+Shift+M | Command+Shift+M |
 | Open the command palette | Ctrl+K or Ctrl+P | Command+K or Command+P |

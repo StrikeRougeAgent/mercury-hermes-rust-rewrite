@@ -26,6 +26,7 @@ mod tests {
             route_generation: initial_route_generation(),
             peer_admission: None,
             owner_epoch: None,
+            priority: false,
             status: "queued".into(),
             outcome: None,
             result: None,

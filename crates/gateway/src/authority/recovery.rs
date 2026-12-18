@@ -180,7 +180,7 @@ impl Shared {
             return Err(RpcError::invalid("Invalid background submission"));
         }
         let origin = AdmissionOrigin::Background { unattended, scheduled_route, submitter };
-        self.admit(session, text, Vec::new(), Some(submission_id), true, origin, None).await
+        self.admit(session, text, Vec::new(), Some(submission_id), true, false, origin, None).await
     }
 
     /// Whether a submission's trusted submitter still holds this conversation.

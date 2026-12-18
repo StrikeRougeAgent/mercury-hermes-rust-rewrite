@@ -332,6 +332,17 @@ impl Shared {
         Ok(())
     }
 
+    /// An interrupting send stops the exact turn it named, and only while that turn is
+    /// still the active one: its replacement is already stored, so a turn that finished
+    /// first needs no interruption and a stale id never stops work it does not own.
+    pub(super) fn stop_replaced_turn(session: &LiveSession, admission: &str) {
+        let mut view = lock(&session.view);
+        if !view.running || view.current_admission.as_deref() != Some(admission) {
+            return;
+        }
+        let _ = Self::stop_active_turn(session, &mut view, false);
+    }
+
     pub(super) fn interrupt_generation(&self, session: &LiveSession, generation: u64) -> RpcResult {
         let mut view = lock(&session.view);
         Self::check_generation(&view, generation)?;
