@@ -360,12 +360,7 @@ impl Ingress {
 
     pub(super) fn model_provider_scope(&self) -> Result<String, GatewayError> {
         let owner = self.slot.owner.upgrade().ok_or(GatewayError::StaleConnection)?;
-        let provider = owner.provider();
-        db(store::key("channel-model-provider", &(
-            provider.base_url.trim().trim_end_matches('/'),
-            provider.api_key.trim(),
-            provider.model.as_str(),
-        )))
+        super::channel_models::provider_scope(&owner.provider())
     }
 
     pub fn transport_scope(&self) -> Result<String, GatewayError> {
@@ -732,6 +727,11 @@ pub async fn blocking<T: Send + 'static>(
 }
 
 impl Host {
+    /// What a channel conversation's next turn runs, for a viewer that only opened the chat.
+    pub(crate) fn channel_model(&self, owner: &Shared, route: &str) -> Option<serde_json::Value> {
+        super::channel_models::view(&self.store, owner.library.root(), &owner.provider(), route)
+    }
+
     pub fn open(
         root: &Path, audio: Option<Arc<dyn super::AudioService>>, adapters: Vec<StockAdapter>,
     ) -> Result<Self> {

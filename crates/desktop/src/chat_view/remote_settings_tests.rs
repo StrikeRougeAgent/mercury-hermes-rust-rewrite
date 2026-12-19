@@ -427,3 +427,80 @@ fn a_clipboard_read_started_before_the_gateway_went_offline_lands_nowhere() {
         assert!(!path.exists(), "and its copy is removed");
     });
 }
+
+fn channel_snapshot(channel: Value) -> remote::Update {
+    remote::Update::Snapshot(json!({
+        "messages": [],
+        "info": {"model": "profile-model", "generation_options": {}, "channel_model": channel},
+        "running": false,
+    }))
+}
+
+#[test]
+fn a_messaging_chat_names_the_model_its_channel_route_runs() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        let kind = serde_json::to_value(mercury_engine::ProviderKind::CliProxyApi).unwrap();
+        let _ = app.gateway_update(channel_snapshot(json!({
+            "model": "kimi-k3", "provider": "work-team", "provider_kind": kind,
+            "source": "selected", "available": true,
+        })));
+        let channel = app.channel_model().expect("the route reported the model its next turn runs");
+        assert_eq!(channel.model, "kimi-k3");
+        assert_eq!(channel.provider, "work-team");
+        assert_eq!(channel.source, "selected");
+        assert!(channel.available);
+        assert_eq!(app.chat.remote_model.as_deref(), Some("profile-model"), "the chat's own model is not rewritten");
+        assert_eq!(app.composer_config().model, "kimi-k3", "the composer names the channel route's model");
+        assert_eq!(app.composer_config().kind, mercury_engine::ProviderKind::CliProxyApi, "the route's provider travels with it");
+        assert!(reasoning::supports(&app), "the route's effort is the level the next turn runs");
+        let shown = crate::interaction_tests::element_texts(app.composer_view());
+        assert!(shown.iter().any(|text| text.contains("kimi-k3")), "{shown:?}");
+        assert_eq!(Mercury::channel_hint(channel), "Channel route on work-team", "the pill's hint names the route's provider");
+    });
+}
+
+#[test]
+fn a_projection_without_a_model_name_labels_nothing() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        let _ = app.gateway_update(channel_snapshot(json!({
+            "model": "", "provider": "work-team", "source": "selected", "available": true,
+        })));
+        assert!(app.channel_model().is_none(), "an empty model name is not a route to describe");
+        assert_eq!(app.composer_config().model, "profile-model", "the chat's own model still labels the composer");
+    });
+}
+
+#[test]
+fn a_route_whose_saved_endpoint_changed_says_why_and_offers_no_efforts() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        let _ = app.gateway_update(channel_snapshot(json!({
+            "model": "kimi-k3", "source": "selected", "available": false,
+            "reason": "The selected model endpoint changed. Ask a channel operator to reopen /model and select a model.",
+        })));
+        let channel = app.channel_model().expect("the saved pick is still named");
+        assert!(!channel.available);
+        assert!(channel.provider_kind.is_none(), "an endpoint that cannot load names no provider");
+        assert_eq!(app.composer_config().model, "kimi-k3", "a stale pick is shown, not replaced by the profile default");
+        assert_eq!(app.composer_config().kind, app.config.kind, "a pick with no provider kind borrows this window's");
+        assert!(!reasoning::supports(&app), "an unavailable route advertises no effort levels");
+        let shown = crate::interaction_tests::element_texts(app.composer_view());
+        assert!(shown.iter().any(|text| text.contains("Ask a channel operator to reopen /model")), "{shown:?}");
+    });
+}
+
+#[test]
+fn a_chat_without_a_channel_route_keeps_the_sessions_own_model() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        let _ = app.gateway_update(snapshot());
+        assert!(app.channel_model().is_none(), "a chat whose route overrides nothing reports nothing");
+        assert_eq!(app.composer_config().model, "remote-model", "the session's own model still labels the composer");
+    });
+}

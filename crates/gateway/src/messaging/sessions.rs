@@ -366,7 +366,7 @@ async fn advance_message(
                 };
                 let (model, provider, provider_group) = if let Some(selection) = selection {
                     let Some(provider) = selection.provider(owner) else {
-                        let reason = "The selected model endpoint changed. Ask a channel operator to reopen /model and select a model.";
+                        let reason = super::channel_models::ENDPOINT_CHANGED;
                         if db(owner.retire_channel_submission(&session, &native_id, reason))? {
                             if wake {
                                 let session_id = lock(&session.summary).id.clone();

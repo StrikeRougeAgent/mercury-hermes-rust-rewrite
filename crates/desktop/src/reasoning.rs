@@ -30,7 +30,12 @@ pub(super) fn label(app: &Mercury) -> &str {
         short(Some(effort))
     }
 }
-pub(super) fn supports(app:&Mercury)->bool{app.composer_model().is_some_and(|m|m.supports("reasoning")||m.supports("reasoning_effort"))}
+/// A channel route reports no catalog of its own, and its effort is the level the next
+/// turn runs, so a chat whose route overrides the profile keeps the pill.
+pub(super) fn supports(app:&Mercury)->bool{
+    app.composer_model().is_some_and(|m|m.supports("reasoning")||m.supports("reasoning_effort"))
+        || app.channel_model().is_some_and(|channel|channel.available)
+}
 fn fast(app:&Mercury)->bool{app.composer_model().is_some_and(|m|m.supports("service_tier"))}
 pub(super) fn fast_enabled(app: &Mercury) -> bool {
     app.chat.held.option("fast").and_then(serde_json::Value::as_bool).unwrap_or(app.composer_options().fast)

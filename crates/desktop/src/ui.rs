@@ -647,6 +647,13 @@ impl Mercury {
     /// The provider settings the composer describes: a remote chat runs the gateway session's own
     /// model, not the one selected for this computer.
     pub(super) fn composer_config(&self) -> std::borrow::Cow<'_, Config> {
+        if let Some(channel) = self.channel_model() {
+            return std::borrow::Cow::Owned(Config {
+                model: channel.model.clone(),
+                kind: channel.provider_kind.unwrap_or(self.config.kind),
+                ..self.config.clone()
+            });
+        }
         match self.chat.remote_model.as_ref().filter(|_| self.chat.is_remote()) {
             Some(model) => std::borrow::Cow::Owned(Config {
                 model: model.clone(),
@@ -655,6 +662,12 @@ impl Mercury {
             }),
             None => std::borrow::Cow::Borrowed(&self.config),
         }
+    }
+
+    /// The channel route's own model, when the messaging chat this window opened overrides
+    /// the profile default. A local chat has no channel route to describe.
+    pub(super) fn channel_model(&self) -> Option<&chat_view::ChannelModel> {
+        self.chat.remote_channel.as_ref().filter(|_| self.chat.is_remote())
     }
 
     pub(super) fn composer_options(&self) -> &mercury_engine::models::GenerationOptions {
@@ -1151,6 +1164,31 @@ impl Mercury {
         status.push(text(label).size(12).color(p.muted)).push(Space::new().width(Fill))
             .push(button(text(tr("Cancel")).size(11)).on_press(Message::Voice(voice::Action::CancelRecord)).padding([3,6]).style(quiet_button)).into()
     }
+    /// The composer's model pill. A chat whose channel route overrides the profile names that
+    /// route's provider, so the model shown came from somewhere other than this window's picker.
+    fn model_pill<'a>(&'a self, label: &str, p: Palette) -> Element<'a, Message> {
+        let pill = button(row![text(label.to_owned()).size(12).color(p.muted), icon("chevron-down", 11, p.muted)].spacing(4).align_y(Alignment::Center))
+            .on_press(Message::Models(models::Action::Open)).padding([3, 7]).style(quiet_button);
+        match self.channel_model() {
+            Some(channel) => tooltip(pill, text(Self::channel_hint(channel)).size(11), tooltip::Position::Top).into(),
+            None => pill.into(),
+        }
+    }
+
+    /// The provider a channel route names on the composer's model pill.
+    pub(super) fn channel_hint(channel: &chat_view::ChannelModel) -> String {
+        crate::tr_format!("Channel route on {provider}", "渠道路由：{provider}", "通路路由：{provider}", provider = channel.provider)
+    }
+
+    /// A messaging chat keeps the name of a `/model` pick it can no longer run, so the composer
+    /// says why that name is not the profile's model.
+    fn channel_notice(&self, p: Palette) -> Option<Element<'_, Message>> {
+        let channel = self.channel_model()?;
+        if channel.available { return None; }
+        let reason = channel.reason.clone().unwrap_or_else(|| crate::tr_format!("This chat's saved model endpoint is unavailable.", "此聊天保存的模型端点已不可用。", "此聊天儲存的模型端點已無法使用。").into());
+        Some(row![icon("warning", 12, p.muted), text(reason).size(11).color(p.muted)].spacing(6).align_y(Alignment::Center).into())
+    }
+
     pub(super) fn composer_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let bindings = self.shortcuts.bindings();
@@ -1188,8 +1226,8 @@ impl Mercury {
         else if has_payload { action = action.on_press(Message::Send); }
         let shown = self.composer_config();
         let model = self.models.model_label(&shown);
-        let mut controls = row![button(row![text(short(model, 24)).size(12).color(p.muted), icon("chevron-down", 11, p.muted)].spacing(4).align_y(Alignment::Center))
-            .on_press(Message::Models(models::Action::Open)).padding([3, 7]).style(quiet_button)].spacing(4).align_y(Alignment::Center);
+        let pill = self.model_pill(&short(model, 24), p);
+        let mut controls = row![pill].spacing(4).align_y(Alignment::Center);
         if reasoning::supports(self) {
             controls=controls.push(container(button(row![text(reasoning::label(self)).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press(Message::Reasoning(reasoning::Action::Open)).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
         }
@@ -1236,6 +1274,7 @@ impl Mercury {
         }
         if dictation_busy { dock=dock.push(self.dictation_status(p)); }
         if let Some(error)=&self.voice.error {dock=dock.push(text(error).size(11).color(p.muted));}
+        dock = dock.extend(self.channel_notice(p));
         if let Some(current) = &self.current {
             for entry in &self.chat.pending_queue {
                 let mut item = row![text(format!("{} · {}", entry.status, short(&entry.text, 100))).size(12).color(p.muted), Space::new().width(Fill)].spacing(6);

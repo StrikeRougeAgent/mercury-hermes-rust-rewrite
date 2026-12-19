@@ -246,6 +246,8 @@ At the published `/login`, choose **Open Mercury Desktop** and compare the code 
 
 The status bar, Portal composer and `/approvals` show the selected session's effective `approval_mode`. A running turn keeps its own policy. If the connection drops or the gateway cannot report a mode, the desktop displays **Unknown** and disables changes.
 
+A messaging-platform chat's `session.info` and resume snapshot carry `channel_model` when its route overrides the profile's model: the operator's pinned room model or the chat's own `/model` pick, with the provider its next turn resolves. A saved pick whose endpoint no longer loads reports `available: false` and a reason instead of naming the profile's provider. This is a read: it starts no turn, resolves no credentials and leaves the profile's model unchanged.
+
 The native resume snapshot and direct `session.info` reply include `approval_mode_editable` for the requesting connection. The private profile client can change an idle operator chat's default using `config.set` and then read the effective mode again. The server checks permissions on every write. A regular remote viewer, bot chat or older gateway remains read-only. Pending tool approvals still require a separate response.
 
 Settings → Approvals changes the profile shown in Settings. Switching between machines with identically named profiles keeps their chat policies separate.

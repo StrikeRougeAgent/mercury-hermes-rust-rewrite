@@ -55,6 +55,36 @@ fn has_workspace(path: &str) -> bool {
     !path.trim().is_empty()
 }
 
+/// The model a messaging chat's own channel route resolves, from the gateway's
+/// `channel_model` projection. A chat whose route pins a model or picked one with `/model`
+/// runs that instead of the profile default, and a viewer that only opened the chat labels
+/// its composer from this.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChannelModel {
+    pub model: String,
+    pub provider: String,
+    pub provider_kind: Option<mercury_engine::ProviderKind>,
+    /// `pinned` for an operator's room model, `selected` for the chat's own `/model` pick.
+    pub source: String,
+    /// False when the saved pick no longer loads: `reason` then says what to ask for.
+    pub available: bool,
+    pub reason: Option<String>,
+}
+
+impl ChannelModel {
+    /// A projection that names no model carries nothing a composer can show.
+    fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            model: value["model"].as_str().filter(|model| !model.is_empty())?.to_owned(),
+            provider: value["provider"].as_str().unwrap_or_default().to_owned(),
+            provider_kind: serde_json::from_value(value["provider_kind"].clone()).ok(),
+            source: value["source"].as_str().unwrap_or_default().to_owned(),
+            available: value["available"].as_bool().unwrap_or(false),
+            reason: value["reason"].as_str().map(str::to_owned),
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct View {
     pub(super) connection: Option<Arc<remote::Connection>>,
@@ -85,6 +115,8 @@ pub(super) struct View {
     pub remote_model: Option<String>,
     pub remote_provider_kind: Option<mercury_engine::ProviderKind>,
     pub remote_options: mercury_engine::models::GenerationOptions,
+    /// The open messaging chat's own route model, when its channel overrides the profile.
+    pub remote_channel: Option<ChannelModel>,
     settings_revision: u64,
     creating: bool,
     create_params: Option<Value>,
@@ -1258,6 +1290,7 @@ impl Mercury {
                         .filter(|model| !model.is_empty()).map(str::to_owned);
                     self.chat.remote_provider_kind = serde_json::from_value(snapshot["info"]["provider_kind"].clone()).ok();
                     self.chat.remote_options = serde_json::from_value(snapshot["info"]["generation_options"].clone()).unwrap_or_default();
+                    self.chat.remote_channel = ChannelModel::parse(&snapshot["info"]["channel_model"]);
                 }
                 let mut keep_typed = false;
                 if !self.chat.draft_loaded && matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {

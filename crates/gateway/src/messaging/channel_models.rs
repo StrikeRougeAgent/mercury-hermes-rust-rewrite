@@ -2,7 +2,7 @@
 use super::{
     DeliveryBody, DeliveryIntent, GatewayError, InvocationOutcome, ModelMenuButton, commands,
     runtime::Ingress,
-    store::{self, PendingInput},
+    store::{self, PendingInput, Store},
 };
 use crate::{Config, Shared};
 use anyhow::{Context, Result};
@@ -13,6 +13,7 @@ use mercury_engine::{
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
@@ -42,12 +43,17 @@ impl Selection {
 
     /// Resolve a saved selection only against the same endpoint and credentials.
     pub(super) fn provider(&self, owner: &Shared) -> Option<Config> {
+        self.provider_for(owner.library.root(), &owner.provider())
+    }
+
+    /// The same resolution for a caller that already holds the profile root and provider.
+    pub(super) fn provider_for(&self, root: &Path, profile: &Config) -> Option<Config> {
         let config = match &self.endpoint {
-            Some(id) => EndpointStore::open(&owner.library.root().join("providers"))
+            Some(id) => EndpointStore::open(&root.join("providers"))
                 .ok()?
                 .config(id)
                 .ok()?,
-            None => owner.provider(),
+            None => profile.clone(),
         };
         self.scope
             .as_ref()
@@ -465,4 +471,283 @@ fn finish_global_error(tx: &rusqlite::Transaction<'_>, work: &PendingInput, text
     store::enqueue_reply(tx, &work.route, &work.event, &intent)?;
     commands::record_invocation(tx, &work.route, &work.event.id, &work.event.sender.id, InvocationOutcome::Forbidden)?;
     store::set_input(tx, &work.route, &work.event.id, "done", Some("command_complete"))
+}
+
+/// The reason a saved `/model` pick no longer runs. The claim path sends it to the chat and
+/// `view` reports it to a viewer, so both name the same failure.
+pub(super) const ENDPOINT_CHANGED: &str =
+    "The selected model endpoint changed. Ask a channel operator to reopen /model and select a model.";
+
+/// What a channel conversation's next turn runs when its route overrides the profile default.
+pub(super) struct Choice {
+    model: String,
+    endpoint: Option<String>,
+    group: Option<String>,
+    /// The endpoint config a saved pick still resolves to, absent when it does not.
+    provider: Option<Config>,
+    source: &'static str,
+    available: bool,
+}
+
+/// Which saved choice wins, exactly as `advance` resolves it before claiming work: an
+/// operator's pinned room model, else the chat's own `/model` pick. `resolved` is the
+/// endpoint config that pick loads, or `None` when it no longer resolves.
+pub(super) fn choice(
+    pinned: Option<&str>,
+    selected: Option<Selection>,
+    resolved: Option<Config>,
+) -> Option<Choice> {
+    if let Some(model) = pinned {
+        return Some(Choice {
+            model: model.to_owned(),
+            endpoint: None,
+            group: None,
+            provider: None,
+            source: "pinned",
+            available: true,
+        });
+    }
+    let selected = selected?;
+    Some(Choice {
+        available: resolved.is_some(),
+        model: selected.model,
+        endpoint: selected.endpoint,
+        group: selected.group,
+        provider: resolved,
+        source: "selected",
+    })
+}
+
+/// The scope a route's `/model` pick was saved under: the profile provider it was chosen on.
+pub(super) fn provider_scope(provider: &Config) -> Result<String, GatewayError> {
+    super::runtime::db(store::key("channel-model-provider", &(
+        provider.base_url.trim().trim_end_matches('/'),
+        provider.api_key.trim(),
+        provider.model.as_str(),
+    )))
+}
+
+/// The model, provider and effort a messaging chat's next turn runs, for a viewer that only
+/// opened the chat. This is the claim path's own resolution read back: no credentials are
+/// resolved, no inference starts and nothing is written.
+pub(super) fn view(store: &Store, root: &Path, profile: &Config, route: &str) -> Option<Value> {
+    let stored = store.read(|db| Ok(store::read_route(db, route)?)).ok()??;
+    let pinned = store
+        .connection_setting(&stored.connection)
+        .ok()
+        .flatten()
+        .and_then(|setting| setting.policy.turn_policy(&stored.room).model);
+    let selected = match (&pinned, provider_scope(profile).ok()) {
+        (None, Some(scope)) => store.route_model(route, &scope).ok().flatten(),
+        _ => None,
+    };
+    let resolved = selected
+        .as_ref()
+        .and_then(|selection| selection.provider_for(root, profile));
+    let choice = choice(pinned.as_deref(), selected, resolved)?;
+    let mut value = json!({
+        "model": choice.model,
+        "source": choice.source,
+        "available": choice.available,
+    });
+    if choice.available {
+        let config = choice.provider.as_ref().unwrap_or(profile);
+        value["provider"] =
+            json!(crate::provider_name(config, choice.endpoint.as_deref(), choice.group.as_deref()));
+        value["provider_kind"] = json!(config.kind);
+        if let Some(group) = &choice.group {
+            value["group"] = json!(group);
+        }
+    } else {
+        value["reason"] = json!(ENDPOINT_CHANGED);
+    }
+    Some(value)
+}
+
+#[cfg(test)]
+mod choice_tests {
+    use super::super::{AccessPolicy, Room, RoomKind, RoomRules, TurnPolicy};
+    use super::*;
+    use rusqlite::params;
+    use tempfile::TempDir;
+
+    fn selection(model: &str, endpoint: Option<&str>, scope: Option<&str>) -> Selection {
+        Selection {
+            model: model.into(),
+            group: Some("team".into()),
+            endpoint: endpoint.map(str::to_owned),
+            scope: scope.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_pinned_room_model_wins_over_the_chats_own_pick() {
+        let picked = selection("picked", None, None);
+        let choice = choice(Some("pinned"), Some(picked), None).expect("a pinned room names a model");
+        assert_eq!(choice.model, "pinned");
+        assert_eq!(choice.source, "pinned");
+        assert!(choice.available, "a pinned room model always runs");
+        assert!(choice.provider.is_none(), "a pinned model runs on the session's own provider");
+        assert!(choice.group.is_none() && choice.endpoint.is_none());
+    }
+
+    #[test]
+    fn a_saved_pick_reports_the_endpoint_it_still_resolves() {
+        let profile = Config { base_url: "http://127.0.0.1:9/v1".into(), ..Config::default() };
+        let choice = choice(None, Some(selection("kimi-k3", Some("work"), None)), Some(profile.clone()))
+            .expect("a saved pick names a model");
+        assert_eq!(choice.model, "kimi-k3");
+        assert_eq!(choice.source, "selected");
+        assert!(choice.available);
+        assert_eq!(choice.endpoint.as_deref(), Some("work"));
+        assert_eq!(choice.group.as_deref(), Some("team"));
+        assert_eq!(choice.provider.as_ref().map(|config| config.base_url.as_str()), Some(profile.base_url.as_str()));
+    }
+
+    #[test]
+    fn a_pick_bound_to_an_endpoint_that_no_longer_loads_is_unavailable() {
+        let choice = choice(None, Some(selection("kimi-k3", Some("work"), Some("scope"))), None)
+            .expect("the saved pick still names a model");
+        assert!(!choice.available, "an unloadable endpoint is reported, not silently replaced");
+    }
+
+    #[test]
+    fn a_profile_bound_pick_still_resolves_the_profiles_provider() {
+        let profile = Config { model: "profile-model".into(), ..Config::default() };
+        let choice = choice(None, Some(selection("kimi-k3", None, None)), Some(profile.clone()))
+            .expect("a profile-bound pick names a model");
+        assert!(choice.available, "the profile's own provider always resolves");
+        assert_eq!(choice.provider.as_ref().map(|config| config.model.as_str()), Some("profile-model"));
+    }
+
+    #[test]
+    fn a_pick_saved_for_another_provider_is_not_resolved() {
+        let profile = Config::default();
+        let mut bound = Selection::legacy("kimi-k3".into());
+        bound.scope = Some("another-provider".into());
+        assert!(
+            bound.provider_for(Path::new(""), &profile).is_none(),
+            "a pick saved on a different provider never resolves against this one",
+        );
+        let free = Selection::legacy("kimi-k3".into());
+        assert!(
+            free.provider_for(Path::new(""), &profile).is_some(),
+            "a pick saved without a provider scope runs on the profile",
+        );
+    }
+
+    #[test]
+    fn the_scope_key_separates_profiles_and_is_stable() {
+        let one = Config { base_url: "http://127.0.0.1:9/v1".into(), api_key: "sk-a".into(), model: "a".into(), ..Config::default() };
+        let mut other = one.clone();
+        other.api_key = "sk-b".into();
+        let key = provider_scope(&one).unwrap();
+        assert!(!key.is_empty());
+        assert_eq!(provider_scope(&one).unwrap(), key, "the same provider keeps one scope");
+        assert_ne!(provider_scope(&other).unwrap(), key, "another credential is another scope");
+    }
+
+    #[test]
+    fn a_route_with_neither_a_pin_nor_a_pick_has_nothing_to_report() {
+        assert!(choice(None, None, None).is_none());
+        assert!(choice(None, None, Some(Config::default())).is_none());
+    }
+
+    fn route(chat: &str) -> store::Route {
+        store::Route {
+            id: store::key("test-route", &chat).unwrap(),
+            connection: "alpha".into(),
+            room: Room { kind: RoomKind::Direct, chat: chat.into(), thread: None },
+            session: None,
+            blocked: false,
+            revision: 0,
+        }
+    }
+
+    fn profile() -> Config {
+        Config { base_url: "http://127.0.0.1:9/v1".into(), model: "profile-model".into(), ..Config::default() }
+    }
+
+    fn seeded(policy: AccessPolicy, choice: Option<Selection>) -> (TempDir, Store) {
+        let root = TempDir::new().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        let route = route("dm");
+        store.register_connection("alpha", "telegram", &policy).unwrap();
+        store
+            .write(|tx| {
+                super::super::routes::insert_route(tx, &route)?;
+                if let Some(choice) = choice {
+                    tx.execute(
+                        "INSERT INTO messaging_route_models(route,model) VALUES (?1,?2)",
+                        params![route.id, choice.model],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO messaging_route_model_choices(route,choice) VALUES (?1,?2)",
+                        params![route.id, serde_json::to_string(&choice)?],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        (root, store)
+    }
+
+    #[test]
+    fn a_chats_own_pick_is_what_its_next_turn_runs() {
+        let (root, store) = seeded(AccessPolicy::default(), Some(Selection::legacy("kimi-k3".into())));
+        let profile = profile();
+        let view = view(&store, root.path(), &profile, &route("dm").id).expect("the route reports its pick");
+        assert_eq!(view["model"], "kimi-k3");
+        assert_eq!(view["source"], "selected");
+        assert_eq!(view["available"], true);
+        assert_eq!(view["provider"], crate::provider_label(&profile), "a pick with no endpoint runs on the profile");
+        assert_eq!(view["provider_kind"], serde_json::to_value(profile.kind).unwrap());
+    }
+
+    #[test]
+    fn a_pinned_room_model_is_reported_over_the_chats_pick() {
+        let mut policy = AccessPolicy::default();
+        policy.scope.rooms.insert(
+            "dm".into(),
+            RoomRules { turn: TurnPolicy { model: Some("pinned-model".into()), ..TurnPolicy::default() }, ..RoomRules::default() },
+        );
+        let (root, store) = seeded(policy, Some(Selection::legacy("kimi-k3".into())));
+        let profile = profile();
+        let view = view(&store, root.path(), &profile, &route("dm").id).expect("the route reports its pin");
+        assert_eq!(view["model"], "pinned-model");
+        assert_eq!(view["source"], "pinned");
+        assert_eq!(view["available"], true);
+        assert_eq!(view["provider"], crate::provider_label(&profile));
+        assert!(view.get("group").is_none(), "a pinned model names no provider group");
+    }
+
+    #[test]
+    fn a_pick_whose_endpoint_no_longer_loads_says_so() {
+        let mut choice = Selection::legacy("kimi-k3".into());
+        choice.endpoint = Some("retired".into());
+        let (root, store) = seeded(AccessPolicy::default(), Some(choice));
+        let profile = profile();
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO messaging_route_model_scopes(route,provider) VALUES (?1,?2)",
+                    params![route("dm").id, provider_scope(&profile).unwrap()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let view = view(&store, root.path(), &profile, &route("dm").id).expect("the saved pick still names a model");
+        assert_eq!(view["model"], "kimi-k3");
+        assert_eq!(view["source"], "selected");
+        assert_eq!(view["available"], false, "a retired endpoint is reported, never replaced by the profile default");
+        assert_eq!(view["reason"], ENDPOINT_CHANGED);
+        assert!(view.get("provider").is_none(), "an unrelated provider is not named for a pick that cannot load");
+    }
+
+    #[test]
+    fn a_route_that_overrides_nothing_reports_nothing() {
+        let (root, store) = seeded(AccessPolicy::default(), None);
+        assert!(view(&store, root.path(), &profile(), &route("dm").id).is_none());
+        assert!(view(&store, root.path(), &profile(), "missing-route").is_none(), "an unknown route is not a model");
+    }
 }
