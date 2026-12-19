@@ -603,3 +603,90 @@ fn one_model_id_takes_its_capabilities_from_the_routes_group() {
         );
     });
 }
+
+#[test]
+fn an_ungrouped_channel_route_does_not_borrow_the_profiles_group() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        use mercury_engine::models::ModelMetadata;
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        let snapshot = |profile_group: &str| {
+            remote::Update::Snapshot(json!({
+                "messages": [],
+                "info": {
+                    "model": "profile-model",
+                    "generation_options": {"provider_group": profile_group},
+                    // The gateway leaves `group` out of an ungrouped pick.
+                    "channel_model": {"model": "kimi-k3", "source": "selected", "available": true},
+                },
+                "running": false,
+            }))
+        };
+        // The profile's group advertises an effort; the base model does not.
+        app.models.catalog = vec![mercury_engine::models::Model {
+            id: "kimi-k3".into(),
+            supported_parameters: vec!["temperature".into()],
+            group_metadata: [("team".to_string(), ModelMetadata {
+                supports_reasoning: Some(true),
+                reasoning_efforts: Some(vec!["low".into(), "high".into()]),
+                ..Default::default()
+            })]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }];
+        let _ = app.gateway_update(snapshot("team"));
+        assert!(app.channel_model().is_some_and(|channel| channel.group.is_none()));
+        assert_eq!(app.composer_options().provider_group.as_deref(), Some("team"));
+        assert!(
+            !reasoning::supports(&app),
+            "an ungrouped route runs the base model, so this window's group must not lend it an effort",
+        );
+        // The other way round: the base model advertises an effort and the profile's group does not.
+        app.models.catalog = vec![mercury_engine::models::Model {
+            id: "kimi-k3".into(),
+            supported_parameters: vec!["reasoning_effort".into()],
+            reasoning_efforts: vec!["low".into(), "high".into()],
+            group_metadata: [("team".to_string(), ModelMetadata { supports_reasoning: Some(false), ..Default::default() })]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        }];
+        let _ = app.gateway_update(snapshot("team"));
+        assert!(
+            reasoning::supports(&app),
+            "the ungrouped route keeps the base model's own effort, which this window's group would remove",
+        );
+    });
+}
+
+#[test]
+fn a_chat_without_a_channel_route_reads_the_profiles_group() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        use mercury_engine::models::ModelMetadata;
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        app.models.catalog = vec![mercury_engine::models::Model {
+            id: "remote-model".into(),
+            supported_parameters: vec!["temperature".into()],
+            group_metadata: [("team".to_string(), ModelMetadata {
+                supports_reasoning: Some(true),
+                reasoning_efforts: Some(vec!["low".into(), "high".into()]),
+                ..Default::default()
+            })]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }];
+        let _ = app.gateway_update(remote::Update::Snapshot(json!({
+            "messages": [],
+            "info": {"model": "remote-model", "generation_options": {"provider_group": "team"}},
+            "running": false,
+        })));
+        assert!(app.channel_model().is_none(), "this chat's route overrides nothing");
+        assert!(
+            reasoning::supports(&app),
+            "a chat with no channel route still reads the profile's own group",
+        );
+    });
+}

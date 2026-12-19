@@ -676,10 +676,14 @@ impl Mercury {
 
     pub(super) fn composer_model(&self) -> Option<std::borrow::Cow<'_, mercury_engine::models::Model>> {
         let config = self.composer_config();
-        // A channel route's model is looked up in the group it was picked under, so a same-ID
-        // entry from another group cannot supply its capabilities.
-        let route_group = self.channel_model().and_then(|channel| channel.group.as_deref());
-        let group = route_group.or(self.composer_options().provider_group.as_deref());
+        // A channel route's model is looked up in the group it was picked under, and an
+        // ungrouped pick stays ungrouped: the gateway cleared the group, so borrowing this
+        // window's group would hand the route capabilities it was not picked for. Only a chat
+        // with no channel route reads the profile's group.
+        let group = match self.channel_model() {
+            Some(channel) => channel.group.as_deref(),
+            None => self.composer_options().provider_group.as_deref(),
+        };
         self.models.model_for_group(&config.model, group)
     }
 
