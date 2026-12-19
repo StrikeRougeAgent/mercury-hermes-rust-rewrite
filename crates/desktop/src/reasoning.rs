@@ -30,11 +30,12 @@ pub(super) fn label(app: &Mercury) -> &str {
         short(Some(effort))
     }
 }
-/// A channel route reports no catalog of its own, and its effort is the level the next
-/// turn runs, so a chat whose route overrides the profile keeps the pill.
+/// An unavailable channel route offers no level: its saved endpoint cannot run one. Otherwise
+/// the effective route's own catalog entry decides, which `composer_model` reads under the
+/// route's group, so a same-ID entry from another group cannot lend it the control.
 pub(super) fn supports(app:&Mercury)->bool{
+    if app.channel_model().is_some_and(|channel|!channel.available) { return false; }
     app.composer_model().is_some_and(|m|m.supports("reasoning")||m.supports("reasoning_effort"))
-        || app.channel_model().is_some_and(|channel|channel.available)
 }
 fn fast(app:&Mercury)->bool{app.composer_model().is_some_and(|m|m.supports("service_tier"))}
 pub(super) fn fast_enabled(app: &Mercury) -> bool {

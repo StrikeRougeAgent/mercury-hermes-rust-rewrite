@@ -64,6 +64,8 @@ pub struct ChannelModel {
     pub model: String,
     pub provider: String,
     pub provider_kind: Option<mercury_engine::ProviderKind>,
+    /// The provider group the route's model was picked under: capabilities follow the group.
+    pub group: Option<String>,
     /// `pinned` for an operator's room model, `selected` for the chat's own `/model` pick.
     pub source: String,
     /// False when the saved pick no longer loads: `reason` then says what to ask for.
@@ -78,6 +80,7 @@ impl ChannelModel {
             model: value["model"].as_str().filter(|model| !model.is_empty())?.to_owned(),
             provider: value["provider"].as_str().unwrap_or_default().to_owned(),
             provider_kind: serde_json::from_value(value["provider_kind"].clone()).ok(),
+            group: value["group"].as_str().filter(|group| !group.is_empty()).map(str::to_owned),
             source: value["source"].as_str().unwrap_or_default().to_owned(),
             available: value["available"].as_bool().unwrap_or(false),
             reason: value["reason"].as_str().map(str::to_owned),

@@ -441,6 +441,13 @@ fn a_messaging_chat_names_the_model_its_channel_route_runs() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
         offline_remote_chat(&mut app);
+        app.models.catalog = vec![mercury_engine::models::Model {
+            id: "kimi-k3".into(),
+            name: "Kimi K3".into(),
+            supported_parameters: vec!["reasoning_effort".into()],
+            reasoning_efforts: vec!["low".into(), "high".into()],
+            ..Default::default()
+        }];
         let kind = serde_json::to_value(mercury_engine::ProviderKind::CliProxyApi).unwrap();
         let _ = app.gateway_update(channel_snapshot(json!({
             "model": "kimi-k3", "provider": "work-team", "provider_kind": kind,
@@ -454,9 +461,9 @@ fn a_messaging_chat_names_the_model_its_channel_route_runs() {
         assert_eq!(app.chat.remote_model.as_deref(), Some("profile-model"), "the chat's own model is not rewritten");
         assert_eq!(app.composer_config().model, "kimi-k3", "the composer names the channel route's model");
         assert_eq!(app.composer_config().kind, mercury_engine::ProviderKind::CliProxyApi, "the route's provider travels with it");
-        assert!(reasoning::supports(&app), "the route's effort is the level the next turn runs");
+        assert!(reasoning::supports(&app), "the route's own catalog entry advertises its effort");
         let shown = crate::interaction_tests::element_texts(app.composer_view());
-        assert!(shown.iter().any(|text| text.contains("kimi-k3")), "{shown:?}");
+        assert!(shown.iter().any(|text| text.contains("Kimi K3")), "the pill shows the route model's name: {shown:?}");
         assert_eq!(Mercury::channel_hint(channel), "Channel route on work-team", "the pill's hint names the route's provider");
     });
 }
@@ -502,5 +509,97 @@ fn a_chat_without_a_channel_route_keeps_the_sessions_own_model() {
         let _ = app.gateway_update(snapshot());
         assert!(app.channel_model().is_none(), "a chat whose route overrides nothing reports nothing");
         assert_eq!(app.composer_config().model, "remote-model", "the session's own model still labels the composer");
+    });
+}
+
+#[test]
+fn an_unavailable_channel_route_offers_no_effort_even_when_the_model_advertises_one() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        app.models.catalog = vec![mercury_engine::models::Model {
+            id: "kimi-k3".into(),
+            supported_parameters: vec!["reasoning_effort".into()],
+            reasoning_efforts: vec!["low".into(), "high".into()],
+            ..Default::default()
+        }];
+        let _ = app.gateway_update(channel_snapshot(json!({
+            "model": "kimi-k3", "source": "selected", "available": false,
+            "reason": "The selected model endpoint changed.",
+        })));
+        assert!(
+            !reasoning::supports(&app),
+            "a route whose endpoint cannot load runs no level, whatever the catalog says about the ID",
+        );
+    });
+}
+
+#[test]
+fn a_route_model_without_effort_in_its_catalog_entry_has_no_effort_control() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        app.models.catalog = vec![mercury_engine::models::Model {
+            id: "pinned-model".into(),
+            supported_parameters: vec!["temperature".into()],
+            ..Default::default()
+        }];
+        let _ = app.gateway_update(channel_snapshot(json!({
+            "model": "pinned-model", "source": "pinned", "available": true,
+        })));
+        assert!(
+            !reasoning::supports(&app),
+            "being available is not an effort capability: the entry advertises only temperature",
+        );
+    });
+}
+
+#[test]
+fn one_model_id_takes_its_capabilities_from_the_routes_group() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        use mercury_engine::models::ModelMetadata;
+        let (mut app, _boot) = Mercury::new();
+        offline_remote_chat(&mut app);
+        app.models.catalog = vec![mercury_engine::models::Model {
+            id: "kimi-k3".into(),
+            supported_parameters: vec!["temperature".into()],
+            group_metadata: [
+                ("team".to_string(), ModelMetadata {
+                    supports_reasoning: Some(true),
+                    reasoning_efforts: Some(vec!["low".into(), "high".into()]),
+                    ..Default::default()
+                }),
+                ("plain".to_string(), ModelMetadata { supports_reasoning: Some(false), ..Default::default() }),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        }];
+        // A snapshot carries this window's own options, so the profile's group is the one the
+        // composer would otherwise read. Each case gives the two groups opposite capabilities.
+        let snapshot = |group: &str, profile_group: &str| {
+            remote::Update::Snapshot(json!({
+                "messages": [],
+                "info": {
+                    "model": "profile-model",
+                    "generation_options": {"provider_group": profile_group},
+                    "channel_model": {"model": "kimi-k3", "group": group, "source": "selected", "available": true},
+                },
+                "running": false,
+            }))
+        };
+        let _ = app.gateway_update(snapshot("team", "plain"));
+        assert_eq!(app.channel_model().and_then(|channel| channel.group.as_deref()), Some("team"));
+        assert_eq!(app.composer_options().provider_group.as_deref(), Some("plain"));
+        assert!(
+            reasoning::supports(&app),
+            "the route's group advertises an effort even though this window's group does not",
+        );
+        let _ = app.gateway_update(snapshot("plain", "team"));
+        assert_eq!(app.composer_options().provider_group.as_deref(), Some("team"));
+        assert!(
+            !reasoning::supports(&app),
+            "the route's own group is read, and it advertises no effort",
+        );
     });
 }
