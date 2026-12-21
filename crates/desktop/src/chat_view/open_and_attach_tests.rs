@@ -98,3 +98,60 @@ fn renaming_the_open_chat_keeps_its_thinking() {
         assert!(app.chat.thinking.is_empty(), "another chat starts without the last one's thinking");
     });
 }
+
+#[test]
+fn project_scopes_need_the_audience_surface() {
+    let flags = |audience: bool, projects: bool| scope_flags(&json!({
+        "audience_available": audience, "project_scope_available": projects
+    }));
+    assert_eq!(flags(true, true), (true, true));
+    assert_eq!(flags(true, false), (true, false));
+    assert_eq!(flags(false, true), (false, false), "projects ride the audience surface");
+    assert_eq!(flags(false, false), (false, false));
+}
+
+#[test]
+fn a_draft_belongs_to_an_empty_local_session_only() {
+    assert!(draft_after_open(true, false), "an empty local session is a draft");
+    assert!(!draft_after_open(true, true), "a remote chat exists on the backend, so it is no draft");
+    assert!(!draft_after_open(false, false), "a chat with turns is no draft");
+
+    assert!(still_draft(true, true, false), "nothing said yet, nothing running");
+    assert!(!still_draft(false, true, false), "it was not a draft");
+    assert!(!still_draft(true, false, false), "it has turns now");
+    assert!(!still_draft(true, true, true), "a running turn is not a draft");
+}
+
+#[test]
+fn a_workspace_group_needs_a_named_path() {
+    assert!(has_workspace("/srv/alpha"));
+    assert!(!has_workspace(""));
+    assert!(!has_workspace("   "));
+}
+
+fn kept_row_summary(root: &std::path::Path, id: &str) -> SessionSummary {
+    remote::remote_summary(root, "fixture", &json!({"id": id, "title": id})).unwrap()
+}
+
+#[test]
+fn a_listing_that_omits_the_open_chat_keeps_its_row_place_and_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let rows = vec![kept_row_summary(root.path(), "a"), kept_row_summary(root.path(), "b"), kept_row_summary(root.path(), "open")];
+    let mut workspaces = std::collections::HashMap::new();
+    workspaces.insert("open".to_owned(), "/srv/data".to_owned());
+    let open = kept_row_summary(root.path(), "open");
+    let (row, index, workspace) = keep_open_row(Some(&open), &rows, &workspaces).unwrap();
+    assert_eq!((row.id.as_str(), index, workspace.as_deref()), ("open", 2, Some("/srv/data")),
+        "the row comes back where it was, in the folder it was in");
+
+    let page = vec![kept_row_summary(root.path(), "a"), kept_row_summary(root.path(), "b")];
+    let (row, index, workspace) = keep_open_row(Some(&open), &page, &workspaces).unwrap();
+    assert_eq!((row.id.as_str(), index), ("open", 0));
+    assert_eq!(workspace.as_deref(), Some("/srv/data"));
+
+    assert!(keep_open_row(None, &rows, &workspaces).is_none(), "no open chat, nothing to keep");
+    let mut roster = kept_row_summary(root.path(), "group");
+    roster.roster_audience = Some(mercury_library::RosterAudience::Group { group_id: "g1".into() });
+    assert!(keep_open_row(Some(&roster), &rows, &workspaces).is_none(),
+        "a roster chat belongs to its roster list, not the general one");
+}

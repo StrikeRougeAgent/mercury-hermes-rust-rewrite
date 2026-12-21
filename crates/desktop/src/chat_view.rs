@@ -117,6 +117,10 @@ pub(super) struct View {
     pub(super) active_admission: Option<String>,
     pending: Option<PendingSubmission>,
     pub submitting: bool,
+    /// Cancels a send still waiting for the gateway's acknowledgement.
+    submitting_cancel: Option<CancellationToken>,
+    /// Identifies the active submission so a late cancellation result cannot clear a retry.
+    submission_generation: u64,
     pub settings_explicit: bool,
     pub(super) held: super::settings_hold::Held,
     /// The model the remote session runs, from its last snapshot; local settings do not apply to it.
@@ -194,6 +198,27 @@ impl View {
 /// the turn it names instead of waiting behind it.
 fn queue_flag(running: bool, interrupt: Option<&str>) -> bool {
     running && interrupt.is_none()
+}
+
+fn remove_client_fields(params: &mut Value) {
+    let object = params.as_object_mut().expect("submission params are an object");
+    object.remove("client_model");
+    object.remove("client_options");
+    object.remove("client_provider");
+}
+
+enum SendOutcome {
+    Finished(String, Result<Value, String>),
+    Cancelled(u64),
+}
+
+impl SendOutcome {
+    fn into_update(self) -> remote::Update {
+        match self {
+            SendOutcome::Finished(id, result) => remote::Update::Submitted(id, result),
+            SendOutcome::Cancelled(generation) => remote::Update::SubmissionCancelled(generation),
+        }
+    }
 }
 
 
@@ -602,10 +627,7 @@ impl Mercury {
             self.screen = Screen::Chat;
             return;
         }
-        if let Err(e) = self.save_draft() {
-            self.error(e);
-            return;
-        }
+        self.remember_draft();
         if let Err(e) = std::fs::create_dir_all(&summary.directory) {
             self.error(crate::tr_format!("Could not open the draft folder: {e}", "无法打开草稿文件夹：{e}", "無法開啟草稿資料夾：{e}"));
             return;
@@ -638,6 +660,7 @@ impl Mercury {
         self.chat.terminal_status = None;
         self.chat.pause = Default::default();
         self.chat.submitting = false;
+        self.chat.submitting_cancel = None;
         self.chat.pending = None;
         self.chat.creating = false;
         self.chat.create_params = None;
@@ -658,7 +681,7 @@ impl Mercury {
         self.chat_anchor = None;
         self.pending_scroll_restore = false;
         let remote = matches!(&conn.route, remote::Route::Remote { .. });
-        let draft = if remote { String::new() } else { std::fs::read_to_string(summary.directory.join("draft.txt")).unwrap_or_default() };
+        let draft = if remote { String::new() } else { self.saved_or_pending_draft(&summary.directory) };
         self.composer = text_editor::Content::with_text(&draft);
         self.draft_files = match if remote { Ok(attachments::DraftFiles::default()) } else { attachments::DraftFiles::load(&summary.directory) } {
             Ok(files) => files,
@@ -844,8 +867,13 @@ impl Mercury {
             move |result| Message::CatalogSessionChanged(epoch, message_id, archived, result),
         ))
     }
+    /// Stop cancels a send still waiting for its acknowledgement; otherwise it interrupts the reply.
     pub fn interrupt_gateway(&mut self) -> Task<Message> {
-        if !self.running || !self.chat.ready {
+        if !self.running {
+            self.cancel_pending_submission();
+            return Task::none();
+        }
+        if !self.chat.ready {
             return Task::none();
         }
         self.stopping = true;
@@ -853,6 +881,13 @@ impl Mercury {
             "session.interrupt",
             json!({"execution_generation":self.chat.generation}),
         )
+    }
+    pub(super) fn cancel_pending_submission(&mut self) -> bool {
+        if !self.chat.submitting { return false; }
+        if let Some(cancel) = self.chat.submitting_cancel.as_ref() { cancel.cancel(); }
+        self.chat.submitting = false;
+        self.note(tr("The request was cancelled."));
+        true
     }
     pub fn change_pending(&self, sid: String, id: String, action: QueueAction) -> Task<Message> {
         if self.current.as_ref().is_none_or(|c| c.id != sid) || !self.chat.ready {
@@ -1026,13 +1061,13 @@ impl Mercury {
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         self.chat.pending = Some(PendingSubmission { id: id.clone(), params: params.clone(), origin });
         self.chat.submitting = true;
+        self.chat.submission_generation = self.chat.submission_generation.wrapping_add(1);
+        let generation = self.chat.submission_generation;
+        let cancel = CancellationToken::new();
+        self.chat.submitting_cancel = Some(cancel.clone());
         let selection = conn.select_settings();
         let sid = sid.clone();
-        if local {
-            params.as_object_mut().unwrap().remove("client_model");
-            params.as_object_mut().unwrap().remove("client_options");
-            params.as_object_mut().unwrap().remove("client_provider");
-        }
+        remove_client_fields(&mut params);
         params["submission_id"] = json!(id);
         if queue_flag(self.running, interrupt.as_deref()) {
             params["queued"] = json!(true);
@@ -1045,6 +1080,9 @@ impl Mercury {
         let epoch = self.run_id;
         Task::perform(
             async move {
+                tokio::select! {
+                    _ = cancel.cancelled() => SendOutcome::Cancelled(generation),
+                    outcome = async {
                 let result = async {
                 if let Some(hold) = hold { hold.await?; }
                 if matches!(&conn.route, remote::Route::Remote { .. }) && !files.is_empty() {
@@ -1088,9 +1126,11 @@ impl Mercury {
                     conn.request("prompt.submit", params).await
                 }
             }.await;
-                (id, result)
+                SendOutcome::Finished(id, result)
+                    } => outcome,
+                }
             },
-            move |(id, result)| Message::Gateway(epoch, remote::Update::Submitted(id, result)),
+            move |outcome| Message::Gateway(epoch, outcome.into_update()),
         )
     }
     fn append_streamed_text(&mut self, frames: &[Value]) {
@@ -1334,16 +1374,8 @@ impl Mercury {
                 Err(error) if self.chat.connected() => self.error(error),
                 Err(_) => {}
             },
-            Update::Projects(result) => {
-                if let Ok(rows) = result {
-                    for row in rows["projects"].as_array().into_iter().flatten() {
-                        if let (Some(id), Some(name)) = (row["id"].as_str(), row["name"].as_str()) {
-                            if let Some(project) = self.chat.remote_projects.iter_mut().find(|(known, _)| known == id) { project.1 = name.into(); }
-                            else { self.chat.remote_projects.push((id.into(), name.into())); }
-                        }
-                    }
-                }
-            }
+            Update::Projects(result) => self.apply_projects(result),
+            Update::SubmissionCancelled(generation) => self.cancelled_submission(generation),
             Update::Snapshot { fields: snapshot, history } => {
                 let was_running = self.running;
                 let was_ready = self.chat.ready;
@@ -1370,7 +1402,7 @@ impl Mercury {
                     // autosave skipped it, so it stays and is saved now.
                     let typed = !self.composer.text().trim().is_empty();
                     if let Some(current) = &self.current && !typed {
-                        let draft = std::fs::read_to_string(current.directory.join("draft.txt")).unwrap_or_default();
+                        let draft = self.saved_or_pending_draft(&current.directory);
                         self.composer = text_editor::Content::with_text(&draft);
                         self.advance_draft_epoch();
                     }
@@ -1392,6 +1424,7 @@ impl Mercury {
                 self.chat.approval.snapshot(self.chat.sid.as_deref(), &snapshot);
                 self.chat.ready = true;
                 if keep_typed && let Err(error) = self.save_draft() { self.error(error); }
+                self.draft_outbox.retry();
                 if !was_ready { self.list_gateway_chats(); }
                 if !was_ready && self.bots.roster && self.chat.is_remote() {
                     let task=super::bots::update_remote(self,super::bots::Action::RemoteRefresh); self.chat.tasks.push(task);
@@ -1582,6 +1615,7 @@ impl Mercury {
                         // draft replays the same admission, and switching its delivery is still
                         // refused as a mode switch.
                         self.chat.submitting = false;
+                        self.chat.submitting_cancel = None;
                     }
                     self.composer = text_editor::Content::new(); self.draft_files = attachments::DraftFiles::default();
                     self.advance_draft_epoch();
@@ -1617,6 +1651,7 @@ impl Mercury {
             }
             Update::Submitted(id, result) => {
                 self.chat.submitting = false;
+                self.chat.submitting_cancel = None;
                 let capture = self.chat.pending.as_ref().filter(|pending| pending.id == id && pending.origin == Origin::QuickEntry)
                     .and_then(|pending| Some((pending.params["text"].as_str()?.to_owned(), pending.id.clone(), pending.params.clone())));
                 if let Err(e) = result {
@@ -1663,6 +1698,21 @@ impl Mercury {
         }
         followup
     }
+    fn apply_projects(&mut self, result: Result<Value, String>) {
+        if let Ok(rows) = result {
+            for row in rows["projects"].as_array().into_iter().flatten() {
+                if let (Some(id), Some(name)) = (row["id"].as_str(), row["name"].as_str()) {
+                    if let Some(project) = self.chat.remote_projects.iter_mut().find(|(known, _)| known == id) { project.1 = name.into(); }
+                    else { self.chat.remote_projects.push((id.into(), name.into())); }
+                }
+            }
+        }
+    }
+    fn cancelled_submission(&mut self, generation: u64) {
+        if generation == self.chat.submission_generation {
+            self.chat.submitting_cancel = None;
+        }
+    }
 }
 
 fn dispatch_plugin_command(connection:Arc<remote::Connection>,session_id:String,epoch:u64,name:String,args:String,request_id:Option<String>)->Task<Message>{
@@ -1687,39 +1737,6 @@ mod remote_settings_tests;
 
 #[cfg(test)]
 mod interrupt_send_tests;
-
-#[cfg(test)]
-#[test]
-fn project_scopes_need_the_audience_surface() {
-    let flags = |audience: bool, projects: bool| scope_flags(&json!({
-        "audience_available": audience, "project_scope_available": projects
-    }));
-    assert_eq!(flags(true, true), (true, true));
-    assert_eq!(flags(true, false), (true, false));
-    assert_eq!(flags(false, true), (false, false), "projects ride the audience surface");
-    assert_eq!(flags(false, false), (false, false));
-}
-
-#[cfg(test)]
-#[test]
-fn a_draft_belongs_to_an_empty_local_session_only() {
-    assert!(draft_after_open(true, false), "an empty local session is a draft");
-    assert!(!draft_after_open(true, true), "a remote chat exists on the backend, so it is no draft");
-    assert!(!draft_after_open(false, false), "a chat with turns is no draft");
-
-    assert!(still_draft(true, true, false), "nothing said yet, nothing running");
-    assert!(!still_draft(false, true, false), "it was not a draft");
-    assert!(!still_draft(true, false, false), "it has turns now");
-    assert!(!still_draft(true, true, true), "a running turn is not a draft");
-}
-
-#[cfg(test)]
-#[test]
-fn a_workspace_group_needs_a_named_path() {
-    assert!(has_workspace("/srv/alpha"));
-    assert!(!has_workspace(""));
-    assert!(!has_workspace("   "));
-}
 
 #[cfg(test)]
 mod thinking_tests;
@@ -1760,38 +1777,6 @@ fn append_polled_attachment(params: &mut Value, upload: &Value, name: &str) {
 
 #[cfg(test)]
 mod open_and_attach_tests;
-
-#[cfg(test)]
-mod kept_row_tests {
-    use super::*;
-
-    fn summary(root: &std::path::Path, id: &str) -> SessionSummary {
-        remote::remote_summary(root, "fixture", &json!({"id": id, "title": id})).unwrap()
-    }
-
-    #[test]
-    fn a_listing_that_omits_the_open_chat_keeps_its_row_place_and_folder() {
-        let root = tempfile::tempdir().unwrap();
-        let rows = vec![summary(root.path(), "a"), summary(root.path(), "b"), summary(root.path(), "open")];
-        let mut workspaces = std::collections::HashMap::new();
-        workspaces.insert("open".to_owned(), "/srv/data".to_owned());
-        let open = summary(root.path(), "open");
-        let (row, index, workspace) = keep_open_row(Some(&open), &rows, &workspaces).unwrap();
-        assert_eq!((row.id.as_str(), index, workspace.as_deref()), ("open", 2, Some("/srv/data")),
-            "the row comes back where it was, in the folder it was in");
-
-        let page = vec![summary(root.path(), "a"), summary(root.path(), "b")];
-        let (row, index, workspace) = keep_open_row(Some(&open), &page, &workspaces).unwrap();
-        assert_eq!((row.id.as_str(), index), ("open", 0));
-        assert_eq!(workspace.as_deref(), Some("/srv/data"));
-
-        assert!(keep_open_row(None, &rows, &workspaces).is_none(), "no open chat, nothing to keep");
-        let mut roster = summary(root.path(), "group");
-        roster.roster_audience = Some(mercury_library::RosterAudience::Group { group_id: "g1".into() });
-        assert!(keep_open_row(Some(&roster), &rows, &workspaces).is_none(),
-            "a roster chat belongs to its roster list, not the general one");
-    }
-}
 
 use approval_mode::goal::{Action, Op, Reply, Request, now_ms};
 

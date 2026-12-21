@@ -601,6 +601,7 @@ struct Mercury {
     models: models::State,
     voice: voice::State,
     draft_files: attachments::DraftFiles,
+    draft_outbox: attachments::DraftOutbox,
     agents_menu: bool, thinking_open: std::collections::BTreeSet<(usize, usize)>, session_menu: Option<String>, composer_menu: bool, message_menu: Option<(u64, usize, usize)>, tool_runs_open: std::collections::HashMap<(u64, usize, usize), bool>, pinned_collapsed: bool, agent_chats_folded: Option<String>, folded_folders: std::collections::BTreeSet<String>, pin_drag: Option<PinReorder>, free_tier: free_tier::State, reveal: motion::Reveal, session_filter_menu: bool, archive_filter: ArchiveFilter, session_order: session_order::SessionOrder, has_archived_sessions: bool, modifiers: keyboard::Modifiers,
     command_search: String, command_source: command_center::Source, command_sessions: Vec<SessionSummary>, command_error: Option<String>,
     reasoning:reasoning::State, return_to_composer:bool,
@@ -667,6 +668,7 @@ impl Mercury {
             models: models::State::default(),
             voice: voice::State::default(),
             draft_files: attachments::DraftFiles::default(),
+            draft_outbox: attachments::DraftOutbox::default(),
             agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
             reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, recovery: None, recovery_notice: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
@@ -949,21 +951,26 @@ impl Mercury {
         let revision=self.draft_revision;
         Task::perform(async move { tokio::time::sleep(std::time::Duration::from_millis(180)).await; revision }, Message::DraftIdle)
     }
-    fn save_draft(&self) -> Result<(), String> {
+    fn save_draft(&mut self) -> Result<(), String> {
         if self.chat.remote_not_ready() { return Ok(()); }
-        if let Some(current) = &self.current {
-            let draft = self.composer.text();
-            let path = current.directory.join("draft.txt");
-            if draft.trim().is_empty() {
-                match std::fs::remove_file(path) { Ok(()) => {}, Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}, Err(e) => return Err(e.to_string()) }
-            } else {
-                let temp = current.directory.join("draft.tmp");
-                std::fs::write(&temp, draft).map_err(|e| e.to_string())?;
-                std::fs::rename(temp, path).map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(())
+        let Some(directory) = self.current.as_ref().map(|current| current.directory.clone()) else { return Ok(()); };
+        let draft = self.composer.text();
+        self.draft_outbox.persist(&directory, &draft)
     }
+    /// Save the open draft now. A failed write stays in the outbox and is reported, so
+    /// switching chats or leaving the editor still works while the disk is full.
+    fn remember_draft(&mut self) {
+        if let Err(error) = self.save_draft() {
+            self.error(crate::tr_format!("Could not save your draft: {error}", "无法保存草稿：{error}", "無法儲存草稿：{error}"));
+        }
+    }
+    /// The draft a chat shows on reopen: an unsaved write wins over the last committed file.
+    fn saved_or_pending_draft(&self, directory: &Path) -> String {
+        self.draft_outbox.pending(directory).map(str::to_owned)
+            .unwrap_or_else(|| std::fs::read_to_string(directory.join("draft.txt")).unwrap_or_default())
+    }
+    /// Stop cancels a send still waiting for acknowledgement, otherwise it stops the reply.
+    fn can_stop(&self) -> bool { self.running || self.chat.submitting }
     /// The remote scope of chat `id`, including rows outside the currently open scope.
     fn window_scope(&self, id: &str) -> WindowScope {
         if !self.chat.is_remote() { return WindowScope::default(); }
@@ -1305,7 +1312,7 @@ impl Mercury {
             && let Some(message) = self.artifacts.portal_key(&event) { return self.update(Message::Artifacts(message)); }
         if status == iced::event::Status::Ignored && let keyboard::Event::KeyPressed { key, modifiers, .. } = event {
             if key == keyboard::Key::Named(keyboard::key::Named::Escape) {
-                if self.running { return self.update(Message::Stop); }
+                if self.can_stop() { return self.update(Message::Stop); }
                 self.settings_navigation_open = false;
                 self.screen = Screen::Chat; self.layout_menu = false; self.attach_menu = false;
             }

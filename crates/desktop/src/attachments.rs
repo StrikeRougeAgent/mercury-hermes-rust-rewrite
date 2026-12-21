@@ -159,6 +159,67 @@ impl DraftFiles {
     }
 }
 
+/// Draft text that failed to reach its session folder. It stays here until a later save
+/// succeeds, so switching chats or losing the editor buffer does not drop the user's words.
+#[derive(Default)]
+pub(super) struct DraftOutbox {
+    pending: std::collections::HashMap<PathBuf, String>,
+}
+
+impl DraftOutbox {
+    /// Try the write once; on failure keep the text for the next edit, load or snapshot.
+    pub(super) fn persist(&mut self, directory: &Path, draft: &str) -> Result<(), String> {
+        match write_draft(directory, draft) {
+            Ok(()) => {
+                self.pending.remove(directory);
+                Ok(())
+            }
+            Err(error) => {
+                self.pending.insert(directory.to_owned(), draft.to_owned());
+                Err(error)
+            }
+        }
+    }
+    pub(super) fn pending(&self, directory: &Path) -> Option<&str> {
+        self.pending.get(directory).map(String::as_str)
+    }
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+    /// Retry every unsaved draft once; a failure keeps that draft for the next retry.
+    pub(super) fn retry(&mut self) {
+        let pending: Vec<_> = self
+            .pending
+            .iter()
+            .map(|(directory, draft)| (directory.clone(), draft.clone()))
+            .collect();
+        for (directory, draft) in pending {
+            if write_draft(&directory, &draft).is_ok() {
+                self.pending.remove(&directory);
+            }
+        }
+    }
+}
+
+/// Write or clear one chat's saved draft. Empty text removes the file so an emptied draft
+/// does not come back on reopen.
+pub(super) fn write_draft(directory: &Path, draft: &str) -> Result<(), String> {
+    let path = directory.join("draft.txt");
+    if draft.trim().is_empty() {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    } else {
+        let temp = directory.join("draft.tmp");
+        fs::write(&temp, draft).map_err(|e| e.to_string())?;
+        fs::rename(temp, path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// The clipboard's image, written to a PNG the attachment pipeline captures like a picked file.
 /// `Ok(None)` when the clipboard holds no image (the composer then pastes its text).
 ///
@@ -936,5 +997,74 @@ mod tests {
             assert_eq!(app.draft_files.pending, 0, "the old capture cannot count against the new draft");
             assert!(app.draft_files.files.is_empty(), "and cannot join it");
         });
+    }
+
+    #[test]
+    fn a_failed_draft_write_keeps_the_text_and_last_committed_file() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let mut outbox = DraftOutbox::default();
+        assert!(outbox.is_empty());
+        outbox.persist(dir, "  committed  ").unwrap();
+        assert!(outbox.is_empty());
+        assert_eq!(fs::read_to_string(dir.join("draft.txt")).unwrap(), "  committed  ",
+            "a non-empty draft keeps its surrounding spaces");
+        outbox.persist(dir, "   ").unwrap();
+        assert!(!dir.join("draft.txt").exists(), "a whitespace draft clears the file");
+        outbox.persist(dir, "").unwrap();
+        assert!(!dir.join("draft.txt").exists(), "clearing a missing file is not an error");
+        outbox.persist(dir, "last committed").unwrap();
+
+        fs::create_dir(dir.join("draft.tmp")).unwrap();
+        let error = outbox.persist(dir, "unsaved words").unwrap_err();
+        assert!(!error.is_empty());
+        assert_eq!(outbox.pending(dir), Some("unsaved words"), "the failed write stays in the outbox");
+        assert_eq!(fs::read_to_string(dir.join("draft.txt")).unwrap(), "last committed",
+            "the last committed draft stays readable");
+        outbox.retry();
+        assert_eq!(outbox.pending(dir), Some("unsaved words"), "a still-blocked retry keeps the draft");
+
+        fs::remove_dir(dir.join("draft.tmp")).unwrap();
+        outbox.retry();
+        assert_eq!(outbox.pending(dir), None, "a successful retry releases the draft");
+        assert_eq!(fs::read_to_string(dir.join("draft.txt")).unwrap(), "unsaved words");
+        assert!(outbox.is_empty());
+    }
+
+    #[test]
+    fn draft_outbox_retries_each_chat_once_and_keeps_only_the_blocked_ones() {
+        let home = tempfile::tempdir().unwrap();
+        let open = home.path().join("open");
+        let blocked = home.path().join("blocked");
+        fs::create_dir_all(&open).unwrap();
+        fs::create_dir_all(&blocked).unwrap();
+        fs::create_dir(blocked.join("draft.tmp")).unwrap();
+        let mut outbox = DraftOutbox::default();
+        outbox.persist(&open, "ready words").unwrap();
+        fs::create_dir(open.join("draft.tmp")).unwrap();
+        assert!(outbox.persist(&open, "ready words").is_err());
+        assert!(outbox.persist(&blocked, "blocked words").is_err());
+        assert_eq!(outbox.pending(&open), Some("ready words"));
+        assert_eq!(outbox.pending(&blocked), Some("blocked words"));
+        fs::remove_dir(open.join("draft.tmp")).unwrap();
+
+        outbox.retry();
+        assert_eq!(outbox.pending(&open), None, "the writable chat wrote once and cleared");
+        assert_eq!(fs::read_to_string(open.join("draft.txt")).unwrap(), "ready words");
+        assert_eq!(outbox.pending(&blocked), Some("blocked words"), "the blocked chat stays pending");
+        assert!(!blocked.join("draft.txt").exists(), "the blocked chat wrote nothing");
+        fs::remove_dir(blocked.join("draft.tmp")).unwrap();
+        outbox.retry();
+        assert!(outbox.is_empty());
+        assert_eq!(fs::read_to_string(blocked.join("draft.txt")).unwrap(), "blocked words");
+    }
+
+    #[test]
+    fn a_directory_at_the_draft_reports_write_and_clear_errors() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        fs::create_dir(dir.join("draft.txt")).unwrap();
+        assert!(write_draft(dir, "new words").is_err(), "rename onto a directory fails");
+        assert!(write_draft(dir, "").is_err(), "clearing a draft that is a directory fails");
     }
 }

@@ -1300,7 +1300,7 @@ impl Mercury {
             .placeholder(composer_placeholder(self.current.as_ref().map(|c| c.id.as_str()), self.history.turns.is_empty())).font(appearance::font()).size(appearance::chat_size(13.0)).line_height(1.38).padding([4, 3]).height(height)
             .key_binding(move |press| composer_binding(press, slash_open, capturing_shortcut, picking, &bindings)).style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: p.muted, value: p.foreground, selection: p.secondary });
         let has_payload = self.composer_has_payload();
-        let show_stop = self.running && !has_payload;
+        let show_stop = shows_stop(self.running, self.chat.submitting, has_payload);
         let mut action = button(icon(if show_stop { "primitive-square" } else { "arrow-up" }, 14, p.background)).width(26).height(26).padding(6).style(send_button);
         if show_stop { action = action.on_press(Message::Stop); }
         else if has_payload { action = action.on_press(Message::Send); }
@@ -1832,6 +1832,12 @@ fn the_slash_popup_owns_its_keys_and_insert_pastes_or_copies() {
     // Home on macOS, so the chord has to be spelled the way the editor spells it.
     assert!(matches!(composer_binding(composer_press(Key::Character("a".into()), Code::KeyA, Modifiers::COMMAND), false, false, false, &bindings),
         Some(text_editor::Binding::SelectAll)));
+}
+
+/// A send awaiting acknowledgement can be cancelled, and a running reply with an empty
+/// composer can be stopped; a running reply with a draft offers Queue or Send now instead.
+pub(super) fn shows_stop(running: bool, submitting: bool, has_payload: bool) -> bool {
+    (submitting && !running) || (running && !has_payload)
 }
 
 #[cfg(test)]
