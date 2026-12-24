@@ -633,6 +633,22 @@ Events use `{"jsonrpc":"2.0","method":"event","params":{"type":"message.delta","
 
 When a turn reaches inference, `message.complete` and its durable receipt include a `route` object with the effective `provider` scope and `model`. CLIProxyAPI routes also report their group and wire when applicable. The reported route can reflect a fallback from the saved primary selection.
 
+## Stock client OpenRPC changes (56b897886c)
+
+The pinned client surface is Hermes v0.23.3 at `caafe5389ae585ef77387a962aee05b1bcf17029` (the stock `?token=` WebSocket dial) checked against the v0.23.5 contract at `a428f5344f777ccafe389c79d5b09384abef1437`; the upstream audit range runs through `56b897886c`. Every row below is exercised against the real router in [`tests/openrpc_stock_behavior.rs`](tests/openrpc_stock_behavior.rs) on both the stock `?token=` connection and a ticketed `native_dial` connection. The four additions answer `-32601` `method_not_found` on any connection — the name check runs before access control. The five revisions are implemented for canonical peers; on the stock transport each answers `4001` `unsupported_control` ("A native session is required"), and the two server mutations are `PRIVATE`, so they answer `4403` `permission_denied` even to a ticketed remote client. No entry is a disabled-plugin operation.
+
+| Method | Change | Request shape (`params`) | Observed reply | Owner |
+| --- | --- | --- | --- | --- |
+| `client.activity` | addition | `{sessions[], idle_seconds, basis, can_alert?, away?}` | `-32601` on every connection. `client.capabilities` answers `{server_requests:[],declines_not_shown:false,canonical_clarify_batch:false}` with no `client_activity` flag, so a stock client would not send it. | #320 |
+| `groups.members.update` | addition | `{profile?, room_id, event_id, expected_revision, members[]}` | `-32601` on every connection; not in the pinned contract or `METHODS`. | #300 |
+| `shared_metrics.desktop_connections` | addition | `{profile?, day, inventory?, used_kinds?, used_count?, switches?}` | `-32601` on every connection; other `shared_metrics.*` names are pinned but this one is not implemented. | #295 |
+| `vault.update` | addition | `{profile?, id, label?, origin?, secret?}` | `-32601` on every connection; `vault.add`/`list`/`lock`/`remove`/`preview.fill`/`source.set`/`sources` are pinned, `vault.update` is not implemented. | #288 |
+| `bot_relay.deliver` | revision | `{profile?, message, id, session_id?, author?, notification_category?}` (Mercury also accepts `from_profile`/`from_handle`/`from_connection`) | Stock `?token=`: `4001`. Ticketed client: `{status:"queued", delivery_id, profile_home, session_id:""}` — `session_id` stays empty while no Bot Chat admission exists; `id` outside 32–64 lowercase hex answers `4090`, an unknown profile `4092`. | #325 |
+| `mcp.catalog` | revision | `{profile?}` | Stock `?token=`: `4001`. Canonical client: `{servers:[]}` — already the revised contract's deprecated empty answer; the bundled catalog is gone. | — (conforms) |
+| `mcp.servers.add` | revision | `{profile?, name, preset?, config?, bearer_token?}` | Stock `?token=`: `4001`; ticketed: `4403` (`PRIVATE`). Handler shape (in-process peer, `src/methods/tests/mcp.rs`): `{ok:true, name, server:{…}}`; a preset alone answers `4063` "Unknown MCP preset" (the catalog is empty) and `stdio` is deferred. | — (conforms) |
+| `mcp.servers.test` | revision | `{profile?, name, refresh?}` | Stock `?token=`: `4001`; ticketed: `4403` (`PRIVATE`). Handler shape (`src/methods/tests/mcp.rs`, #488): `{ok, tools, error, oauth_needed}` from a cold probe — `refresh` is accepted but ignored; unknown names answer `4064`, disabled servers `ok:false` without probing. | — (conforms) |
+| `skills.reload` | revision | `{session_id?, profile?}` | Stock `?token=`: `4001`. Canonical client: `{output:"N skills installed", result:{added:[], removed:[], total:N}}`. Gap vs the revised schema: `result.unchanged` and `result.commands` are absent (skills are read per turn, so nothing is cached to diff). | #290 |
+
 ## Prompt cache maintenance
 
 Each profile served by `gateway host` inherits the host's optional optimization plugin. Before a paid refresh the engine reloads the selected profile. A change to the model's routing rule or secret redaction makes the previous prompt ineligible.
