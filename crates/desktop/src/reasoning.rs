@@ -19,7 +19,7 @@ pub(super) fn effective(app:&Mercury)->&str{
     )
 }
 pub(super) fn short(effort:Option<&str>)->&'static str{
-    match effort.unwrap_or("medium"){"default"=>tr("Default"),"none"=>tr("Off"),"minimal"=>tr("Min"),"low"=>tr("Low"),"medium"=>tr("Med"),"high"=>tr("High"),"xhigh"=>tr("XHigh"),"max"=>tr("Max"),"ultra"=>tr("Ultra→Max"),_=>tr("Med")}
+    match effort.unwrap_or("medium"){"default"=>tr("Default"),"none"=>tr("Off"),"minimal"=>tr("Min"),"low"=>tr("Low"),"medium"=>tr("Med"),"high"=>tr("High"),"xhigh"=>tr("XHigh"),"max"=>tr("Max"),"ultra"=>tr("Ultra→Max"),"persistent"=>tr("Persistent"),_=>tr("Med")}
 }
 pub(super) fn label(app: &Mercury) -> &str {
     if !app.chat.is_remote() { return tr(app.models.reasoning_label(app.config.kind)); }
@@ -56,6 +56,9 @@ fn levels(app:&Mercury)->Vec<(&'static str, &'static str)> {
         levels.push(("default", tr("Default")));
     }
     levels.extend(LEVELS.into_iter().filter(|(wire, _)| advertised.is_empty() || advertised.iter().any(|level| level == wire)));
+    if model.as_deref().is_some_and(|model| mercury_engine::models::supports_persistent_reasoning(&app.composer_config(), model)) {
+        levels.push(("persistent", tr("Persistent")));
+    }
     levels
 }
 /// Which model the open menu belongs to: a pick made for another model or group is dropped.
@@ -308,6 +311,63 @@ mod tests {
             assert!(allows_off(&app));
             app.config.model = "route/gpt-6.1-sol".into();
             assert!(!allows_off(&app));
+        });
+    }
+
+    #[test]
+    fn persistent_is_offered_only_on_a_direct_codex_astra_route() {
+        use mercury_engine::models::Model;
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.config.kind = ProviderKind::Auto;
+            app.config.base_url = "https://chatgpt.com/backend-api/codex".into();
+            let astra = |id: &str, efforts: &[&str]| Model {
+                id: id.into(),
+                supported_parameters: vec!["reasoning_effort".into()],
+                reasoning_efforts: efforts.iter().map(|level| level.to_string()).collect(),
+                ..Default::default()
+            };
+            for id in ["gpt-6.3-astra", "gpt-6.3-astra-900k"] {
+                app.config.model = id.into();
+                app.models.catalog = vec![astra(id, &["low", "medium", "high", "persistent"])];
+                assert!(app.models.options.reasoning_effort.is_none(), "persistent is off by default");
+                assert!(levels(&app).contains(&("persistent", "Persistent")), "{id}");
+                app.reasoning.anchor = Some(Rectangle::default());
+                let _ = update(&mut app, Action::Pick("persistent"));
+                assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("persistent"), "{id}");
+                assert_eq!(label(&app), "Persistent", "{id}");
+                app.models.options.reasoning_effort = None;
+                app.reasoning.anchor = None;
+            }
+
+            app.config.model = "gpt-6.3-astra".into();
+            app.models.catalog = vec![astra("gpt-6.3-astra", &["low", "medium", "high"])];
+            assert!(!levels(&app).iter().any(|(id, _)| *id == "persistent"));
+            app.reasoning.anchor = Some(Rectangle::default());
+            let _ = update(&mut app, Action::Pick("persistent"));
+            assert!(app.models.options.reasoning_effort.is_none());
+            assert_eq!(levels(&app), [("low", "Low"), ("medium", "Medium"), ("high", "High")]);
+
+            app.config.model = "gpt-5.4".into();
+            app.models.catalog = vec![astra("gpt-5.4", &["low", "medium", "high", "persistent"])];
+            assert!(!levels(&app).iter().any(|(id, _)| *id == "persistent"));
+            let _ = update(&mut app, Action::Pick("persistent"));
+            assert!(app.models.options.reasoning_effort.is_none());
+
+            for (kind, base_url) in [
+                (ProviderKind::CliProxyApi, "https://chatgpt.com/backend-api/codex"),
+                (ProviderKind::Auto, "https://example.test/v1"),
+            ] {
+                app.config.kind = kind;
+                app.config.base_url = base_url.into();
+                app.config.model = "gpt-6.3-astra".into();
+                app.models.catalog = vec![astra("gpt-6.3-astra", &["low", "medium", "high", "persistent"])];
+                let choices = levels(&app);
+                assert!(choices.contains(&("low", "Low")), "{kind:?} keeps ordinary efforts");
+                assert!(!choices.iter().any(|(id, _)| *id == "persistent"), "{kind:?} at {base_url}");
+                let _ = update(&mut app, Action::Pick("persistent"));
+                assert!(app.models.options.reasoning_effort.is_none(), "{kind:?} at {base_url}");
+            }
         });
     }
 }

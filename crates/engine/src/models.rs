@@ -580,6 +580,17 @@ pub fn cached_catalog(config: &Config) -> Option<Vec<Model>> {
     cliproxyapi::cached_catalog(config)
 }
 
+/// True when the final route is a direct Codex OAuth route and the model
+/// supports opt-in Persistent reasoning (Astra and its `-900k` variant).
+pub fn supports_persistent_reasoning(config: &Config, model: &Model) -> bool {
+    config.kind == ProviderKind::Auto
+        && accounts::for_base_url(&config.base_url)
+            .is_some_and(|provider| provider.id == "openai-codex")
+        && crate::provider::is_persistent_model(&model.id)
+        && (model.reasoning_efforts.is_empty()
+            || model.reasoning_efforts.iter().any(|level| level == "persistent"))
+}
+
 /// GET /models only: selecting or inspecting a model never invokes inference.
 pub async fn discover(config: Config) -> Result<Vec<Model>> {
     list_catalog(config, true).await
@@ -1043,6 +1054,38 @@ mod tests {
     fn a_default_native_route_is_empty() {
         assert!(NativeRoute::default().is_empty());
         assert!(!NativeRoute { reasoning_efforts: vec!["low".into()], ..Default::default() }.is_empty());
+    }
+
+    #[test]
+    fn persistent_reasoning_needs_a_direct_codex_astra_route() {
+        let codex = Config {
+            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            kind: ProviderKind::Auto,
+            ..Config::default()
+        };
+        let astra = |efforts: &[&str]| Model {
+            id: "gpt-6.3-astra".into(),
+            reasoning_efforts: efforts.iter().map(|effort| effort.to_string()).collect(),
+            ..Model::default()
+        };
+        assert!(supports_persistent_reasoning(&codex, &astra(&["persistent"])));
+        assert!(supports_persistent_reasoning(&codex, &astra(&["low", "persistent"])));
+        assert!(supports_persistent_reasoning(&codex, &astra(&[])), "empty catalog efforts offer it");
+        let wide = Model { id: "gpt-6.3-astra-900k".into(), reasoning_efforts: vec!["persistent".into()], ..Model::default() };
+        assert!(supports_persistent_reasoning(&codex, &wide));
+        assert!(!supports_persistent_reasoning(&codex, &astra(&["low", "medium", "high"])),
+            "a non-empty efforts list without persistent hides it");
+        let gpt54 = Model { id: "gpt-5.4".into(), reasoning_efforts: vec!["persistent".into()], ..Model::default() };
+        assert!(!supports_persistent_reasoning(&codex, &gpt54), "the model itself must support it");
+        for (kind, base_url) in [
+            (ProviderKind::CliProxyApi, "https://chatgpt.com/backend-api/codex"),
+            (ProviderKind::OpenCodeGo, "https://chatgpt.com/backend-api/codex"),
+            (ProviderKind::Auto, "https://example.test/v1"),
+        ] {
+            let config = Config { base_url: base_url.into(), kind, ..Config::default() };
+            assert!(!supports_persistent_reasoning(&config, &astra(&["persistent"])),
+                "{kind:?} at {base_url} is not a direct Codex route");
+        }
     }
 
     #[tokio::test]
