@@ -199,6 +199,8 @@ A Rust application embedding the engine can call [`ProcessControls::subscribe_to
 
 Without a reservation, keep polling. Dropping a receiver discards its pending events. After a restart, check the saved process result. External notifications, heartbeats and launch-time notification requests remain unsupported.
 
+On Linux, a command started by the gateway runs with a raised `oom_score_adj`, and every process it starts inherits that score. When a memory limit is reached, the kernel therefore kills a process from the command instead of the gateway, and the terminal call still returns its result.
+
 ## After an unexpected exit
 
 The main window records that it is running in the profile folder, and removes the record when you quit or hand the app to the installer. If the record is still there at the next launch, the previous window did not reach a clean exit. Once the main window is usable, one notice above every screen names the local profile folder, which holds the diagnostics and saved state (the same folder **Settings → Connections → Diagnostics → Open logs** reveals). Dismiss the notice after checking it.

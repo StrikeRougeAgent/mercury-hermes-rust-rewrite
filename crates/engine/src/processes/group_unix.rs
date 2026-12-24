@@ -94,7 +94,39 @@ impl CommandWrapper for GroupKillOnDrop {
     }
 }
 
+/// `oom_score_adj` for processes started by a gateway command. A higher score
+/// makes the kernel kill the command's process under memory pressure before
+/// the gateway that owns it.
+#[cfg(target_os = "linux")]
+const COMMAND_OOM_SCORE_ADJ: &str = "1000\n";
+
+/// Raise the OOM preference of the command and everything it starts. The
+/// kernel passes `oom_score_adj` through fork and exec, so one write before
+/// the first program runs covers the whole process tree.
+#[cfg(target_os = "linux")]
+fn raise_command_oom_score(command: &mut CommandWrap) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the closure runs in the child after fork and before exec. It
+    // only calls libc open, write and close on a static path and buffer.
+    unsafe {
+        command.command_mut().as_std_mut().pre_exec(|| {
+            let path = b"/proc/self/oom_score_adj\0";
+            // Failing to open or write leaves the inherited score; the
+            // command still runs rather than being refused.
+            let score = COMMAND_OOM_SCORE_ADJ.as_bytes();
+            let fd = libc::open(path.as_ptr().cast(), libc::O_WRONLY);
+            let _ = libc::write(fd, score.as_ptr().cast(), score.len());
+            let _ = libc::close(fd);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn raise_command_oom_score(_command: &mut CommandWrap) {}
+
 pub(super) fn wrap(command: &mut CommandWrap) {
+    raise_command_oom_score(command);
     command.wrap(process_wrap::tokio::ProcessGroup::leader());
     command.wrap(GroupKillOnDrop);
 }
@@ -103,6 +135,35 @@ pub(super) fn wrap(command: &mut CommandWrap) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn commands_outrank_the_gateway_for_the_oom_killer() {
+        use tokio::io::AsyncReadExt;
+        // `cat` runs below the shell, so the score proves inheritance through
+        // fork and exec rather than only the process that received the write.
+        let mut command = CommandWrap::with_new("/bin/bash", |cmd| {
+            cmd.args(["-c", "sh -c 'cat /proc/self/oom_score_adj'"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+        });
+        super::super::wrap_process_group(&mut command);
+        let mut child = command.spawn().expect("spawn scored command");
+        let mut stdout = child.stdout().take().expect("command stdout");
+        let mut text = String::new();
+        stdout.read_to_string(&mut text).await.expect("read oom score");
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("command exits within bound")
+            .expect("wait for command");
+        assert!(status.success(), "scored command must exit successfully");
+        assert_eq!(
+            text.trim(),
+            "1000",
+            "command processes must outrank the gateway for the OOM killer"
+        );
+    }
 
     #[tokio::test]
     async fn dropping_the_child_kills_the_whole_process_group() {
