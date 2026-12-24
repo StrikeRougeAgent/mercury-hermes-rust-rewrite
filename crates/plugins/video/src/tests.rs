@@ -165,6 +165,83 @@ async fn subsecond_and_long_clips_produce_a_single_bounded_jpeg() {
     );
 }
 
+#[tokio::test]
+async fn cancelled_and_failed_decodes_release_their_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let leftovers = || std::fs::read_dir(dir.path()).unwrap().count();
+    let input = b"0000ftypfixture";
+    let cancel = CancellationToken::new();
+    let missing = OsStr::new("mercury-no-such-decoder");
+    let error = decode_in(
+        input,
+        &cancel,
+        missing,
+        Duration::from_secs(5),
+        dir.path().to_path_buf(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("FFmpeg"), "{error}");
+    assert_eq!(leftovers(), 0);
+    #[cfg(windows)]
+    let quitter = OsStr::new("cmd");
+    #[cfg(not(windows))]
+    let quitter = OsStr::new("false");
+    for timeout in [Duration::from_secs(10), Duration::ZERO] {
+        assert!(
+            decode_in(input, &cancel, quitter, timeout, dir.path().to_path_buf())
+                .await
+                .is_err()
+        );
+        assert_eq!(leftovers(), 0);
+    }
+    let pending = decode_in(
+        input,
+        &cancel,
+        quitter,
+        Duration::from_secs(10),
+        dir.path().to_path_buf(),
+    );
+    let (result, ()) = tokio::join!(biased; pending, async { cancel.cancel() });
+    assert!(result.err().unwrap().to_string().contains("cancelled"));
+    assert_eq!(leftovers(), 0);
+}
+
+#[tokio::test]
+async fn a_subsecond_clip_survives_review_for_the_selected_route() {
+    if !std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        eprintln!("Skipping real MP4 clips because FFmpeg is unavailable");
+        return;
+    }
+    let board = storyboard(&clip("0.2"), &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(board.frames, 1);
+    let preview = qualify::ReviewedPreview {
+        storyboard: board.clone(),
+        decoder_version: "fixture".into(),
+        codec: "h264".into(),
+        session_id: "session-9".into(),
+        model: "model-z".into(),
+        audio_omitted: true,
+    };
+    let route = qualify::RouteCapability {
+        plugin_enabled: true,
+        protocol: "responses".into(),
+        supports_vision: true,
+        session_id: "session-9".into(),
+        model: "model-z".into(),
+    };
+    let sent = qualify::submit_reviewed(&route, &preview, true).unwrap();
+    assert_eq!(sent.frames, 1);
+    assert!(!sent.audio_included);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn interrupted_decodes_do_not_return_partial_frames() {
