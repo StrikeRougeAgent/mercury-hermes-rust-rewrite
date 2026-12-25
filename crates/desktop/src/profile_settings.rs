@@ -1187,12 +1187,19 @@ fn recall_row(app: &Mercury, state: &State, page: View, dark: bool) -> Option<El
         return None;
     }
     let root = recall_root(app)?.to_owned();
-    let control = if state.recall.saving() {
+    let control: Element<'static, Message> = if state.recall.saving() {
         text(tr("Saving…")).size(13).into()
     } else {
         super::settings::switch(state.recall.enabled(), move |on| {
             recall_message(recall::Action::Toggle(root.clone(), on))
         }, dark)
+    };
+    let control = if let Some(retry) = state.recall.retry_action() {
+        let retry = button(text(tr("Retry")).size(12))
+            .padding([4, 9]).on_press(recall_message(retry)).style(ui::quiet_button);
+        row![retry, control].spacing(10).align_y(Alignment::Center).into()
+    } else {
+        control
     };
     Some(super::settings::card_row(tr("Suggest sent prompts"),
         tr("Save eligible prompts in this profile’s local history. Turning this off stops reads and writes and clears suggestions."),
@@ -1260,10 +1267,15 @@ fn recall_action(app: &mut Mercury, action: recall::Action) -> Task<Message> {
         return Task::none();
     }
     let Some(root) = recall_root(app).map(Path::to_owned) else { return Task::none(); };
+    let active = app.settings_view == View::Chat && std::ptr::eq(settings(app), &app.profile_settings);
     match action {
-        Toggle(path, enabled) if path == root && app.settings_view == View::Chat
-            && std::ptr::eq(settings(app), &app.profile_settings) => {
+        Toggle(path, enabled) if active && path == root => {
             return app.profile_settings.recall.toggle(root, enabled).map(recall_message);
+        }
+        Retry(revision) if active => {
+            if let Some(conn) = app.chat.connection() {
+                return app.profile_settings.recall.retry(&root, conn, revision).map(recall_message);
+            }
         }
         Loaded(id, entries) => {
             if let Some(conn) = app.chat.connection() {

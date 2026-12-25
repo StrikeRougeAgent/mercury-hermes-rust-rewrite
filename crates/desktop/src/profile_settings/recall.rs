@@ -17,6 +17,7 @@ pub(crate) enum Action {
     Toggle(PathBuf, bool),
     Saved(PathBuf, Uuid, bool),
     Loaded(Uuid, Option<Vec<String>>),
+    Retry(Uuid),
     Accept(Ticket),
     Dismiss(Ticket),
 }
@@ -196,7 +197,28 @@ impl State {
         }
         self.loaded = true;
         self.unavailable = entries.is_none();
+        if self.unavailable {
+            self.pending = None;
+        }
         self.entries = entries.unwrap_or_default();
+    }
+
+    pub(crate) fn retry_action(&self) -> Option<Action> {
+        (self.loaded && self.unavailable).then_some(Action::Retry(self.revision))
+    }
+
+    pub(crate) fn retry(
+        &mut self,
+        root: &Path,
+        conn: Arc<Connection>,
+        revision: Uuid,
+    ) -> Task<Action> {
+        if revision != self.revision || self.retry_action().is_none() || !self.current(root, &conn)
+        {
+            return Task::none();
+        }
+        // Read only. A failed acknowledgement must never resubmit the prompt.
+        self.request(conn, self.consent.unwrap(), None)
     }
 
     pub(crate) fn begin(&mut self, id: &str, composer: bool) {

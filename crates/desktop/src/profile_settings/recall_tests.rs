@@ -309,14 +309,6 @@ async fn only_a_current_composer_acknowledgement_can_schedule_a_write() {
     no_write(state, "capture");
     state.begin("draft", true);
     no_write(state, "other");
-    state.begin("in flight", true);
-    state.receive(&root, &conn, revision, None);
-    assert!(state.unavailable);
-    no_write(state, "in flight");
-    state.begin("unsupported", true);
-    assert!(state.pending.is_none());
-
-    state.receive(&root, &conn, revision, Some(vec![SENT.into()]));
     state.begin("revoked", true);
     history::set_enabled(&root, false).unwrap();
     history::set_enabled(&root, true).unwrap();
@@ -331,6 +323,163 @@ async fn only_a_current_composer_acknowledgement_can_schedule_a_write() {
             .unwrap()
             .is_empty()
     );
+    window.dispatch(Message::Close);
+}
+
+// Boot Desktop on the actual home returned by named-profile import. The parent
+// owns the temporary registries until the isolated window has finished.
+fn launch_imported_profile() {
+    use mercury_library::Library;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = Library::open(temp.path().join("source")).unwrap();
+    let profile = source.create_profile("work").unwrap().path;
+    history::set_enabled(&profile, true).unwrap();
+    let prior = history::consent(&profile).unwrap();
+    let archive = temp.path().join("work.tar.gz");
+    source.export_profile("work", &archive).unwrap();
+
+    let receiver = Library::open(temp.path().join("receiver")).unwrap();
+    let name = receiver.import_profile(&archive).unwrap();
+    let imported = receiver.profile_path(&name).unwrap();
+    assert!(history::consent(&imported).is_none());
+    assert!(!crate::interaction_tests::in_profile_with(&[
+        ("MERCURY_DATA_DIR", imported.to_str().unwrap()),
+        ("MERCURY_TEST_PRIOR_RECALL", &prior.to_string()),
+    ]));
+    assert_eq!(history::consent(&profile), Some(prior));
+}
+
+#[tokio::test]
+async fn an_imported_profile_needs_the_receiving_owners_consent() {
+    let Ok(prior) = std::env::var("MERCURY_TEST_PRIOR_RECALL") else {
+        launch_imported_profile();
+        return;
+    };
+    assert!(in_isolated_profile());
+    let (_gateway, _owner) = fixture().await;
+    let mut window = Window::new();
+    window
+        .until(|app| app.chat.ready && app.current.is_some())
+        .await;
+    let root = window.app.library.as_ref().unwrap().root().to_owned();
+    let conn = window.app.chat.connection().unwrap();
+    assert!(!recall(&window).enabled());
+    let methods = conn
+        .recall_request("rpc.discover", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        methods["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|method| { !method.as_str().unwrap().starts_with("prompt.history.") })
+    );
+    window.send("Before opting in");
+    window
+        .until(|app| !app.running && app.history.turns.len() == 1)
+        .await;
+    assert!(!root.join(history::HISTORY).exists());
+
+    window.app.settings_view = View::Chat;
+    window.dispatch(recall_message(Action::Toggle(root.clone(), true)));
+    window.until(|app| app.profile_settings.recall.loaded).await;
+    let fresh = history::consent(&root).unwrap();
+    assert_ne!(fresh.to_string(), prior);
+    assert!(supported(
+        &conn
+            .recall_request("rpc.discover", json!({}))
+            .await
+            .unwrap()
+    ));
+    assert!(
+        conn.recall_request(
+            "prompt.history.add",
+            json!({"text":"stale", "generation":prior}),
+        )
+        .await
+        .is_none()
+    );
+    window.send(SENT);
+    window
+        .until(|app| !app.running && !app.profile_settings.recall.entries.is_empty())
+        .await;
+    assert_eq!(history::list_for(&root, fresh).unwrap(), [SENT]);
+    window.dispatch(Message::Close);
+}
+
+#[tokio::test]
+async fn retry_reads_after_a_failed_lookup_on_the_same_connection() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let (_gateway, _owner) = fixture().await;
+    let mut window = Window::new();
+    window
+        .until(|app| app.chat.ready && app.current.is_some())
+        .await;
+    let root = window.app.library.as_ref().unwrap().root().to_owned();
+    let conn = window.app.chat.connection().unwrap();
+    let socket = conn.recall_socket();
+    let path = root.join(history::HISTORY);
+    std::fs::create_dir(&path).unwrap();
+    window.app.settings_view = View::Chat;
+    window.dispatch(recall_message(Action::Toggle(root.clone(), true)));
+    window
+        .until(|app| app.profile_settings.recall.unavailable)
+        .await;
+    let consent = history::consent(&root).unwrap();
+    let failed = recall(&window).revision;
+
+    let state = &mut window.app.profile_settings.recall;
+    state.begin("unsupported", true);
+    assert!(state.pending.is_none());
+    let idle = state.sync(Some(&root), Some(conn.clone()), true);
+    assert!(iced_runtime::task::into_stream(idle).is_none());
+    std::fs::remove_dir(path).unwrap();
+    assert!(history::add_for(&root, consent, SENT).unwrap());
+
+    let row = crate::profile_settings::recall_row(
+        &window.app,
+        &window.app.profile_settings,
+        View::Chat,
+        true,
+    )
+    .unwrap();
+    let retry = click_label(row, "Retry").pop().unwrap();
+    window.app.settings_view = View::Models;
+    window.dispatch(retry.clone());
+    assert_eq!(recall(&window).revision, failed);
+    window.app.settings_view = View::Chat;
+    window.dispatch(retry.clone());
+    let revision = recall(&window).revision;
+    assert_ne!(revision, failed);
+    window.dispatch(retry.clone());
+    window.until(|app| app.profile_settings.recall.loaded).await;
+    window.dispatch(recall_message(Action::Loaded(failed, None)));
+    window.dispatch(retry.clone());
+    assert_eq!(recall(&window).revision, revision);
+    assert!(!recall(&window).unavailable);
+    assert!(recall(&window).retry_action().is_none());
+    assert_eq!(recall(&window).entries, [SENT]);
+    assert_eq!(history::consent(&root), Some(consent));
+    assert!(!socket.has_changed().unwrap());
+    assert!(Arc::ptr_eq(&conn, &window.app.chat.connection().unwrap()));
+
+    // A later failure must discard an in-flight send and reject an old Retry.
+    let state = &mut window.app.profile_settings.recall;
+    state.begin("in-flight", true);
+    assert_eq!(state.pending.as_deref(), Some("in-flight"));
+    state.receive(&root, &conn, revision, None);
+    assert!(state.pending.is_none());
+    window.dispatch(retry);
+    assert_eq!(recall(&window).revision, revision);
+    let latest = recall(&window).retry_action().unwrap();
+    history::set_enabled(&root, false).unwrap();
+    let task = crate::profile_settings::recall_action(&mut window.app, latest);
+    assert!(iced_runtime::task::into_stream(task).is_none());
+    assert_eq!(recall(&window).revision, revision);
     window.dispatch(Message::Close);
 }
 

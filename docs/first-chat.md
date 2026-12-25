@@ -97,7 +97,9 @@ When a remote machine is connected, choose **All connected machines** in the sid
 
 ## Reuse a prompt in another local chat
 
-In builds with the [optional prompt history plugin](../crates/gateway/README.md#owner-prompt-history), open **Settings → Chat** and turn on **Suggest sent prompts**. This is off by default. **Personality** is still available independently.
+In builds with the [optional prompt history plugin](../crates/gateway/README.md#owner-prompt-history), open **Settings → Chat** and turn on **Suggest sent prompts**. This is off by default, including after a named profile import. **Personality** is still available independently.
+
+If the gateway cannot load suggestions, **Retry** in **Settings → Chat** checks the same connection again. It reads history without resending any prompt.
 
 Type the start of a prompt you sent from the composer. **Use suggestion** fills in the draft. Review it and press **Send** when ready. **Dismiss** hides that suggestion until you edit the draft. These controls leave normal typing and input method shortcuts alone.
 

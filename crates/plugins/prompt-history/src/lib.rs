@@ -13,7 +13,8 @@ use std::{
 mod windows;
 use uuid::Uuid;
 
-const HISTORY: &str = ".hermes_history";
+/// Profile-relative file name shared with prompt_toolkit clients.
+pub const HISTORY: &str = ".hermes_history";
 const PREFERENCE: &str = ".mercury-prompt-recall";
 const LOCK: &str = ".mercury-prompt-recall.lock";
 const MAX_BYTES: usize = 2 * 1024 * 1024;
