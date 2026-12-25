@@ -9,6 +9,7 @@ use std::{
     path::Path,
 };
 #[cfg(windows)]
+#[path = "permissions.windows.rs"]
 mod windows;
 use uuid::Uuid;
 
@@ -44,6 +45,13 @@ pub fn set_enabled(root: &Path, enabled: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn has_private_mode(mode: u32) -> bool {
+    // Ignore the file type but include set-ID and sticky bits. A read of an
+    // already private history file should not change its permissions.
+    mode & 0o7777 == 0o600
+}
+
 fn open(path: &Path, lock: bool) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(lock).create(lock);
@@ -52,13 +60,13 @@ fn open(path: &Path, lock: bool) -> std::io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            .custom_flags(std::ops::BitOr::bitor(libc::O_NONBLOCK, libc::O_NOFOLLOW));
     }
     #[cfg(windows)]
     windows::configure(&mut options, lock);
     let file = options.open(path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.is_symlink() {
+    if !metadata.is_file() {
         return Err(ErrorKind::InvalidData.into());
     }
     #[cfg(unix)]
@@ -68,7 +76,7 @@ fn open(path: &Path, lock: bool) -> std::io::Result<File> {
         if metadata.nlink() != 1 || metadata.uid() != unsafe { libc::geteuid() } {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        if metadata.mode() & 0o7777 != 0o600 {
+        if !has_private_mode(metadata.mode()) {
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
     }
@@ -142,10 +150,11 @@ fn latest(root: &Path) -> Result<Vec<String>> {
     let records = if start == 0 {
         &data[..]
     } else {
-        let Some(i) = data.windows(2).position(|pair| pair == b"\n#") else {
+        let Some(boundary) = data.windows(2).position(|pair| pair == b"\n#") else {
             return Ok(Vec::new());
         };
-        &data[i + 1..]
+        // Keep the complete separator even when it starts at byte zero.
+        &data[boundary..]
     };
     Ok(parse(std::str::from_utf8(records)?))
 }

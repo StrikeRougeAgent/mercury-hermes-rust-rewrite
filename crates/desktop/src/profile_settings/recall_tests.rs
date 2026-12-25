@@ -231,3 +231,145 @@ fn unsupported_and_half_implemented_gateways_cannot_receive_prompts() {
     let payload = recall_message(Action::Loaded(Uuid::new_v4(), Some(vec!["private".into()])));
     assert!(!format!("{payload:?}").contains("private"));
 }
+
+#[tokio::test]
+async fn only_a_ready_local_composer_can_show_a_longer_matching_prompt() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let (_gateway, _owner) = fixture().await;
+    let mut window = enabled_window().await;
+    let revision = recall(&window).revision;
+    let entries = vec![
+        "Different".to_owned(),
+        "Out".to_owned(),
+        SENT.to_owned(),
+        "/help me".to_owned(),
+    ];
+    window.dispatch(recall_message(Action::Loaded(revision, Some(entries))));
+    for hidden in ["", " ", "/", "/he", "Outline our next release", "Missing"] {
+        edit(&mut window, hidden);
+        assert!(suggested(&window.app).is_none(), "{hidden:?}");
+    }
+    edit(&mut window, "Out");
+    assert_eq!(suggested(&window.app).unwrap().1, SENT);
+    let stale_dismiss = click(&window, "Dismiss");
+    edit(&mut window, "Outl");
+    window.dispatch(stale_dismiss);
+    assert_eq!(suggested(&window.app).unwrap().1, SENT);
+
+    let app = &mut window.app;
+    app.chat.ready = false;
+    assert!(suggested(app).is_none());
+    app.chat.ready = true;
+    app.chat.submitting = true;
+    assert!(suggested(app).is_none());
+    app.chat.submitting = false;
+    app.screen = Screen::Cron;
+    assert!(suggested(app).is_none());
+    app.screen = Screen::Chat;
+    app.composer_menu = true;
+    assert!(suggested(app).is_none());
+    app.composer_menu = false;
+    app.voice.recording = true;
+    assert!(suggested(app).is_none());
+    app.voice.recording = false;
+    app.profile_settings.recall.loaded = false;
+    assert!(suggested(app).is_none());
+    app.profile_settings.recall.loaded = true;
+    app.profile_settings.passive = true;
+    assert!(suggested(app).is_none());
+    app.profile_settings.passive = false;
+    app.connections.config.mode = crate::connections::Mode::Remote;
+    assert!(suggested(app).is_none());
+    app.connections.config.mode = crate::connections::Mode::Local;
+    assert_eq!(suggested(app).unwrap().1, SENT);
+    assert_eq!(app.composer.text(), "Outl");
+    window.dispatch(Message::Close);
+}
+
+#[tokio::test]
+async fn only_a_current_composer_acknowledgement_can_schedule_a_write() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let (_gateway, _owner) = fixture().await;
+    let mut window = enabled_window().await;
+    let root = window.app.library.as_ref().unwrap().root().to_owned();
+    let conn = window.app.chat.connection().unwrap();
+    let state = &mut window.app.profile_settings.recall;
+    let revision = state.revision;
+    let no_write = |state: &mut State, id: &str| {
+        let task = state.sent(&root, conn.clone(), id, Some(SENT));
+        assert!(iced_runtime::task::into_stream(task).is_none());
+        assert_eq!(state.revision, revision);
+    };
+    state.begin("capture", false);
+    assert!(state.pending.is_none());
+    no_write(state, "capture");
+    state.begin("draft", true);
+    no_write(state, "other");
+    state.begin("in flight", true);
+    state.receive(&root, &conn, revision, None);
+    assert!(state.unavailable);
+    no_write(state, "in flight");
+    state.begin("unsupported", true);
+    assert!(state.pending.is_none());
+
+    state.receive(&root, &conn, revision, Some(vec![SENT.into()]));
+    state.begin("revoked", true);
+    history::set_enabled(&root, false).unwrap();
+    history::set_enabled(&root, true).unwrap();
+    no_write(state, "revoked");
+    assert!(state.suggestion(&root, &conn, "chat", 1, "Out").is_none());
+    state.load(&root);
+    assert!(state.entries.is_empty() && state.binding.is_none());
+    state.begin("offline", true);
+    assert!(state.pending.is_none());
+    assert!(
+        history::list_for(&root, history::consent(&root).unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    window.dispatch(Message::Close);
+}
+
+#[tokio::test]
+async fn passive_settings_and_late_save_actions_cannot_change_the_active_owner() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let (_gateway, _owner) = fixture().await;
+    let mut window = enabled_window().await;
+    let root = window.app.library.as_ref().unwrap().root().to_owned();
+    let other = tempfile::tempdir().unwrap();
+    let passive = crate::profile_settings::State::load_for_agent(&root);
+    assert!(!passive.recall.enabled());
+    let active = crate::profile_settings::State::load(&root);
+    assert!(active.recall.enabled());
+    let app = &mut window.app;
+    let row = crate::profile_settings::recall_row;
+    assert!(row(app, &passive, View::Chat, false).is_none());
+    assert!(row(app, &app.profile_settings, View::Models, false).is_none());
+    for (page, path) in [
+        (View::Models, root.clone()),
+        (View::Chat, other.path().to_owned()),
+    ] {
+        app.settings_view = page;
+        let task = crate::profile_settings::recall_action(app, Action::Toggle(path, false));
+        assert!(iced_runtime::task::into_stream(task).is_none());
+        assert!(app.profile_settings.recall.enabled());
+    }
+    let generation = Uuid::new_v4();
+    app.profile_settings.recall.saving = Some(generation);
+    for (path, id) in [
+        (other.path().to_owned(), generation),
+        (root.clone(), Uuid::new_v4()),
+    ] {
+        let _ = crate::profile_settings::recall_action(app, Action::Saved(path, id, true));
+        assert!(app.profile_settings.recall.saving());
+    }
+    let _ = crate::profile_settings::recall_action(app, Action::Saved(root, generation, true));
+    assert!(!app.profile_settings.recall.saving());
+    window.dispatch(Message::Close);
+}

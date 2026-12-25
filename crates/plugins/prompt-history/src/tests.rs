@@ -168,3 +168,82 @@ fn owner_only_on_create_read_and_replacement_and_never_follow_links() -> Result<
     assert_eq!(fs::read(original)?, contents);
     Ok(())
 }
+
+#[test]
+fn a_missing_or_malformed_preference_never_grants_access() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    set_enabled(root, false)?;
+    set_enabled(root, true)?;
+    let original = consent(root).unwrap();
+    let preference = root.join(PREFERENCE);
+    for bytes in [vec![0; 15], vec![0; 17]] {
+        fs::write(&preference, bytes)?;
+        assert!(consent(root).is_none());
+        assert!(list_for(root, original).is_err());
+        assert!(add_for(root, original, "draft").is_err());
+    }
+    fs::remove_file(&preference)?;
+    fs::create_dir(&preference)?;
+    assert!(set_enabled(root, false).is_err());
+    assert!(!root.join(HISTORY).exists());
+    Ok(())
+}
+
+#[test]
+fn the_byte_limit_includes_headers_and_keeps_the_last_complete_record() {
+    // 512 records of exactly 4 KiB fill the 2 MiB budget. Each prompt
+    // uses multibyte characters so it still fits the character limit.
+    let mut entries = Vec::new();
+    for i in 0..512 {
+        let prefix = format!("{i:04}");
+        let spare = 4096 - "\n# Mercury\n+\n".len() - prefix.len();
+        let text = prefix + &"🍓".repeat(spare / 4) + &"x".repeat(spare % 4);
+        assert!(text.chars().count() <= MAX_CHARS);
+        entries.push(text);
+    }
+    let exact = encode(&entries);
+    assert_eq!(exact.len(), 2 * 1024 * 1024);
+    entries.push("one record too many".to_owned());
+    assert_eq!(encode(&entries), exact);
+}
+
+#[test]
+fn input_limits_accept_full_width_unicode_and_only_safe_spacing() {
+    let full = "🍓".repeat(2_000);
+    assert!(eligible(&full));
+    assert!(!eligible(&format!("{full}x")));
+    assert!(!eligible(&"x".repeat(2_001)));
+    assert!(eligible("one\ttwo\nthree"));
+    for text in ["", " \t\n", "a\0b", "x\u{1b}y", "one\rtwo"] {
+        assert!(!eligible(text), "unexpected entry {text:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn directories_are_refused_and_only_mode_0600_skips_chmod() -> Result<()> {
+    let dir = tempdir()?;
+    assert!(open(dir.path(), false).is_err());
+    assert!(has_private_mode(0o100600));
+    for mode in [0o100400, 0o100640, 0o100604, 0o101600, 0o102600, 0o104600] {
+        assert!(!has_private_mode(mode), "{mode:o}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_complete_entry_at_the_start_of_the_read_window_is_kept() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path();
+    set_enabled(root, true)?;
+    // The tail starts at the newline before the first complete record.
+    // Fill the final comment to the boundary without creating a giant prompt.
+    let mut data = b"+partial\n# date\n+kept\n#".to_vec();
+    data.resize(b"+partial".len() + MAX_BYTES, b'-');
+    fs::write(root.join(HISTORY), data)?;
+    assert_eq!(list(root)?, ["kept"]);
+    fs::write(root.join(HISTORY), vec![b'x'; MAX_BYTES + 1])?;
+    assert!(list(root)?.is_empty());
+    Ok(())
+}
