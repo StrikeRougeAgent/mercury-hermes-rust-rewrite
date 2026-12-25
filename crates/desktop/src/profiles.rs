@@ -166,6 +166,10 @@ pub(super) fn with_owner(app: &mut Mercury, run: impl FnOnce(&mut Mercury) -> Ta
 pub(super) fn settings_action(app: &mut Mercury, action: super::profile_settings::Action) -> Task<Message> {
     use super::profile_settings::{update, Action::*};
     let root = match &action {
+        // A sent prompt belongs to the window's active private owner, never
+        // to another agent whose preferences happen to be on screen.
+        #[cfg(feature = "prompt-history")]
+        Recall(_) => return update(app, action),
         MemoryProvidersLoaded(root, ..) | MemoryProviderSet(root, ..) => root,
         _ => return with_owner(app, |app| update(app, action)),
     };

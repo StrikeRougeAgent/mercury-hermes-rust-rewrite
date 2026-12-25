@@ -1085,6 +1085,8 @@ impl Mercury {
         }
         let id = retry.map(|pending| pending.id.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        #[cfg(feature = "prompt-history")]
+        self.profile_settings.recall.begin(&id, origin == Origin::Composer);
         self.chat.pending = Some(PendingSubmission { id: id.clone(), params: params.clone(), origin });
         self.chat.submitting = true;
         self.chat.submission_generation = self.chat.submission_generation.wrapping_add(1);
@@ -1713,6 +1715,11 @@ impl Mercury {
             self.tabs.committed(&current.id);
         }
         self.save_tabs();
+        #[cfg(feature = "prompt-history")]
+        {
+            let task = crate::profile_settings::recall_sent(self, &id, pending.params["text"].as_str());
+            self.chat.tasks.push(task);
+        }
         self.follow_submission()
     }
     fn apply_projects(&mut self, result: Result<Value, String>) {

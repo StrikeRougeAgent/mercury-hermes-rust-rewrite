@@ -9,6 +9,7 @@ name = "mercury"
 path = "src/main.rs"
 
 [features]
+prompt-history = ["mercury-gateway/prompt-history", "dep:mercury-local-prompt-history-plugin"]
 warlock = ["mercury-gateway/warlock", "mercury-engine/warlock"]
 default = ["reliquary", "onboarding-guide"]
 onboarding-guide = ["dep:mercury-onboarding-plugin"]
@@ -19,6 +20,7 @@ ui-test = []
 video-frames = ["dep:mercury-video-plugin"]
 
 [dependencies]
+mercury-local-prompt-history-plugin = { path = "../plugins/prompt-history", optional = true }
 global-hotkey = "0.10"
 anyhow.workspace = true
 mercury-engine = { path = "../engine" }

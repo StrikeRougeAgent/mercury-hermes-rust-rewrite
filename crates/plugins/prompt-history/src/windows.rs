@@ -1,0 +1,269 @@
+//! Private history files, including the temporary file before its first byte.
+//! Inspect the opened object, never a second lookup of its path.
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, ErrorKind},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::Path,
+    ptr,
+};
+use windows_sys::Win32::{
+    Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
+    Security::{
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce,
+        Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo},
+        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
+        GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
+        TOKEN_QUERY, TOKEN_USER, TokenUser,
+    },
+    Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ALL_ACCESS,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+        WRITE_DAC,
+    },
+    System::{
+        SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
+        Threading::{GetCurrentProcess, OpenProcessToken},
+    },
+};
+
+fn check(ok: i32) -> io::Result<()> {
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn status(code: u32) -> io::Result<()> {
+    if code != 0 {
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    Ok(())
+}
+
+// TOKEN_USER points into its own trailing buffer. Keep that allocation fixed
+// for both the owner comparison and construction of the single allow entry.
+#[repr(C)]
+#[derive(Default)]
+struct User {
+    token: TOKEN_USER,
+    sid: [u32; SECURITY_MAX_SID_SIZE as usize / 4],
+}
+
+impl User {
+    fn current() -> io::Result<Box<Self>> {
+        let mut user = Box::<Self>::default();
+        let mut token = ptr::null_mut();
+        let mut bytes = 0;
+        // SAFETY: the process pseudo handle is borrowed. The returned handle
+        // is owned and the aligned buffer holds TOKEN_USER plus any valid SID.
+        unsafe {
+            check(OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY,
+                &mut token,
+            ))?;
+            let token = OwnedHandle::from_raw_handle(token);
+            check(GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                ptr::from_mut(&mut *user).cast(),
+                size_of::<Self>() as u32,
+                &mut bytes,
+            ))?;
+        }
+        Ok(user)
+    }
+
+    fn sid(&self) -> PSID {
+        self.token.User.Sid
+    }
+
+    fn acl(&self) -> io::Result<Box<[u32; 32]>> {
+        // 128 aligned bytes hold the ACL header, one allow ACE and a maximum SID.
+        let mut buf = Box::new([0u32; 32]);
+        let acl = buf.as_mut_ptr().cast();
+        // SAFETY: the ACL API copies the SID into the checked buffer.
+        unsafe {
+            check(InitializeAcl(acl, size_of_val(&*buf) as u32, ACL_REVISION))?;
+            check(AddAccessAllowedAce(
+                acl,
+                ACL_REVISION,
+                FILE_ALL_ACCESS,
+                self.sid(),
+            ))?;
+        }
+        Ok(buf)
+    }
+}
+
+pub(super) fn create(path: &Path) -> io::Result<File> {
+    let mut name: Vec<_> = path.as_os_str().encode_wide().collect();
+    if name.contains(&0) {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    name.push(0);
+    let user = User::current()?;
+    let acl = user.acl()?;
+    let mut descriptor = SECURITY_DESCRIPTOR::default();
+    let sd = ptr::from_mut(&mut descriptor).cast();
+    // SAFETY: the descriptor borrows the SID and ACL until CreateFileW returns.
+    // CREATE_NEW prevents a pre-existing file from bypassing the descriptor.
+    unsafe {
+        check(InitializeSecurityDescriptor(
+            sd,
+            SECURITY_DESCRIPTOR_REVISION,
+        ))?;
+        check(SetSecurityDescriptorOwner(sd, user.sid(), 0))?;
+        check(SetSecurityDescriptorDacl(sd, 1, acl.as_ptr().cast(), 0))?;
+        check(SetSecurityDescriptorControl(
+            sd,
+            SE_DACL_PROTECTED,
+            SE_DACL_PROTECTED,
+        ))?;
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        };
+        let handle = CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            &attrs,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(File::from_raw_handle(handle))
+    }
+}
+
+pub(super) fn configure(options: &mut OpenOptions, lock: bool) {
+    let write = if lock { GENERIC_WRITE } else { 0 };
+    options
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .access_mode(GENERIC_READ | WRITE_DAC | write);
+}
+
+fn private(file: &File, user: &User) -> io::Result<bool> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let (mut owner, mut acl, mut sd) = (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+    // SAFETY: the handle is borrowed for both queries. The owner and ACL
+    // returned by GetSecurityInfo are read only until LocalFree releases sd.
+    unsafe {
+        check(GetFileInformationByHandle(file.as_raw_handle(), &mut info))?;
+        if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        status(GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut acl,
+            ptr::null_mut(),
+            &mut sd,
+        ))?;
+        let result = if owner.is_null() || EqualSid(user.sid(), owner) == 0 {
+            Err(ErrorKind::PermissionDenied.into())
+        } else {
+            single_owner(sd, acl, user.sid())
+        };
+        LocalFree(sd);
+        result
+    }
+}
+
+// SAFETY: sd, acl (possibly null), and the account SID belong to the live
+// descriptor and token held by private(). GetAce returns a borrowed entry.
+unsafe fn single_owner(sd: *mut std::ffi::c_void, acl: *mut ACL, sid: PSID) -> io::Result<bool> {
+    let (mut control, mut revision) = (0, 0);
+    let mut entry = ptr::null_mut();
+    unsafe {
+        check(GetSecurityDescriptorControl(
+            sd,
+            &mut control,
+            &mut revision,
+        ))?;
+        if control & SE_DACL_PROTECTED == 0 || acl.is_null() || (*acl).AceCount != 1 {
+            return Ok(false);
+        }
+        check(GetAce(acl, 0, &mut entry))?;
+        let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
+        Ok(u32::from((*ace).Header.AceType) == ACCESS_ALLOWED_ACE_TYPE
+            && (*ace).Header.AceFlags == 0
+            && (*ace).Mask == FILE_ALL_ACCESS
+            && EqualSid(ptr::addr_of_mut!((*ace).SidStart).cast(), sid) != 0)
+    }
+}
+
+pub(super) fn protect(file: &File) -> io::Result<()> {
+    let user = User::current()?;
+    if !private(file, &user)? {
+        let acl = user.acl()?;
+        // SAFETY: restrict only this verified owner's open regular file. The
+        // ACL stays alive until the synchronous handle operation completes.
+        unsafe {
+            status(SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                acl.as_ptr().cast(),
+                ptr::null(),
+            ))?;
+        }
+        if !private(file, &user)? {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacement_stays_private_and_linked_files_are_refused() -> io::Result<()> {
+        let user = User::current()?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("history");
+        for _ in 0..2 {
+            let file = tempfile::Builder::new().make_in(dir.path(), create)?;
+            assert!(private(file.as_file(), &user)?);
+            file.persist(&path)?;
+            assert!(private(&File::open(&path)?, &user)?);
+        }
+        std::fs::hard_link(&path, dir.path().join("alias"))?;
+        assert!(protect(&File::open(&path)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_permissions_are_tightened_before_reading() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("existing");
+        std::fs::write(&path, b"legacy")?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        configure(&mut options, false);
+        protect(&options.open(&path)?)?;
+        assert!(private(&File::open(&path)?, &*User::current()?)?);
+        Ok(())
+    }
+}

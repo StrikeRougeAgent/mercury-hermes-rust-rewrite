@@ -1,4 +1,5 @@
 [
+  {"path": "crates/plugins/prompt-history/src/lib.rs", "literal": ".hermes_history", "count": 1, "reason": "Prompt toolkit history file shared with the stock client", "remove_when": "Stock clients retire the shared prompt history format"},
   {"path": "crates/plugins/openai/src/lib.rs", "literal": "X-Hermes-Session-Id", "count": 1, "reason": "Published session-continuation header for OpenAI-compatible clients", "remove_when": "Stock clients retire the X-Hermes-Session-Id header"},
   {"path": "crates/plugins/openai/src/lib.rs", "literal": "x-hermes-session-id", "count": 1, "reason": "Published session-continuation header for OpenAI-compatible clients", "remove_when": "Stock clients retire the X-Hermes-Session-Id header"},
   {"path": "crates/plugins/openai/tests/openai_compat.rs", "literal": "x-hermes-session-id", "count": 1, "reason": "Published session-continuation header for OpenAI-compatible clients", "remove_when": "Stock clients retire the X-Hermes-Session-Id header"},

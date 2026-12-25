@@ -1,0 +1,233 @@
+use super::*;
+use crate::{
+    Message, Screen,
+    interaction_tests::{
+        Window, click_label, element_texts, in_isolated_profile, start_local_profile,
+    },
+    profile_settings::{recall_hint, recall_message, suggested},
+    settings::View,
+};
+use axum::{Router, http::header, routing::post};
+use iced::widget::text_editor;
+
+const SENT: &str = "Outline our next release";
+const SECRET: &str = "Outline our next release password=sample-fixture";
+
+fn edit(window: &mut Window, prefix: &str) {
+    window.app.composer = text_editor::Content::new();
+    window.dispatch(Message::Edit(text_editor::Action::Edit(
+        text_editor::Edit::Paste(Arc::new(prefix.to_owned())),
+    )));
+}
+
+fn click(window: &Window, label: &str) -> Message {
+    let mut matches = click_label(recall_hint(&window.app).unwrap(), label);
+    assert_eq!(matches.len(), 1);
+    matches.pop().unwrap()
+}
+
+fn recall(window: &Window) -> &State {
+    &window.app.profile_settings.recall
+}
+
+async fn fixture() -> (
+    mercury_gateway::GatewayHost,
+    mercury_gateway::owner::OwnerConnection,
+) {
+    let socket = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let route = post(|| async {
+            let frame = json!({"choices":[{"index":0,"delta":{"content":"model output"},"finish_reason":"stop"}]});
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                format!("data: {frame}\n\ndata: [DONE]\n\n"),
+            )
+        });
+        axum::serve(socket, Router::new().route("/v1/chat/completions", route))
+            .await
+            .unwrap();
+    });
+    start_local_profile(mercury_engine::Config {
+        model: "fixture".into(),
+        base_url: format!("http://{addr}/v1"),
+        api_key: String::new(),
+        ..Default::default()
+    })
+    .await
+}
+
+async fn enabled_window() -> Window {
+    let mut window = Window::new();
+    window
+        .until(|app| app.chat.ready && app.current.is_some())
+        .await;
+    window.app.settings_view = View::Chat;
+    let labels = element_texts(crate::profile_settings::view(&window.app, View::Chat));
+    assert!(labels.iter().any(|label| label == "Personality"));
+    assert!(labels.iter().any(|label| label == "Suggest sent prompts"));
+    if !recall(&window).enabled() {
+        assert!(recall(&window).entries.is_empty());
+        let root = window.app.library.as_ref().unwrap().root().to_owned();
+        window.dispatch(recall_message(Action::Toggle(root, true)));
+    }
+    window.until(|app| app.profile_settings.recall.loaded).await;
+    assert!(!recall(&window).unavailable);
+    window.app.screen = Screen::Chat;
+    window
+}
+
+#[tokio::test]
+async fn an_acknowledged_send_beats_a_late_read_and_only_accept_changes_the_draft() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let (_gateway, _owner) = fixture().await;
+    let mut window = enabled_window().await;
+    let before_send = recall(&window).revision;
+    edit(&mut window, "draft that was never sent");
+    assert!(recall(&window).entries.is_empty());
+    window.send(SENT);
+    window
+        .until(|app| {
+            !app.running
+                && app
+                    .profile_settings
+                    .recall
+                    .entries
+                    .first()
+                    .is_some_and(|text| text == SENT)
+        })
+        .await;
+    window.dispatch(recall_message(Action::Loaded(
+        before_send,
+        Some(vec!["old content".into()]),
+    )));
+    assert_eq!(recall(&window).entries, [SENT]);
+    edit(&mut window, "Out");
+    let accept = click(&window, "Use suggestion");
+    window.dispatch(click(&window, "Dismiss"));
+    window.dispatch(accept);
+    assert_eq!(window.app.composer.text(), "Out");
+    assert!(suggested(&window.app).is_none());
+    edit(&mut window, "Outl");
+    window.dispatch(click(&window, "Use suggestion"));
+    assert_eq!(window.app.composer.text(), SENT);
+    assert!(!window.app.chat.submitting && !window.app.running);
+    assert_eq!(window.app.history.turns.len(), 1);
+    edit(&mut window, "Out");
+    let old_click = click(&window, "Use suggestion");
+    let old_chat = window.app.current.as_ref().unwrap().id.clone();
+    window.dispatch(Message::NewChat);
+    window
+        .until(|app| app.chat.ready && app.current.as_ref().is_some_and(|s| s.id != old_chat))
+        .await;
+    edit(&mut window, "Out");
+    window.dispatch(old_click);
+    assert_eq!(window.app.composer.text(), "Out");
+    assert_eq!(suggested(&window.app).unwrap().1, SENT);
+    window.dispatch(Message::Close);
+}
+
+#[tokio::test]
+async fn credentials_stay_in_the_transcript_and_never_reach_a_second_window_or_restart() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let (_gateway, _owner) = fixture().await;
+    let mut first = enabled_window().await;
+    first.send(SENT);
+    first
+        .until(|app| !app.running && !app.profile_settings.recall.entries.is_empty())
+        .await;
+    edit(&mut first, "Out");
+    assert!(suggested(&first.app).is_some());
+    let late = recall(&first).revision;
+    first.send(SECRET);
+    first
+        .until(|app| !app.running && !app.chat.submitting && app.history.turns.len() == 2)
+        .await;
+    assert_eq!(first.app.history.turns[1].prompt, SECRET);
+    first.dispatch(recall_message(Action::Loaded(
+        late,
+        Some(vec![SENT.into()]),
+    )));
+    assert!(recall(&first).entries.is_empty());
+    let root = first.app.library.as_ref().unwrap().root().to_owned();
+    let consent = history::consent(&root).unwrap();
+    assert_eq!(history::list_for(&root, consent).unwrap(), [SENT]);
+    let mut second = enabled_window().await;
+    assert_eq!(recall(&second).entries, [SENT]);
+    first.dispatch(Message::Close);
+    second.dispatch(Message::Close);
+    drop((first, second));
+    let mut reopened = enabled_window().await;
+    assert_eq!(recall(&reopened).entries, [SENT]);
+    edit(&mut reopened, "Outline our next release pass");
+    assert!(suggested(&reopened.app).is_none());
+    reopened.dispatch(Message::Close);
+}
+
+#[tokio::test]
+async fn owner_change_disconnect_and_opt_out_invalidate_replies_and_prior_clicks() {
+    if !in_isolated_profile() {
+        return;
+    }
+    let (_gateway, _owner) = fixture().await;
+    let mut window = enabled_window().await;
+    let root = window.app.library.as_ref().unwrap().root().to_owned();
+    let revision = recall(&window).revision;
+    let conn = window.app.chat.connection().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let other_root = other.path().join(root.file_name().unwrap());
+    std::fs::create_dir(&other_root).unwrap();
+    history::set_enabled(&other_root, true).unwrap();
+    window.app.profile_settings.recall.receive(
+        &other_root,
+        &conn,
+        revision,
+        Some(vec![SENT.into()]),
+    );
+    assert!(recall(&window).entries.is_empty());
+    window.dispatch(recall_message(Action::Toggle(root.clone(), false)));
+    assert!(!recall(&window).enabled());
+    window
+        .until(|app| !app.profile_settings.recall.saving())
+        .await;
+    window.dispatch(recall_message(Action::Loaded(
+        revision,
+        Some(vec!["stale".into()]),
+    )));
+    assert!(recall(&window).entries.is_empty());
+    assert!(history::consent(&root).is_none());
+    window.send("正常提交");
+    window
+        .until(|app| !app.running && !app.chat.submitting && !app.history.turns.is_empty())
+        .await;
+    window.dispatch(recall_message(Action::Toggle(root, true)));
+    window.until(|app| app.profile_settings.recall.loaded).await;
+    assert!(recall(&window).entries.is_empty());
+    let id = recall(&window).revision;
+    conn.close();
+    window.dispatch(recall_message(Action::Loaded(id, Some(vec![SENT.into()]))));
+    assert!(recall(&window).entries.is_empty());
+    window.dispatch(Message::Close);
+}
+
+#[test]
+fn unsupported_and_half_implemented_gateways_cannot_receive_prompts() {
+    for methods in [
+        json!([]),
+        json!(["prompt.history.add"]),
+        json!(["prompt.history.list"]),
+    ] {
+        assert!(!supported(&json!({"methods":methods})));
+    }
+    assert!(supported(
+        &json!({"methods":["prompt.history.list","prompt.history.add"]})
+    ));
+    let payload = recall_message(Action::Loaded(Uuid::new_v4(), Some(vec!["private".into()])));
+    assert!(!format!("{payload:?}").contains("private"));
+}
