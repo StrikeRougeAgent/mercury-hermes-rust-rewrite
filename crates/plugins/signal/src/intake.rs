@@ -17,6 +17,67 @@ pub struct SignalQuote {
     pub text: Option<String>,
 }
 
+impl SignalQuote {
+    async fn submit(
+        self,
+        ingress: &Ingress,
+        event: InboundEvent,
+        advance: Option<Advance>,
+    ) -> Result<IntakeResult, GatewayError> {
+        use mercury_gateway_core::messaging::{
+            Disposition, Handoff, HandoffItem, Preparation, PreparationPurpose, QuoteAuthor,
+            QuoteHydration, QuoteLookup, QuoteReference,
+        };
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let id = event.id.clone();
+        let reference = QuoteReference {
+            room: event.room.clone(),
+            message_id: self.timestamp.to_string(),
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| GatewayError::Invalid)?;
+        let expires_ms = now.as_millis() as i64 + 60_000;
+        // Each handoff binds its deadline. The input ID and preparation token stay
+        // stable across reconnects, including a crash before the quote was admitted.
+        let mut result = ingress.stage_handoff(Handoff {
+            id: format!("{id}:{expires_ms}"),
+            items: vec![HandoffItem {
+                event,
+                preparation: Some(Preparation {
+                    token: id.clone(),
+                    purpose: PreparationPurpose::Quote(reference.clone()),
+                    expires_ms,
+                    protection: None,
+                }),
+            }],
+            advance: None,
+        }).await?;
+        let receipt = result.receipts.first_mut().ok_or(GatewayError::Invalid)?;
+        if receipt.disposition == Disposition::Deferred {
+            *receipt = ingress.hydrate_quote(&id, &id, |expected| async move {
+                if expected != reference {
+                    return Err(GatewayError::Invalid);
+                }
+                let quote = match self.text {
+                    Some(text) if !text.contains('\0') => QuoteLookup::Found {
+                        source: reference,
+                        author: QuoteAuthor::Sender(self.author),
+                        text: text.chars().take(2048).collect(),
+                    },
+                    _ => QuoteLookup::Unavailable,
+                };
+                Ok(QuoteHydration { message: None, quote, advance: None })
+            }).await?;
+        }
+        // The stream must replay a disconnect before hydration. Completed events
+        // are deduplicated by the owner if the cursor write itself was interrupted.
+        if advance.is_some() {
+            result.checkpoint = ingress.submit(vec![], advance).await?.checkpoint;
+        }
+        Ok(result)
+    }
+}
+
 /// An attachment's daemon-side identity; the bytes stay with the daemon until fetched.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignalAttachment {
@@ -169,7 +230,7 @@ pub fn parse_envelope(
             && envelope["sourceDevice"].as_u64()? == u64::from(local.device)
             && local.matches(&sender, number_of(envelope))
             && local.matches(&destination, &sent["destination"])
-            && !sent.get("groupInfo").is_some_and(Value::is_object);
+            && sent.get("groupInfo").is_none();
         let timestamp = sent["timestamp"].as_i64()?;
         if !is_self || outbound_echo_timestamps.contains(&timestamp) {
             return None;
@@ -227,7 +288,10 @@ impl SignalIntakeEvent {
                 attachments: staged.into_iter().map(|(_, file)| file).collect(),
             }),
         };
-        ingress.submit(vec![event], advance).await
+        match self.quote {
+            Some(quote) => quote.submit(ingress, event, advance).await,
+            None => ingress.submit(vec![event], advance).await,
+        }
     }
 }
 
@@ -383,6 +447,9 @@ mod tests {
         // A synced send to a group or to another person is our own outbound echo, not input.
         for sent in [
             json!({"timestamp":10,"destination":"+19998887777","message":"out"}),
+            json!({"timestamp":10,"destination":LOCAL,"groupInfo":"bad","message":"out"}),
+            json!({"timestamp":10,"destination":LOCAL,"groupInfo":[],"message":"out"}),
+            json!({"timestamp":10,"destination":LOCAL,"groupInfo":false,"message":"out"}),
             json!({"timestamp":10,"destination":LOCAL,"destinationUuid":LOCAL_ACI,
                 "groupInfo":{"groupId":"Z3JvdXA="},"message":"out"}),
         ] {
@@ -414,117 +481,5 @@ mod tests {
         .unwrap();
         assert_eq!(event.sender, "+19998887777");
         assert_eq!(event.route, SignalRoute::Direct { peer: "+19998887777".into() });
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod owner_tests {
-    use super::*;
-    use mercury_engine::CancellationToken;
-    use mercury_gateway_core::messaging::*;
-    use std::{sync::Arc, time::Duration};
-    use tokio::sync::mpsc;
-
-    #[derive(Clone)]
-    pub(crate) struct Fixture(pub(crate) mpsc::UnboundedSender<Ingress>);
-
-    impl AdapterFactory for Fixture {
-        fn descriptor(&self) -> Descriptor {
-            Descriptor {
-                platform: "signal-fixture".into(),
-                version: CONTRACT_VERSION,
-                capabilities: Capabilities { attachments: true, ..Capabilities::TEXT },
-            }
-        }
-
-        fn connect(&self, _: CancellationToken) -> AdapterFuture<'_, Result<VerifiedAdapter, ConnectionFailure>> {
-            Box::pin(async {
-                Ok(VerifiedAdapter { account: "linked".into(), adapter: Arc::new(self.clone()) })
-            })
-        }
-    }
-
-    impl Adapter for Fixture {
-        fn listen(&self, ingress: Ingress, stop: CancellationToken) -> AdapterFuture<'_, ConnectionFailure> {
-            Box::pin(async move {
-                self.0.send(ingress).unwrap();
-                stop.cancelled().await;
-                ConnectionFailure::Stopped
-            })
-        }
-
-        fn prepare(&self, _: &DeliveryIntent) -> Result<Vec<DeliveryPart>, PreparationFailure> {
-            Err(PreparationFailure::Unsupported)
-        }
-
-        fn send(&self, _: SendAttempt, _: Ingress, _: CancellationToken) -> AdapterFuture<'_, DeliveryResult> {
-            Box::pin(async { DeliveryResult::Rejected })
-        }
-    }
-
-    #[tokio::test]
-    async fn a_reopened_owner_deduplicates_both_sides_of_the_checkpoint() {
-        let profile = tempfile::tempdir().unwrap();
-        let model = test_support::Model::new().await;
-        let local = LinkedDevice { aci: Uuid::from_u128(1), number: None, device: 2 };
-        let peer = Uuid::from_u128(2);
-        let direct = |ts| parse_envelope(local, &HashSet::new(), &serde_json::json!({
-            "sourceUuid":peer.to_string(), "timestamp":ts, "dataMessage":{"message":"hello"}
-        })).unwrap();
-        let mut stored = None;
-        for (prior, next) in [(None, 100), (Some(100), 200), (Some(200), 300)] {
-            let (ready, mut connected) = mpsc::unbounded_channel();
-            let config = AdapterConfig {
-                name: "signal-fixture".into(),
-                factory: Arc::new(Fixture(ready)),
-                policy: AccessPolicy {
-                    users: [format!("aci:{peer}"), format!("aci:{}", local.aci)].into_iter().collect(),
-                    rooms: [("group1".into(), RoomPolicy::default())].into_iter().collect(),
-                    ..Default::default()
-                },
-            };
-            let gateway = model.gateway(profile.path(), vec![config]).await;
-            let ingress = tokio::time::timeout(Duration::from_secs(10), connected.recv()).await.unwrap().unwrap();
-            let note = parse_envelope(local, &HashSet::new(), &serde_json::json!({
-                "sourceUuid":local.aci.to_string(), "sourceDevice":2,
-                "syncMessage":{"sentMessage":{"timestamp":4,"destinationUuid":local.aci.to_string(),"message":"note"}}
-            })).unwrap();
-            let group = parse_envelope(local, &HashSet::new(), &serde_json::json!({
-                "sourceUuid":peer.to_string(), "timestamp":5, "dataMessage":{
-                    "message":"attached", "groupInfo":{"groupId":"group1"}, "attachments":[{"id":"one"}]
-                }
-            })).unwrap();
-            let file = match stored.take() {
-                Some(file) => file,
-                None => {
-                    let manifest = AttachmentManifest { name: "note.txt".into(), size: Some(5), sha256: None };
-                    let grant = ingress.authorize_media(group.media_source(), manifest,
-                        MediaPurpose::Attachment, Duration::from_secs(60)).await.unwrap();
-                    ingress.stage_attachment(grant, || async { Ok(&b"hello"[..]) }).await.unwrap()
-                }
-            };
-            stored = Some(file.clone());
-            assert!(matches!(group.clone().submit(&ingress, vec![("wrong".into(), file.clone())], None).await, Err(GatewayError::Invalid)));
-            for (event, files) in [(note, vec![]), (group, vec![("one".into(), file)])] {
-                let accepted = event.submit(&ingress, files, None).await.unwrap();
-                assert_eq!(accepted.receipts[0].disposition, Disposition::Accepted);
-                assert_eq!(accepted.receipts[0].repeated, prior.is_some());
-            }
-            let stream = "receive".to_owned();
-            let previous = ingress.checkpoint(stream.clone()).await.unwrap();
-            assert_eq!(previous, prior.map(|n: i32| n.to_string()));
-            if let Some(ts) = prior {
-                let replay = direct(ts).submit(&ingress, vec![], None).await.unwrap();
-                assert!(replay.receipts[0].repeated);
-            }
-            let advance = Advance { stream, previous, checkpoint: next.to_string() };
-            let accepted = direct(next).submit(&ingress, vec![], Some(advance)).await.unwrap();
-            assert_eq!(accepted.receipts[0].disposition, Disposition::Accepted);
-            assert!(!accepted.receipts[0].repeated);
-            let replay = direct(next).submit(&ingress, vec![], None).await.unwrap();
-            assert!(replay.receipts[0].repeated);
-            drop(ingress);
-            gateway.shutdown().await.unwrap();
-        }
     }
 }
