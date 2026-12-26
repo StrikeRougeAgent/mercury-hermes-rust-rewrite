@@ -241,6 +241,52 @@ async fn long_lived_chat_reclaims_the_preferred_key_and_never_reuses_a_rejected_
 }
 
 #[tokio::test]
+async fn pool_recovery_keeps_the_status_but_not_private_provider_details() {
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { Json(json!({"data":[{"id":"selected","owned_by":"fixture"}]})) }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error":{"message":"invalid key for private-team.example"}})),
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for has_backup in [false, true] {
+        let profile = tempfile::tempdir().unwrap();
+        let root = profile.path();
+        enable(root, &base);
+        let original = save(root, &base, "first", "fixture-primary");
+        if has_backup {
+            save(root, &base, "second", "fixture-backup");
+        }
+        let mut session = Session::open_channel(&root.join("session"), root).unwrap();
+        let (events, _rx) = async_channel::unbounded();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            session.turn(original, "Continue".into(), events, CancellationToken::new()),
+        )
+        .await
+        .expect("an exhausted pool must stop")
+        .unwrap();
+        let crate::Status::Failed(message) = &session.history().turns.last().unwrap().status else {
+            panic!("an exhausted pool must leave a failed turn");
+        };
+        assert_eq!(message.contains("entry 2: saved endpoint missing"), !has_backup, "{message}");
+        assert!(message.contains("HTTP 401"), "{message}");
+        assert!(!message.contains("private-team.example"), "{message}");
+    }
+    task.abort();
+}
+
+#[tokio::test]
 async fn pool_recovery_names_positions_without_disclosing_credentials_or_targets() {
     let root = tempfile::tempdir().unwrap();
     let profile = root.path();

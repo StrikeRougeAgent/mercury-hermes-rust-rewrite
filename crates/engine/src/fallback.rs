@@ -553,15 +553,24 @@ impl Chain {
     }
 
     pub(crate) fn exhaustion_error(&self, primary: anyhow::Error) -> anyhow::Error {
-        if self.skipped.is_empty() {
+        let skipped = self.skipped.join("; ");
+        if self.pool_size.is_some() {
+            // The turn history stores this error. A refusal can echo private
+            // request details even when every member was tried.
+            let status = crate::provider::error_status(&primary)
+                .map(|code| format!(" after HTTP {code}"))
+                .unwrap_or_default();
+            let summary = format!("No eligible saved credential for this model and profile{status}");
+            return if skipped.is_empty() {
+                anyhow::Error::msg(summary)
+            } else {
+                anyhow::anyhow!("{summary} ({skipped})")
+            };
+        }
+        if skipped.is_empty() {
             return primary;
         }
-        let reason = if self.pool_size.is_some() {
-            "No eligible saved credential for this model and profile"
-        } else {
-            "No eligible fallback route remained"
-        };
-        anyhow::anyhow!("{primary:#}. {reason} ({})", self.skipped.join("; "))
+        anyhow::anyhow!("{primary:#}. No eligible fallback route remained ({skipped})")
     }
 
     /// Start the resolved primary route, walking this chain when its client cannot be
