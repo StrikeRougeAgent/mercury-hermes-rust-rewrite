@@ -539,7 +539,24 @@ impl State {
                 }
             }
         }
+        self.drop_ineligible_persistent_effort(config);
         self.show_options();
+    }
+    /// A saved `persistent` effort only survives on a direct Codex Astra route;
+    /// any other model, provider kind, or endpoint resets it to the default.
+    fn drop_ineligible_persistent_effort(&mut self, config: &Config) {
+        if self.options.reasoning_effort.as_deref() != Some("persistent") {
+            return;
+        }
+        let model = self
+            .catalog
+            .iter()
+            .find(|model| model.id == config.model)
+            .cloned()
+            .unwrap_or_else(|| Model { id: config.model.clone(), ..Default::default() });
+        if !mercury_engine::models::supports_persistent_reasoning(config, &model) {
+            self.options.reasoning_effort = None;
+        }
     }
     /// Fills the option fields from the options in use.
     fn show_options(&mut self) {
@@ -1412,6 +1429,11 @@ impl Mercury {
                         reasoning_effort: if (model.supports("reasoning")
                             || model.supports("reasoning_effort"))
                             && !self.models.reasoning.is_empty()
+                            && (self.models.reasoning != "persistent"
+                                || mercury_engine::models::supports_persistent_reasoning(
+                                    &self.config,
+                                    &model,
+                                ))
                         {
                             Some(self.models.reasoning.clone())
                         } else {
@@ -1859,6 +1881,8 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
                 levels.extend(super::reasoning::LEVELS.into_iter().filter(|(id, _)|
                     model.reasoning_efforts.iter().any(|level| level == id)));
             }
+            levels.extend(mercury_engine::models::supports_persistent_reasoning(&app.config, &model)
+                .then_some(("persistent", "Persistent")));
             for (id, label) in levels {
                 let active = app.models.reasoning == id;
                 choices = choices.push(
@@ -2343,6 +2367,91 @@ mod tests {
         assert_eq!(state.options.api_protocol.as_deref(), Some("responses"));
         assert_eq!(state.options.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
         assert_eq!(state.options.reasoning_field.as_deref(), Some("reasoning_content"));
+    }
+
+    #[test]
+    fn persistent_options_follow_the_selected_catalog_entry_on_save_and_reload() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            let directory = tempfile::tempdir().unwrap();
+            app.models.dir = Some(directory.path().to_owned());
+            app.models.options_readable = true;
+            app.config.kind = ProviderKind::Auto;
+            app.config.base_url = "https://chatgpt.com/backend-api/codex".into();
+            app.config.model = "gpt-6.3-astra".into();
+            let model = |id: &str, effort: &str| Model {
+                id: id.into(),
+                supported_parameters: vec!["reasoning_effort".into()],
+                reasoning_efforts: vec![effort.into()],
+                ..Default::default()
+            };
+            app.models.catalog = vec![
+                model("gpt-6.3-astra-900k", "low"),
+                model(&app.config.model, "persistent"),
+            ];
+            app.models.reasoning = "persistent".into();
+            let _ = app.update(Message::Models(Action::SaveOptions));
+            assert_eq!(app.models.error, None);
+            assert_eq!(app.models.options.reasoning_effort.as_deref(), Some("persistent"));
+            app.models.load_options(&app.config);
+            assert_eq!(app.models.reasoning, "persistent");
+
+            app.models.catalog[1].reasoning_efforts = vec!["high".into()];
+            app.models.load_options(&app.config);
+            assert_eq!(app.models.options.reasoning_effort, None);
+            for (choice, expected) in [("persistent", None), ("high", Some("high")), ("", None)] {
+                app.models.reasoning = choice.into();
+                let _ = app.update(Message::Models(Action::SaveOptions));
+                assert_eq!(app.models.error, None);
+                assert_eq!(app.models.options.reasoning_effort.as_deref(), expected);
+            }
+        });
+    }
+
+    #[test]
+    fn loading_options_drops_a_saved_persistent_effort_off_the_astra_route() {
+        const CODEX: &str = "https://chatgpt.com/backend-api/codex";
+        let seeded = |base_url: &str, kind: ProviderKind, model: &str, effort: &str, endpoint: Option<String>| State {
+            saved: SavedOptions {
+                entries: vec![OptionEntry {
+                    scope: scope_for(base_url, kind).unwrap(),
+                    model: model.into(),
+                    kind,
+                    options: GenerationOptions { reasoning_effort: Some(effort.into()), ..Default::default() },
+                    endpoint,
+                }],
+            },
+            ..Default::default()
+        };
+        let config = |base_url: &str, kind: ProviderKind, model: &str| Config {
+            base_url: base_url.into(), kind, model: model.into(), ..Config::default()
+        };
+        // Direct Codex Astra routes keep the opt-in even before a catalog loads.
+        for model in ["gpt-6.3-astra", "gpt-6.3-astra-900k"] {
+            let mut state = seeded(CODEX, ProviderKind::Auto, model, "persistent", None);
+            state.load_options(&config(CODEX, ProviderKind::Auto, model));
+            assert_eq!(state.options.reasoning_effort.as_deref(), Some("persistent"), "{model}");
+        }
+        // Any other model, provider kind, or endpoint clears it.
+        for (base_url, kind, model, endpoint) in [
+            (CODEX, ProviderKind::Auto, "gpt-5.4", None),
+            (CODEX, ProviderKind::CliProxyApi, "gpt-6.3-astra", Some(String::new())),
+            ("https://example.test/v1", ProviderKind::Auto, "gpt-6.3-astra", None),
+        ] {
+            let mut state = seeded(base_url, kind, model, "persistent", endpoint);
+            state.load_options(&config(base_url, kind, model));
+            assert_eq!(state.options.reasoning_effort, None, "{kind:?} {model} at {base_url}");
+            assert!(state.reasoning.is_empty(), "{kind:?} {model} at {base_url}");
+        }
+        // Ordinary efforts survive the same switches.
+        for (base_url, kind, model) in [
+            (CODEX, ProviderKind::Auto, "gpt-5.4"),
+            ("https://example.test/v1", ProviderKind::Auto, "gpt-6.3-astra"),
+        ] {
+            let mut state = seeded(base_url, kind, model, "high", None);
+            state.load_options(&config(base_url, kind, model));
+            assert_eq!(state.options.reasoning_effort.as_deref(), Some("high"), "{kind:?} {model}");
+        }
     }
 
     #[test]

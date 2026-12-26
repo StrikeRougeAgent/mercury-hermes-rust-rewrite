@@ -364,7 +364,7 @@ impl NativeRoute {
         ensure!(self.reasoning_efforts.len() <= 32, "Too many reasoning efforts");
         for effort in &self.reasoning_efforts {
             ensure!(
-                ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].contains(&effort.as_str()),
+                ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"].contains(&effort.as_str()),
                 "Unsupported reasoning effort"
             );
         }
@@ -578,6 +578,24 @@ impl GenerationOptions {
 /// The last successful CLIProxyAPI listing for this endpoint and credential.
 pub fn cached_catalog(config: &Config) -> Option<Vec<Model>> {
     cliproxyapi::cached_catalog(config)
+}
+
+/// A remote composer needs this routing fact without the endpoint or credentials.
+pub fn direct_codex(config: &Config) -> bool {
+    config.kind == ProviderKind::Auto
+        && accounts::for_base_url(&config.base_url)
+            .is_some_and(|provider| provider.id == "openai-codex")
+}
+
+pub fn supports_persistent_reasoning(config: &Config, model: &Model) -> bool {
+    direct_codex(config) && persistent_model(model)
+}
+
+pub fn persistent_model(model: &Model) -> bool {
+    model.supports_reasoning != Some(false)
+        && crate::provider::is_persistent_model(&model.id)
+        && (model.reasoning_efforts.is_empty()
+            || model.reasoning_efforts.iter().any(|level| level == "persistent"))
 }
 
 /// GET /models only: selecting or inspecting a model never invokes inference.
@@ -821,10 +839,11 @@ fn catalog_entries(
         let reasoning_efforts: Vec<String> = reasoning
             .and_then(|reasoning| reasoning.get("effort"))
             .and_then(Value::as_array)
+            .or_else(|| entry.get("supported_reasoning_levels").and_then(Value::as_array))
             .into_iter()
             .flatten()
-            .filter_map(Value::as_str)
-            .filter(|effort| matches!(*effort, "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"))
+            .filter_map(|level| level.as_str().or_else(|| level.get("effort")?.as_str()))
+            .filter(|effort| matches!(*effort, "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"))
             .map(str::to_owned)
             .collect();
         let supports_reasoning = reasoning
@@ -1043,6 +1062,63 @@ mod tests {
     fn a_default_native_route_is_empty() {
         assert!(NativeRoute::default().is_empty());
         assert!(!NativeRoute { reasoning_efforts: vec!["low".into()], ..Default::default() }.is_empty());
+    }
+
+    #[test]
+    fn persistent_reasoning_respects_both_offline_catalog_formats() {
+        let config = Config {
+            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            kind: ProviderKind::Auto,
+            ..Config::default()
+        };
+        for levels in [vec!["persistent"], vec!["low", "persistent"], vec!["low", "high"]] {
+            let native: Vec<_> = levels.iter().map(|level| json!({"effort":level})).collect();
+            let rows = [
+                json!({"slug":"gpt-6.3-astra","supported_reasoning_levels":native}),
+                json!({"id":"gpt-6.3-astra-900k","capabilities":{"reasoning":{"effort":levels}}}),
+            ];
+            let models = catalog_entries(&rows, &|_, _| None, true).unwrap();
+            assert_eq!(models.len(), 2);
+            for model in models {
+                assert_eq!(model.reasoning_efforts, levels);
+                assert_eq!(supports_persistent_reasoning(&config, &model), levels.contains(&"persistent"));
+            }
+        }
+        let rows = [json!({"id":"gpt-6.3-astra","capabilities":{"reasoning":{"supported":false}}})];
+        let disabled = catalog_entries(&rows, &|_, _| None, true).unwrap();
+        assert!(!supports_persistent_reasoning(&config, &disabled[0]));
+    }
+
+    #[test]
+    fn persistent_reasoning_needs_a_direct_codex_astra_route() {
+        let codex = Config {
+            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            kind: ProviderKind::Auto,
+            ..Config::default()
+        };
+        let astra = |efforts: &[&str]| Model {
+            id: "gpt-6.3-astra".into(),
+            reasoning_efforts: efforts.iter().map(|effort| effort.to_string()).collect(),
+            ..Model::default()
+        };
+        assert!(supports_persistent_reasoning(&codex, &astra(&["persistent"])));
+        assert!(supports_persistent_reasoning(&codex, &astra(&["low", "persistent"])));
+        assert!(supports_persistent_reasoning(&codex, &astra(&[])), "empty catalog efforts offer it");
+        let wide = Model { id: "gpt-6.3-astra-900k".into(), reasoning_efforts: vec!["persistent".into()], ..Model::default() };
+        assert!(supports_persistent_reasoning(&codex, &wide));
+        assert!(!supports_persistent_reasoning(&codex, &astra(&["low", "medium", "high"])),
+            "a non-empty efforts list without persistent hides it");
+        let gpt54 = Model { id: "gpt-5.4".into(), reasoning_efforts: vec!["persistent".into()], ..Model::default() };
+        assert!(!supports_persistent_reasoning(&codex, &gpt54), "the model itself must support it");
+        for (kind, base_url) in [
+            (ProviderKind::CliProxyApi, "https://chatgpt.com/backend-api/codex"),
+            (ProviderKind::OpenCodeGo, "https://chatgpt.com/backend-api/codex"),
+            (ProviderKind::Auto, "https://example.test/v1"),
+        ] {
+            let config = Config { base_url: base_url.into(), kind, ..Config::default() };
+            assert!(!supports_persistent_reasoning(&config, &astra(&["persistent"])),
+                "{kind:?} at {base_url} is not a direct Codex route");
+        }
     }
 
     #[tokio::test]
