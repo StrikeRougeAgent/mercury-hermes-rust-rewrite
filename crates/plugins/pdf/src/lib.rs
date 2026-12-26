@@ -185,6 +185,11 @@ fn collect_pages(
     if pages.is_empty() {
         return Err(no_pages());
     }
+    // The document may end before the requested upper bound. A missing
+    // first or interior page, however, would silently change the selection.
+    if pages.keys().copied().ne(requested.take(pages.len())) {
+        return Err(invalid());
+    }
     Ok(pages.into_values().collect())
 }
 
@@ -364,6 +369,19 @@ mod tests {
         std::fs::create_dir(directory_named_like_renderer.path().join(name)).unwrap();
         let directory_path = Some(directory_named_like_renderer.path().as_os_str().to_owned());
         assert_eq!(renderer_in(directory_path), None);
+    }
+
+    #[test]
+    fn shorter_documents_are_valid_but_missing_first_or_middle_pages_are_not() {
+        let dir = TempDir::new();
+        let write = |n| std::fs::write(dir.path().join(format!("page-{n}.png")), b"page").unwrap();
+        write(11);
+        assert!(collect_pages(dir.path(), 9..=12).is_err());
+        write(9);
+        assert!(collect_pages(dir.path(), 9..=12).is_err());
+        write(10);
+        let pages = collect_pages(dir.path(), 9..=12).unwrap();
+        assert_eq!(pages.iter().map(|p| p.page).collect::<Vec<_>>(), [9, 10, 11]);
     }
 
     #[test]
