@@ -1,7 +1,7 @@
 //! Observed stock-client behavior for the nine OpenRPC changes through
 //! upstream `56b897886c` (see the evidence table in `crates/gateway/README.md`).
 //!
-//! The claimed stock surface is the pinned Hermes v0.23.3 client fixture
+//! The claimed stock surface is the pinned upstream v0.23.3 client fixture
 //! (`caafe5389ae585ef77387a962aee05b1bcf17029`) checked against the v0.23.5
 //! contract (`a428f5344f777ccafe389c79d5b09384abef1437`). The legacy `?token=`
 //! dial stands in for that client's transport. The other peer uses an HTTP
