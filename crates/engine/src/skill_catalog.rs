@@ -67,7 +67,12 @@ fn raw_url(id:&str)->Option<String>{
 // Read the committed owner index before the skill store. An activation writes preferences
 // before publishing its index, so this ordering cannot pair a new owner with old flags.
 fn owners(root: &Path) -> Vec<crate::plugins::Installed> {
+    owners_for(root, None)
+}
+
+fn owners_for(root: &Path, name: Option<&str>) -> Vec<crate::plugins::Installed> {
     crate::plugins::installed(root).unwrap_or_default().into_iter()
+        .filter(|plugin| name.is_none_or(|wanted| plugin.name == wanted))
         .filter(|plugin| plugin.enabled && !plugin.skills.is_empty()
             && crate::plugins::provenance_status(root, plugin).state == crate::plugins::ProvenanceState::Trusted)
         .collect()
@@ -158,9 +163,13 @@ pub fn status(root: &Path) -> Result<Status> {
     Ok(state(&read(root)?, &owners))
 }
 
+fn open_store_lock(root: &Path) -> Result<fs::File> {
+    Ok(fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(root.join("desktop-skills.lock"))?)
+}
+
 fn lock_store(root: &Path) -> Result<fs::File> {
-    let guard = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
-        .open(root.join("desktop-skills.lock"))?;
+    let guard = open_store_lock(root)?;
     fs2::FileExt::lock_exclusive(&guard)?;
     Ok(guard)
 }
@@ -289,6 +298,35 @@ pub fn document(root:&Path,id:&str)->Result<Option<String>>{
 }
 pub(crate) fn fingerprint(bytes: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Recheck a plugin page after the harness has finished fitting it. Reads may
+/// spend time waiting on tool processing while a different client changes the
+/// owner or its documents. A stale page must not be counted or delivered.
+pub(super) fn record_delivery(root: &Path, usage: crate::managed_skills::SkillUse) -> Result<()> {
+    let records = crate::managed_skills::Store::new(root);
+    let Some(id) = usage.id.strip_prefix("catalog:").filter(|id| id.starts_with("plugin/")) else {
+        return records.record_use(usage);
+    };
+    records.record_checked_at(&usage, chrono::Utc::now().timestamp_millis(), || {
+        // Match publication order. Both shared acquisitions have a bounded
+        // wait so a busy catalog cannot hold the profile writer indefinitely.
+        let owner = crate::plugins::lock_plugin_startup(root)?;
+        let catalog = open_store_lock(root)?;
+        crate::file_lock::shared(&catalog)?;
+        // Limit package hashing under the write reservation to this owner.
+        let name = id.split('/').nth(1).context("Invalid plugin skill")?;
+        let owners = owners_for(root, Some(name));
+        let store = read(root)?;
+        let status = state(&store, &owners);
+        ensure!(!status.disabled.contains(id), "This plugin skill is disabled");
+        let document = store.installed.get(id).context("This plugin skill is no longer installed")?;
+        ensure!(
+            fingerprint(document.as_bytes()) == usage.revision,
+            "This plugin skill changed during the read. Request the current version."
+        );
+        Ok((catalog, owner))
+    })
 }
 
 /// Visible installed catalog and plugin documents, with content revisions.

@@ -2,7 +2,7 @@ use super::*;
 use axum::{Json, Router, response::IntoResponse, routing::post};
 
 /// A two-tool MCP server over streamable HTTP, answering without credentials.
-async fn fixture_mcp_server() -> String {
+pub(super) async fn fixture_mcp_server() -> String {
     let route = post(|Json(msg): Json<Value>| async move {
         let reply = |result: Value| Json(json!({"jsonrpc":"2.0","id":msg["id"],"result":result})).into_response();
         match msg["method"].as_str().unwrap_or_default() {

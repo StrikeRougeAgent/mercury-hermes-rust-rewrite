@@ -107,6 +107,10 @@ A paste goes only to the terminal connection where you requested it. If another 
 
 **Settings → About** lists this app's own build first, then every saved machine once, each with the version that machine reported for itself. A gateway is asked only while Mercury already holds a connection to it (for an SSH machine, only while its own tunnel is the one connected), so a machine that is asleep, offline or not connected reads **Version unknown** instead of being woken up to answer; connect to it, or choose **Check again**, to replace that with its version. A version that was never checked is never shown as up to date. Mercury updates only itself from this page — a gateway is updated on the machine it runs on.
 
+## Follow a local routine result
+
+In **Routines → Inbox**, select a result. **Open result chat** opens the conversation for that run. **Routine chat** takes you back to its source. **Show run** selects the run that delivered this result, even if the routine has run again. After switching profiles or choosing another result, use the links on the newly selected item.
+
 ## Follow a remote routine result
 
 With a remote profile connected, open **Routines** to view that profile's Inbox. Select a result to mark it read. **Show run** looks up its run ID. **Open result chat** and **Routine chat** follow the result and source conversations on that gateway. **Load older results** expands the list. Use **Refresh** to pick up reads on another device or retry after reconnecting.

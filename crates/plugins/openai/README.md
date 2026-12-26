@@ -26,6 +26,22 @@ Use `stream: true` for an event stream. Chat sends `chat.completion.chunk` objec
 
 A retry starts a new observer of the same admission. Use the original session header if you sent one, the same request body and the same key. You may switch between streaming and JSON. A completed retry reads the receipt and can return the full final text in one delta. Replace any partial rendering when reconnecting. If already streamed text differs from the final reply, the stream reports an error so the client can recover the committed text.
 
+## Verify a tool turn across a reconnect
+
+Run `cargo test --locked -p mercury-openai-plugin` for the native fixture suite. The Chat Completions retry case drops a stream while the tool waits in the session workspace and retries the request with the same idempotency key. After reconnecting, the test asks the waiting tool to acknowledge a file in the workspace. It releases the tool only after that acknowledgement and checks for exit code zero, one marker, matching session and admission IDs, and a single stop event. The live retry shows the pre-tool text and the answer. A settled Chat retry returns just the answer.
+
+The [browser test](tests/openai_compat/open_webui.rs) uses Open WebUI 0.14.3 and a local Chromium executable. Install the unmodified 0.14.3 wheel with its matching slim dependencies in a disposable environment. Set `MERCURY_TEST_OPEN_WEBUI` to the absolute path of that environment’s `open-webui` command and `MERCURY_TEST_CHROMIUM` to the absolute path of the browser executable. Run the following from the workspace root.
+
+```sh
+cargo test --locked -p mercury-openai-plugin --test openai_compat -- \
+  open_webui::stock_open_webui_renders_one_answer_after_a_tool_and_a_reload \
+  --exact --ignored --nocapture
+```
+
+The fixture starts its own loopback services with a new browser profile and a temporary gateway home. It sets `DEFAULT_MODEL_PARAMS` to `{"function_calling":"legacy"}` to omit the client’s tool catalog and `ENABLE_REALTIME_CHAT_SAVE=true` to save partial output. Mercury handles the tools.
+
+Chat declines commands that need manual approval. A separate test verifies that refusal and the absence of any marker. The two successful Chat fixtures allow a fixed terminal command only in their disposable profiles with a loopback model. The browser test verifies the marker in the session workspace, reloads the saved chat before releasing the answer, then checks the rendered reply and reloads again to verify the saved result. It needs no live model, personal browser profile or existing Open WebUI account.
+
 ## Responses
 
 The completed stream, lookup and keyed replay use the same output items. Assistant text spoken before a tool call has its own message ID. The final answer keeps its subsequent ID, including after a restart.

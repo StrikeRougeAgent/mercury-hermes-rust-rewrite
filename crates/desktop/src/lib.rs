@@ -4,6 +4,9 @@ use i18n::tr;
 pub(crate) use i18n::tr_format;
 mod ui;
 mod session_catalog;
+#[cfg(feature = "ui-test")]
+#[path = "../tests/desktop_journey/probe.rs"]
+mod journey;
 mod session_order;
 use command_center::archive_undo;
 mod motion;
@@ -589,6 +592,8 @@ struct Mercury {
     /// A previous unexpected exit's notice, above every screen until dismissed.
     recovery_notice: Option<String>,
     main_window_ready: bool,
+    #[cfg(feature = "ui-test")]
+    journey: Option<journey::Probe>,
     stream_mode: tokio::sync::watch::Sender<stream_pacing::Mode>,
     visibility_revision: u64,
     minimized: bool,
@@ -627,6 +632,8 @@ impl Mercury {
     fn new() -> (Self, Task<Message>) {
         free_tier::reserve_on_first_launch();
         let mut app = Self {
+            #[cfg(feature = "ui-test")]
+            journey: journey::Probe::from_env(),
             intro_width: 960.0, backdrop: Session::default_dir().ok().is_some_and(|dir|backdrop::enabled(&dir)), backdrop_image:None, portal_connected:portal::is_available(), draft_revision:0, draft_save_pending:false, draft_epoch:0,
             library: None, sessions: vec![], current: None, project: None, projects: vec![],
             session: None, history: History::default(), mounted_turns: 0..0, rendered: vec![], composer: text_editor::Content::new(),
@@ -1312,6 +1319,8 @@ impl Mercury {
         let bounds = matches!(message, Message::WebviewBounds(_) | Message::WindowId(_));
         let now = if let Message::Motion(event) = message { self.reveal.update(event) } else { std::time::Instant::now() };
         let task = self.update(message);
+        #[cfg(feature = "ui-test")]
+        let task = journey::observe(self, task);
         let stream_mode = self.stream_pacing_mode();
         self.stream_mode.send_if_modified(|old| {
             if *old == stream_mode { return false; }
@@ -1441,8 +1450,21 @@ impl Mercury {
         Task::none()
     }
 
-    fn open_local_result(&mut self, id: &str) {
+    fn local_schedule(&mut self, action: scheduled::Action) -> Task<Message> {
+        use scheduled::Action::{InboxRun, InboxSelect};
+        if self.screen != Screen::Cron && matches!(action, InboxRun(..) | InboxSelect(..)) {
+            return Task::none();
+        }
+        self.scheduled.update(action, self.config.clone()).map(Message::Scheduled)
+    }
+
+    fn open_local_result(&mut self, id: &str, inbox: Option<(u64, String)>) {
         if self.remote_routines() { return; }
+        if let Some((scope, item)) = inbox
+            && (self.screen != Screen::Cron || !self.scheduled.inbox_chat(scope, &item, id))
+        {
+            return;
+        }
         if self.running { self.note(tr("Stop the current response before opening another session.")); }
         else if let Some(library) = &self.library && let Ok(summary) = library.session(id) { self.open_chat(summary); }
     }
@@ -2178,10 +2200,8 @@ impl Mercury {
                 return self.scheduled.update(scheduled::Action::Refresh, self.config.clone()).map(Message::Scheduled);
             }
             Message::Scheduled(scheduled::Action::Remote(_)) => {}
-            Message::Scheduled(scheduled::Action::OpenRunChat(id)) => self.open_local_result(&id),
-            Message::Scheduled(action) => {
-                return self.scheduled.update(action, self.config.clone()).map(Message::Scheduled);
-            }
+            Message::Scheduled(scheduled::Action::OpenRunChat(id, inbox)) => self.open_local_result(&id, inbox),
+            Message::Scheduled(action) => return self.local_schedule(action),
             Message::LocalGateway(action) => {
                 if matches!(action, local_gateway::Action::Stop | local_gateway::Action::Restart) {
                     accounts::sign_in::gateway_down(self);

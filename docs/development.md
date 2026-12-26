@@ -26,6 +26,8 @@ Run the validator tests with `rustc --edition=2021 --test scripts/port-publisher
 
 ## What CI runs
 
+The [CI review reporter](../scripts/ci-review-jobs.rs) links cancelled jobs and identifies those that never received a runner. A cancellation alone does not establish why the run stopped. A failed Ubuntu package step with exit status 124 appears as a setup timeout. When a build job fails or is cancelled, the macOS and overall summary checks keep their own logs in collapsed sections. Their required status is unchanged. Run `bash scripts/test-ci-review-comment.sh` with Rust and jq to check the report offline.
+
 The [PR activity workflow](../.github/workflows/pr-activity.yml) signals PR opens, reopens, draft changes, pushes and CI requests. It has no token permissions and checks out no code. [PR triage](../.github/workflows/pr-triage.yml) runs on the default branch and verifies the source repository, branch and commit through the API before updating one comment with the change size and review prompts. Only the [trusted script](../scripts/pr_triage.py) can write the comment or clear the request label.
 
 To refresh a missing summary, run `gh workflow run pr-triage.yml --ref main -f pr=NUMBER`. This works even when a merge conflict or pending fork approval prevents the activity workflow from running. Refreshing triage does not start CI.
@@ -81,6 +83,21 @@ Configure branch protection on `main` to require `Build passed`, both Standards 
 
 The Build workflow passes the repository variable `MERCURY_GOOGLE_DESKTOP_CLIENT_ID` when compiling packages. Set it to the registered Mercury Desktop OAuth client ID for a build that offers Google gateway sign-in. For a local package, set the same environment variable before compiling. See [Teams gateway setup](../crates/gateway/README.md#teams-member-profiles).
 
+## Check a cold gateway launch on macOS
+
+Owner discovery has a ten-second deadline in the gateway launch tests. On macOS, the first launch of a large, freshly linked executable can spend that budget before the gateway publishes an endpoint. Launching the same executable again can hide the delay.
+
+The [workspace test profile](../Cargo.toml) strips symbols from `mercury-gateway` on all platforms. Development and release settings stay unchanged. For a symbolic backtrace, add `--config 'profile.test.package.mercury-gateway.strip="none"'` to `cargo test`. That override restores the larger executable.
+
+After the [local setup](../CONTRIBUTING.md), clean the gateway package and run the launch tests before invoking the binary manually. This keeps dependency builds cached.
+
+```sh
+cargo clean --profile test -p mercury-gateway
+cargo build --locked -p mercury-python-host
+cargo test --locked --workspace --features mercury-cliproxyapi-launcher/gateway \
+  --no-fail-fast --test cli_admin --test provider --test session_loop --test skill_curator
+```
+
 ## Refresh the gateway inventory
 
 The [Rust inventory test](../crates/gateway/src/gateway_inventory.rs) compares the [method table](../FEATURE_PARITY.md#gateway-contract-inventory) and [counts](../API_PARITY_REPORT.md#advertised-methods) with the compiled registrations used by `rpc.discover`. The default gateway enables Reliquary. The inventory excludes runtime adapter registrations and caller-specific filters. A matching name still needs a client test for its request, response and effects.
@@ -107,6 +124,26 @@ Update the workspace version in `Cargo.toml`, the workspace packages in `Cargo.l
 Put the release title on the first line of `releases/v<version>.md` as `# <name>` and the release notes below it. A tag without a notes file gets GitHub's generated notes. The [Build workflow](../.github/workflows/build.yml) uses the full Rust diff against the merge commit's first parent. A version-only PR with no Rust changes produces an empty mutation matrix. The platform builds and other required checks still run.
 
 After the version PR merges, tag its merge commit `v<version>` and push the tag to build and publish the packages. The updater orders `v<version>` before that version's `-main.<run>` builds, so tag right after the bump merges.
+
+## Measure Desktop startup and a streaming cancellation
+
+Run this opt-in check in a graphical session. It opens one temporary Desktop window with a fresh local profile, disables plugin updates, makes one request to a loopback fixture, interrupts the still-open reply, closes the window and stops that profile’s gateway. It needs no account or model key.
+
+```sh
+cargo test --locked -p mercury-desktop --features ui-test --test desktop_journey
+cargo test --locked -p mercury-desktop --features ui-test --test desktop_journey -- --ignored --nocapture --test-threads=1
+```
+
+The first command checks the comparison logic without starting Desktop. The second prints one JSON object with the operating system, architecture, debug assertion setting, source revision when available and SHA-256 of the executable it ran. The revision comes from the tested executable. In a linked Git worktree, Desktop tracks that checkout’s HEAD and branch so commits refresh the revision without relinking on every measurement. The default executable is the Cargo test build. For a packaged target, build a test copy of the launcher with the usual package features plus `ui-test`. Set `MERCURY_TEST_DESKTOP_EXE` to the absolute path of the executable inside that copy. A normal release does not contain the probe. Record the commit, executable digest, build mode, renderer, display scale and hardware with each report.
+
+| Field | Measurement |
+| --- | --- |
+| `startup_us` | Time from launching the process to its first ready window with an attached local chat. Readiness is sampled every 10 ms. |
+| `idle_rss_bytes` | Resident memory of the Desktop process two seconds into a four-second idle period. Windows reports the working set. Child processes are excluded. |
+| `first_delta_us` | Time from sending the fixed prompt to the first assistant text in Desktop state. This excludes a physical display refresh. |
+| `stop_us` | Time from requesting Stop to observing an interrupted turn with streaming stopped. |
+
+Collect repeated samples on the same idle machine and compare the same build mode. Set `MERCURY_JOURNEY_LIMITS` to a JSON file containing `os`, `arch` and an upper bound for each of the four fields above. Choose the bounds from measured runs for that target. Missing or unknown fields, the wrong platform and regressions beyond a bound fail the check. Without the file the check still requires exactly one model request, a real streamed delta and an interrupted turn.
 
 ## Refresh the desktop guide captures
 

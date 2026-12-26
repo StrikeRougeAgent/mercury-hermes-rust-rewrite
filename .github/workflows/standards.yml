@@ -49,6 +49,8 @@ jobs:
           python -B scripts/test_pr_triage.py
       - name: Check the macOS notarization preflight
         run: sh scripts/test-notary-preflight.sh
+      - name: Check CI review diagnostics with local fixtures
+        run: bash scripts/test-ci-review-comment.sh
       - &warlock
         name: Install verified Warlock tools
         working-directory: mercury

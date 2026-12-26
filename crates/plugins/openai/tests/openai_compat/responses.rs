@@ -50,8 +50,13 @@ pub(super) fn provider_reply(request: &Value, release: Arc<AtomicBool>) -> Optio
                 .unwrap(),
         );
     }
-    if matches!(content, "approval fixture" | "narrated approval") {
-        let command = if cfg!(windows) {
+    if matches!(
+        content,
+        "approval fixture" | "narrated approval" | "chat disconnect"
+    ) {
+        let command = if content == "chat disconnect" {
+            paused_marker()
+        } else if cfg!(windows) {
             r#"echo marker >> fixture-marker.txt && powershell.exe -NoProfile -Command "Start-Sleep -Seconds 1""#
         } else {
             "echo marker >> fixture-marker.txt && sleep 1"
@@ -61,7 +66,7 @@ pub(super) fn provider_reply(request: &Value, release: Arc<AtomicBool>) -> Optio
         }});
         let delta = json!({"choices":[{"index":0,"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]});
         let mut body = String::new();
-        if content == "narrated approval" {
+        if content != "approval fixture" {
             let intro = json!({"choices":[{"index":0,"delta":{"content":"checking fixture now"},"finish_reason":null}]});
             body.push_str(&format!("data: {intro}\n\n"));
         }
@@ -665,5 +670,145 @@ async fn live_tool_messages_match_lookup_and_keyed_replay_after_restart() {
         items
     );
     assert_eq!(provider.requests.load(Ordering::Relaxed), 2);
+    gateway.shutdown().await.unwrap();
+}
+
+// The foreground terminal runs Bash, including Git Bash on Windows. Only a
+// tool still running after the retry can respond to the observer's probe.
+fn paused_marker() -> &'static str {
+    r#"echo marker >> fixture-marker.txt || exit 1
+for ((i=0; i<300; i++)); do
+    if [ -f fixture-release ]; then break; fi
+    if [ -f fixture-probe ]; then echo waiting > fixture-waiting; fi
+    sleep 0.05
+done
+test -f fixture-release"#
+}
+
+async fn wait_for_file(path: &std::path::Path) {
+    timeout(Duration::from_secs(15), async {
+        while !path.try_exists().unwrap() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("tool did not create {}", path.display()));
+}
+
+fn terminal_result(provider: &Provider) -> Value {
+    let requests = provider.bodies.lock().unwrap();
+    let tool = requests[1]["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(tool["role"], "tool");
+    serde_json::from_str(tool["content"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn unattended_chat_declines_a_tool_that_requires_approval() {
+    let home = TempDir::new().unwrap();
+    let library = Library::open(home.path()).unwrap();
+    let changes = json!({"approval_mode":"manual", "plugin_auto_update":false});
+    mercury_engine::settings::ProfileSettings::update(&library, changes.as_object().unwrap())
+        .unwrap();
+    let provider = Provider::start().await;
+    let gateway = launch(home.path(), &provider).await;
+    let request = post(&gateway, "/v1/chat/completions")
+        .json(&json!({"model":MODEL, "messages":[{"role":"user","content":"approval fixture"}]}));
+    let reply = send(request, StatusCode::OK).await;
+    assert_eq!(reply["choices"][0]["finish_reason"], "stop");
+    let session = reply["mercury"]["session_id"].as_str().unwrap();
+    let marker = library
+        .session_dir(session)
+        .unwrap()
+        .join("workspace/fixture-marker.txt");
+    assert!(!marker.exists());
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 2);
+    let result = terminal_result(&provider);
+    assert!(result["error"].as_str().unwrap().contains("denied"));
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn chat_stream_reconnect_during_tool_execution_has_one_workspace_effect() {
+    let home = TempDir::new().unwrap();
+    let library = Library::open(home.path()).unwrap();
+    // Only the fixed fixture responder can produce a command in this profile.
+    let changes = json!({"approval_mode":"off", "plugin_auto_update":false});
+    mercury_engine::settings::ProfileSettings::update(&library, changes.as_object().unwrap())
+        .unwrap();
+    let release = Arc::new(AtomicBool::new(false));
+    let provider = Provider::start_gated(release.clone()).await;
+    let gateway = launch(home.path(), &provider).await;
+    let request = || {
+        post(&gateway, "/v1/chat/completions")
+            .header("Idempotency-Key", "chat-tool-reconnect")
+            .json(&json!({"stream":true,"model":MODEL,
+            "messages":[{"role":"user","content":"chat disconnect"}]}))
+    };
+    let mut first = FixtureStream::open(request()).await;
+    let session = first.headers()[SESSION_HEADER].to_str().unwrap().to_owned();
+    let admission = first.headers()["x-mercury-admission-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    first.expect_text("checking fixture now").await;
+    let marker = library
+        .session_dir(&session)
+        .unwrap()
+        .join("workspace/fixture-marker.txt");
+    wait_for_file(&marker).await;
+    // The effect exists, but the tool result has not reached the model.
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+    drop(first);
+    for retry in 0..2 {
+        // The first retry joins the active turn. Do not start the second
+        // request until the resumed stream has actually reached DONE.
+        let mut stream = FixtureStream::open(request()).await;
+        assert_eq!(stream.headers()[SESSION_HEADER], session.as_str());
+        assert_eq!(
+            stream.headers()["x-mercury-admission-id"],
+            admission.as_str()
+        );
+        if retry == 0 {
+            stream.expect_text("checking fixture now").await;
+            std::fs::write(marker.with_file_name("fixture-probe"), "probe").unwrap();
+            wait_for_file(&marker.with_file_name("fixture-waiting")).await;
+            assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
+            std::fs::write(marker.with_file_name("fixture-release"), "resume").unwrap();
+            release.store(true, Ordering::Release);
+        }
+        let frames = stream.finish().await;
+        let deltas = data(&frames);
+        let content = deltas
+            .iter()
+            .filter_map(|v| v["choices"][0]["delta"]["content"].as_str())
+            .collect::<String>();
+        if retry == 0 {
+            assert_eq!(
+                content.matches("checking fixture now").count(),
+                1,
+                "{content}"
+            );
+            assert_eq!(content.matches(REPLY).count(), 1, "{content}");
+            assert!(content.ends_with(REPLY));
+        } else {
+            // A settled Chat receipt retains just the final assistant segment.
+            assert_eq!(content, REPLY);
+        }
+        assert_eq!(
+            deltas
+                .iter()
+                .filter(|v| v["choices"][0]["finish_reason"] == "stop")
+                .count(),
+            1
+        );
+        assert_eq!(frames.matches("data: [DONE]").count(), 1);
+        assert!(!frames.contains("fixture-marker.txt"));
+    }
+    assert_eq!(library.sessions(None).unwrap().len(), 1);
+    assert_eq!(std::fs::read_to_string(marker).unwrap().trim(), "marker");
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 2);
+    let result = terminal_result(&provider);
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert!(result["error"].is_null(), "{result}");
     gateway.shutdown().await.unwrap();
 }

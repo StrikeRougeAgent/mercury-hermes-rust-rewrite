@@ -122,6 +122,7 @@ mod archive_restore;
 mod import_tests;
 #[path = "interaction_tests/remote_inbox_tests.rs"]
 mod remote_inbox;
+mod approval_reconnect_tests;
 
 fn test_root() -> PathBuf {
     let path = PathBuf::from(
@@ -363,6 +364,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
     a.dispatch(Message::Close);
     drop(a);
     b.until(|app| !app.approvals.is_empty()).await;
+    let late = approval_reconnect_tests::rejoin(&b).await;
     b.dispatch(Message::OpenCommands);
     b.dispatch(Message::Commands(commands::Message::Query("Allow once".into())));
     assert_eq!(b.app.commands.selected_command(), Some(commands::Command::Decide(true)));
@@ -386,6 +388,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
             .count(),
         1
     );
+    approval_reconnect_tests::settled(late, &b).await;
     let expected = b.app.history.clone();
     let summary = b.app.current.clone().unwrap();
     b.dispatch(Message::Close);

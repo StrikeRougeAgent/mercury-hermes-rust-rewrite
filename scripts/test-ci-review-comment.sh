@@ -20,7 +20,22 @@ case "$1 $2" in
 JSON
     ;;
   "api repos/fork/repo/pulls/$EXPECTED") echo head ;;
-  "api repos/fork/repo/actions/runs?"*) exit 0 ;;
+  "api repos/fork/repo/actions/runs?"*)
+    if [[ ${WITH_JOBS:-} == 1 ]]; then
+      printf 'Build\t42\t1\t1\tcompleted\tfailure\n'
+    fi ;;
+  "api repos/fork/repo/actions/runs/42/jobs?"*)
+    jq -r "${!#}" <<'JSON'
+{"jobs":[
+  {"id":1,"name":"Build passed","status":"completed","conclusion":"failure","html_url":"https://example.org/gate","runner_id":7,"steps":[]},
+  {"id":2,"name":"macOS build","status":"completed","conclusion":"cancelled","html_url":"https://example.org/mac","runner_id":0,"steps":[]},
+  {"id":3,"name":"Linux","status":"completed","conclusion":"failure","html_url":"https://example.org/linux","runner_id":5,
+   "steps":[{"name":"Set up job","conclusion":"success"},{"name":"Run scripts/ci-apt-install.sh libgtk-3-dev","conclusion":"failure"}]},
+  {"id":4,"name":"Windows","status":"in_progress","conclusion":null,"html_url":"https://example.org/win","runner_id":6,"steps":[]}
+]}
+JSON
+    ;;
+  "api repos/fork/repo/issues/3/comments") exit 0 ;;
   *) echo "Unexpected GitHub call: $*" >&2; exit 1 ;;
 esac
 MOCK
@@ -33,3 +48,17 @@ check_target() {
 check_target 610 3
 check_target '' 3
 check_target 4 4
+
+rustc --edition=2021 --test "$here/ci-review-jobs.rs" -o "$tmp/jobs-tests"
+"$tmp/jobs-tests"
+cat >"$tmp/curl" <<'MOCK'
+#!/usr/bin/env bash
+echo '2026-12-24T02:36:24.3393802Z ##[error]Process completed with exit code 124.'
+MOCK
+chmod +x "$tmp/curl"
+report=$(TMPDIR="$tmp" GH_TOKEN=fixture EXPECTED=3 WITH_JOBS=1 bash "$here/ci-review-comment.sh" fork/repo head 3)
+grep -Fq '2 failed · 1 running · 0 skipped · 1 cancelled' <<<"$report"
+grep -Fq 'cancelled before runner assignment · <a href="https://example.org/mac">' <<<"$report"
+grep -Fq 'Ubuntu package setup timed out' <<<"$report"
+grep -Fq '<details><summary>Summary check · <b>Build / Build passed</b> (failure)' <<<"$report"
+grep -Fq 'Build / Windows' <<<"$report"

@@ -11,6 +11,23 @@ struct Fixture {
     cancel: CancellationToken,
 }
 
+/// Usage the fixture reports for a model. "silent" leaves it out and "zero" reports none used.
+fn reported(model: &str) -> Option<Usage> {
+    let (input, output) = match model {
+        "silent" => return None,
+        "zero" => (0, 0),
+        "slow" => (30, 3),
+        "invalid" => (50, 5),
+        "summary" => (90, 9),
+        _ => (10, 1),
+    };
+    Some(Usage {
+        input,
+        output,
+        ..Default::default()
+    })
+}
+
 impl Fixture {
     async fn new() -> Self {
         let home = tempfile::tempdir().unwrap();
@@ -38,7 +55,11 @@ impl Fixture {
                         "large" => json!({"answer":"x".repeat(16385)}),
                         _ => json!({"answer":format!("from {model}")}),
                     };
-                    Json(json!({"choices":[{"message":{"content":response.to_string()}}]}))
+                    let mut reply = json!({"choices":[{"message":{"content":response.to_string()}}]});
+                    if let Some(tokens) = reported(&model) {
+                        reply["usage"] = json!({"prompt_tokens":tokens.input,"completion_tokens":tokens.output});
+                    }
+                    Json(reply)
                 }
             }),
         );
@@ -251,4 +272,154 @@ async fn failed_aggregator_keeps_member_outcomes_and_returns_no_answer() {
     assert_eq!(result.advisors, [Outcome::Completed]);
     assert_eq!(result.aggregator, Outcome::Failed);
     assert!(result.answer.is_none());
+}
+
+#[tokio::test]
+async fn spend_follows_each_member_and_tells_a_missing_report_from_zero() {
+    let f = Fixture::new().await;
+    let models = ["slow", "silent", "invalid", "zero"];
+    let result = f
+        .presets(&models, "summary")
+        .run(f.home.path(), None, "compare", &f.cancel)
+        .await
+        .unwrap();
+    // The rejected advisor was still billed, and preset order survives a slow first reply.
+    assert_eq!(
+        result.advisors,
+        [
+            Outcome::Completed,
+            Outcome::Completed,
+            Outcome::Failed,
+            Outcome::Completed
+        ]
+    );
+    let spend: Vec<_> = result
+        .advisor_spend
+        .iter()
+        .map(|row| (row.provider.as_str(), row.model.as_str(), row.tokens))
+        .collect();
+    assert_eq!(
+        spend,
+        models.map(|model| (f.route.as_str(), model, reported(model)))
+    );
+    assert_eq!(result.advisor_spend[1].tokens, None);
+    assert_eq!(result.advisor_spend[3].tokens, Some(Usage::default()));
+    let aggregator = result.aggregator_spend.as_ref().unwrap();
+    assert_eq!(aggregator.tokens, reported("summary"));
+    // One request per advisor and one for the aggregator, each counted once.
+    assert_eq!(f.calls.lock().unwrap().len(), 5);
+
+    let row = serde_json::to_value(&result).unwrap();
+    assert_eq!(row["advisor_spend"][1]["tokens"], Value::Null);
+    assert_eq!(row["advisor_spend"][3]["tokens"]["input"], 0);
+    assert_eq!(row["aggregator_spend"]["tokens"]["output"], 9);
+}
+
+#[tokio::test]
+async fn cancelled_requests_have_no_reported_spend_and_keep_the_finished_ones() {
+    let f = Fixture::new().await;
+    let result = f
+        .presets(&["one"], "cancel")
+        .run(f.home.path(), None, "test", &f.cancel)
+        .await
+        .unwrap();
+    assert_eq!(result.advisor_spend[0].tokens, reported("one"));
+    assert_eq!(result.aggregator, Outcome::Cancelled);
+    assert_eq!(result.aggregator_spend.unwrap().tokens, None);
+
+    let f = Fixture::new().await;
+    let result = f
+        .presets(&["cancel"], "summary")
+        .run(f.home.path(), None, "test", &f.cancel)
+        .await
+        .unwrap();
+    assert_eq!(result.advisors, [Outcome::Cancelled]);
+    assert_eq!(result.advisor_spend[0].tokens, None);
+    assert_eq!(result.aggregator, Outcome::Skipped);
+    assert_eq!(result.aggregator_spend, None);
+}
+
+#[tokio::test]
+async fn cost_comes_only_from_the_profiles_own_rate_card() {
+    let f = Fixture::new().await;
+    let store = EndpointStore::open(&f.home.path().join("providers")).unwrap();
+    let config = store
+        .config(f.route.strip_prefix("endpoint:").unwrap())
+        .unwrap();
+    let card = json!({"prompt_cache_prices":[{"base_url":config.base_url,"model":"slow",
+        "input":2.0,"output":10.0,"cache_read":0.2,"write_5m":2.5}]});
+    mercury_engine::settings::ProfileSettings::update(f.home.path(), card.as_object().unwrap())
+        .unwrap();
+    let result = f
+        .presets(&["slow", "fast"], "summary")
+        .run(f.home.path(), None, "compare", &f.cancel)
+        .await
+        .unwrap();
+    assert_eq!(result.advisor_spend[0].cost_micros, Some(30 * 2 + 3 * 10));
+    assert_eq!(result.advisor_spend[1].cost_micros, None);
+    assert_eq!(result.aggregator_spend.unwrap().cost_micros, None);
+}
+
+/// A Responses provider that stops at its output limit still reports, and bills, what it wrote.
+#[tokio::test]
+async fn a_member_cut_short_keeps_its_reported_usage_and_price() {
+    for (usage, tokens, cost) in [
+        (
+            json!({"input_tokens":9,"output_tokens":4}),
+            Some(Usage {
+                input: 9,
+                output: 4,
+                ..Default::default()
+            }),
+            Some(9 * 2 + 4 * 10),
+        ),
+        (Value::Null, None, None),
+    ] {
+        let event = json!({"type":"response.incomplete","response":{
+            "incomplete_details":{"reason":"max_output_tokens"},"usage":usage}});
+        let router = Router::new().route(
+            "/openai/v1/responses",
+            post(move || async move {
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {event}\n\n"),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut f = Fixture::new().await;
+        let config = Config {
+            base_url: base_url.clone(),
+            model: "cut".into(),
+            api_key: "fixture".into(),
+            kind: mercury_engine::ProviderKind::OpenCodeGo,
+            ..Default::default()
+        };
+        let store = EndpointStore::open(&f.home.path().join("providers")).unwrap();
+        let native = mercury_engine::models::NativeRoute {
+            protocol: Some("responses".into()),
+            ..Default::default()
+        };
+        let saved = store.save(None, "responses", &config).unwrap();
+        store
+            .save_with_route(&saved.id, "responses", &config, &native)
+            .unwrap();
+        let scope = store.config(&saved.id).unwrap().base_url;
+        let card = json!({"prompt_cache_prices":[{"base_url":scope,"model":"cut",
+            "input":2.0,"output":10.0,"cache_read":0.2,"write_5m":2.5}]});
+        mercury_engine::settings::ProfileSettings::update(f.home.path(), card.as_object().unwrap())
+            .unwrap();
+        f.route = format!("endpoint:{}", saved.id);
+        let result = f
+            .presets(&["cut"], "summary")
+            .run(f.home.path(), None, "compare", &f.cancel)
+            .await
+            .unwrap();
+        assert_eq!(result.advisors, [Outcome::Failed]);
+        assert_eq!(result.answer, None);
+        assert_eq!(result.advisor_spend[0].tokens, tokens);
+        assert_eq!(result.advisor_spend[0].cost_micros, cost);
+    }
 }

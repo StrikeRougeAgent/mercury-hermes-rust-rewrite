@@ -1,6 +1,7 @@
 mod interrupted_batch;
 mod persistent;
 use super::*;
+use crate::usage::Meter;
 use axum::{
     Json, Router,
     body::{Body, Bytes},
@@ -289,7 +290,7 @@ async fn streamed_and_structured_responses_share_selected_reasoning() {
             Ok(())
         }).await.unwrap();
         assert_eq!(text, "{\"ok\":true}");
-        assert_eq!(provider.complete_json("Output JSON.", wire, "fixture_schema", &json!({"type":"object"}))
+        assert_eq!(provider.complete_json("Output JSON.", wire, "fixture_schema", &json!({"type":"object"}), &Meter::default())
             .await.unwrap(), json!({"ok":true}));
     }
     server.abort();
@@ -304,7 +305,7 @@ async fn complete_json_returns_the_structured_value() {
     let provider = Provider::new(config(format!("{base}/v1"))).unwrap();
     let value = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        provider.complete_json("Output JSON.", "Hello", "fixture_schema", &json!({"type":"object"})),
+        provider.complete_json("Output JSON.", "Hello", "fixture_schema", &json!({"type":"object"}), &Meter::default()),
     )
     .await
     .expect("complete_json timed out")
@@ -413,7 +414,7 @@ async fn structured_completion_uses_the_native_provider_request() {
     });
     for provider in [anthropic, codex] {
         assert_eq!(
-            provider.complete_json("Output JSON.", "Hello", "fixture_schema", &schema)
+            provider.complete_json("Output JSON.", "Hello", "fixture_schema", &schema, &Meter::default())
                 .await.unwrap(),
             json!({"ok":true}),
         );
@@ -1116,7 +1117,7 @@ async fn structured_responses_reads_text_from_the_completion_event() {
         "required":["ok"],"additionalProperties":false,
     });
     let result = provider
-        .complete_json("system", "input", "terminal", &schema)
+        .complete_json("system", "input", "terminal", &schema, &Meter::default())
         .await
         .unwrap();
     assert_eq!(result, json!({"ok":true}));
@@ -2855,6 +2856,7 @@ mod commandcode_tests {
                 retry_until: None,
                 cooldown_route: None,
                 committed: false,
+                usage: None,
             }.into()
         };
         let cc = provider(ProviderKind::CommandCode);

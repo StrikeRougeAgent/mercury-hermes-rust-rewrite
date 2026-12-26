@@ -297,6 +297,19 @@ impl State {
     }
 }
 
+fn memory_preview(request: &NativeRestoreRequest) -> String {
+    let files = request.memory_recovery_files();
+    if files.is_empty() {
+        return tr("No memory or persona files in this backup.").into();
+    }
+    crate::tr_format!(
+        "Available for manual recovery — {}",
+        "可手动恢复的文件 — {}",
+        "可手動復原的檔案 — {}",
+        files.join(", ")
+    )
+}
+
 pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let state = &app.backup;
     let p = ui::palette(app.dark);
@@ -337,7 +350,11 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
                         summary.created_at, summary.projects
                     ))
                     .size(12)
-                    .color(p.muted)
+                    .color(p.muted),
+                    text(memory_preview(plan)).size(12),
+                    text(tr("Reliquary records, shared project grants, approved identity, external and plugin memory stores and their sign-ins stay with the original profile."))
+                        .size(12)
+                        .color(p.muted)
                 ]
                 .spacing(4)
                 .width(Fill),

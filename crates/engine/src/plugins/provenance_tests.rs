@@ -2,6 +2,8 @@
 //! All repositories are local temporary Git repositories and all URLs are inert example.test
 //! identities. No provider or network is contacted.
 
+mod skill_lifecycle_tests;
+
 use super::*;
 use serde_json::{Value, json};
 use std::{

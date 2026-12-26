@@ -759,6 +759,8 @@ The desktop shows the selected chat's goal above the composer, with a one-click 
 
 ## Persistence and limits
 
+On Linux, terminal jobs, scheduled scripts and composer commands that run through `/bin/sh` or pip start with `oom_score_adj` 1000, so a full memory limit ends them before the gateway. Direct Git reports, MCP servers and plugin processes keep the gateway's score.
+
 A local owner binds its control socket before restoration. Discovery keeps that connection open within one 15-second startup budget shared by the direct and parent-profile routes. Commands to an attached owner retain their three-second control deadline.
 
 Startup scans the catalog, session settings and durable queue receipts on a blocking worker. The gateway admits eligible queues on its runtime after the scan. A damaged conversation is reported separately so other conversations can recover.
@@ -901,6 +903,8 @@ Run `mercury-gateway gateway skills --help` for rejection and protection command
 Use the private profile client to review a proposal. `skill.review.list` lists pending proposals, and `skill.review.get` takes a `proposal_id` and returns the exact file and state changes. Send its `proposal_id` and the returned `revision` as `expected_revision` to `skill.review.approve` or `skill.review.reject`. Approval applies the entire batch while every target still matches its reviewed base revision.
 
 `skill.protect` takes a skill `name`, its numeric `expected_revision`, and a boolean `protected`. `skill.rollback` takes a skill `name` and an earlier numeric `revision`, and returns the pending review. These methods default to the gateway's profile and accept an owned `bot` name to select that bot's profile. The profile database retains approved skills, pending proposals and a bounded history of settled reviews.
+
+A plugin guide and a profile-managed skill with the same name have separate owners. Rolling back the managed copy leaves the plugin and its permissions alone. If an update replaces a plugin guide or the owner withdraws access while a page is being prepared, the read fails without returning that page or counting it as a use. This includes changes made while delivery is waiting for a database writer. The final access check and usage commit hold the plugin and catalog locks together. Request the current guide again if it is still available.
 
 ## Headless Telegram
 

@@ -387,3 +387,29 @@ fn cleanup_refuses_a_published_chat_a_recovery_point_or_an_untrusted_path() {
         assert!(report.recovery_directory.join("complete.json").exists());
     }
 }
+
+#[test]
+fn reviewed_memory_names_match_the_files_restored_even_after_source_replacement() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = Library::open(dir.path().join("original"))?;
+    let home = Library::open(dir.path().join("destination"))?;
+    fs::write(source.root().join("SOUL.md"), "original")?;
+    fs::write(home.root().join("SOUL.md"), "current")?;
+    let path = dir.path().join("reviewed.json");
+    source.export_native_backup(&path)?;
+    let reviewed = home.review_native_backup(&path)?;
+    fs::remove_file(&path)?;
+    fs::remove_file(source.root().join("SOUL.md"))?;
+    source.export_native_backup(&path)?;
+    assert!(
+        home.review_native_backup(&path)?
+            .memory_recovery_files()
+            .is_empty()
+    );
+    assert_eq!(reviewed.memory_recovery_files(), ["SOUL.md"]);
+    let report = home.restore_native_backup(&reviewed)?;
+    let recovered = report.recovery_directory.join("profile/SOUL.md");
+    assert_eq!(fs::read_to_string(recovered)?, "original");
+    assert_eq!(fs::read_to_string(home.root().join("SOUL.md"))?, "current");
+    Ok(())
+}

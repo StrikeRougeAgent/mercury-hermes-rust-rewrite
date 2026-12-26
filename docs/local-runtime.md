@@ -50,6 +50,8 @@ Mercury saves a custom SSH executable path in `connection.json` as `ssh.agent_pa
 
 For native backups, open the backup screen, choose the JSON file and review the preview before restoring. New files end in `.mercury-native.json` and use `mercury.native.profile-backup` version 1. Existing `.hermes-native.json` files with the old format ID still open. For a profile archive, use the profile importer with either `.mercury-profile.tar.gz` or `.hermes-profile.tar.gz`. Keep the original export until you have checked the restored profile.
 
+After **Inspect**, check the list of files available for manual recovery. Only `SOUL.md`, `memories/MEMORY.md` and `memories/USER.md` can appear there. **Import copies** leaves your current notes and persona in place. Look under `profile` in the reported recovery folder for the listed files. Reliquary records, shared project grants, approved identity, external and plugin memory stores and their sign-ins stay with their owners.
+
 ### Retry a native backup
 
 After an interrupted import, select the original destination profile and inspect the same backup again in **Settings → Backup**. Choose **Import copies**. If the previous import finished, Mercury shows its original count and recovery folder. If it stopped while copying chats, Mercury removes the unfinished copies and retries. A second window waits for the first restore to finish. [How Mercury identifies a retry](../crates/library/README.md#retry-a-native-backup).

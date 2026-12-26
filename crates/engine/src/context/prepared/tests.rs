@@ -443,7 +443,7 @@ async fn summary_limits_include_framing_and_accept_the_exact_budget() {
         cache_write: 3,
     };
     // Round once for the whole request (25 + 12 + 1.25 + 12).
-    assert_eq!(cost(&plan.price, usage), 51);
+    assert_eq!(plan.price.cost(usage), 51);
     plan.price.prepare_summary_budget_micros = 51;
     assert!(plan.permits_result(usage, 4, 51));
     assert!(!plan.permits_result(usage, 3, 51));

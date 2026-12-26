@@ -11,8 +11,12 @@ mod group;
 #[path = "processes/group.windows.rs"]
 mod group;
 pub use controls::{ProcessCompletion, ProcessControls};
+mod oom;
+pub(crate) use oom::first_to_end;
 #[cfg(test)]
 mod completion_tests;
+#[cfg(test)]
+pub(crate) mod oom_tests;
 mod pty;
 mod receipt;
 use pty::Input;
@@ -689,8 +693,10 @@ impl Registry {
         } else {
             Some(tempfile::NamedTempFile::new()?)
         };
-        let mut command = CommandWrap::with_new(&shell, |cmd| {
-            cmd.env_clear()
+        let argv = first_to_end(vec![shell.into_os_string()]);
+        let mut command = CommandWrap::with_new(&argv[0], |cmd| {
+            cmd.args(&argv[1..])
+                .env_clear()
                 .envs(&self.env)
                 .current_dir(&cwd)
                 .stdin(if a.background {

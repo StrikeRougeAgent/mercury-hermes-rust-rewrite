@@ -1,5 +1,6 @@
 use super::{ModelResponse, Protocol, Provider, ProviderFailure, RequestFormat, Url, Value,
-    anthropic_body, json, provider_error, responses_body_aliased, retry_after, transient};
+    anthropic_body, failed_usage, json, provider_error, responses_body_aliased, retry_after, transient};
+use crate::usage::tokens::{Meter, Usage};
 use anyhow::{Context, Result, ensure};
 use reqwest::Response;
 use std::time::Duration;
@@ -23,12 +24,14 @@ impl Provider {
         self.apply_generation_options(&mut json!({}))
     }
 
+    /// Every reply is metered before its content is checked: a rejected answer was still billed.
     pub(crate) async fn complete_json(
         &self,
         system: &str,
         input: &str,
         name: &str,
         schema: &Value,
+        meter: &Meter,
     ) -> Result<Value> {
         let model = self.config.model.trim();
         let messages = vec![
@@ -45,6 +48,7 @@ impl Provider {
                 });
                 self.apply_generation_options(&mut body)?;
                 let (reply, _) = self.request_json(&self.endpoint, &mut body, None, RESPONSE_BYTES).await?;
+                meter.add(Usage::chat(&reply["usage"]));
                 let choice = &reply["choices"][0];
                 ensure!(
                     choice["finish_reason"]
@@ -63,6 +67,7 @@ impl Provider {
                 body["output_config"] = json!({"format":{"type":"json_schema","schema":schema}});
                 self.apply_generation_options(&mut body)?;
                 let (reply, _) = self.request_json(&self.endpoint, &mut body, None, RESPONSE_BYTES).await?;
+                meter.add(Usage::anthropic(&reply["usage"]));
                 ensure!(
                     reply["stop_reason"] == "end_turn",
                     "Provider did not complete the structured response"
@@ -84,7 +89,8 @@ impl Provider {
                 let (output, _) = self.request_stream(&mut body, None, false, Some(INFERENCE_TIMEOUT), false, |delta| {
                     content.push_str(delta);
                     Ok(())
-                }).await?;
+                }).await.inspect_err(|error| meter.add(failed_usage(error)))?;
+                meter.add(output.usage);
                 ensure!(
                     output.calls.is_empty(),
                     "Unexpected structured completion tool call"

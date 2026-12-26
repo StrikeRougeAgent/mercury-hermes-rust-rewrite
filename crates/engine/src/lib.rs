@@ -1855,7 +1855,7 @@ fn record_delivered_skill_page(
     });
     if delivered {
         let _effect = hosted_effects::enter()?;
-        if let Err(error) = managed_skills::Store::new(profile).record_use(read) {
+        if let Err(error) = skill_catalog::record_delivery(profile, read) {
             return Ok(json!({"error":format!("{error:#}")}).to_string());
         }
     }
@@ -1865,7 +1865,7 @@ fn record_delivered_skill_page(
 // Usage reflects successful content reads, never task outcomes. Do not expose
 // content if its usage record cannot be committed.
 fn record_skill_read(profile: &Path, value: &mut Value) -> Result<()> {
-    if let Some(read) = skill_use(value) { managed_skills::Store::new(profile).record_use(read)?; }
+    if let Some(read) = skill_use(value) { skill_catalog::record_delivery(profile, read)?; }
     Ok(())
 }
 

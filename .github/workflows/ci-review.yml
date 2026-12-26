@@ -33,6 +33,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             scripts/ci-review-comment.sh
+            scripts/ci-review-jobs.rs
             scripts/ci-failures.sh
           sparse-checkout-cone-mode: false
       - env:

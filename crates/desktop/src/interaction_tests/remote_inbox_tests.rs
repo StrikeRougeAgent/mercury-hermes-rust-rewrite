@@ -115,7 +115,7 @@ async fn remote_inbox_preserves_local_controls_and_settles_local_work_after_swit
     assert!(!element_texts(app.view()).iter().any(|s| s == "Local daily"));
     app.search.clear();
     app.screen = Screen::Cron;
-    let _ = app.update(Message::Scheduled(scheduled::Action::OpenRunChat(chat.id.clone())));
+    let _ = app.update(Message::Scheduled(scheduled::Action::OpenRunChat(chat.id.clone(), None)));
     assert_eq!(app.screen, Screen::Chat);
     assert_eq!(app.current.as_ref().unwrap().id, chat.id);
 
