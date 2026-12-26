@@ -1475,6 +1475,13 @@ impl RpcError {
     fn unsupported(message: impl Into<String>) -> Self {
         Self::new(4001, "unsupported_control", message)
     }
+    fn branch(error: anyhow::Error) -> Self {
+        if error.is::<mercury_library::BranchBusy>() {
+            Self::new(4001, "session_busy", error.to_string())
+        } else {
+            Self::internal(error)
+        }
+    }
     fn internal(error: impl std::fmt::Display) -> Self {
         Self::new(-32603, "internal_error", error.to_string())
     }
@@ -3243,7 +3250,7 @@ impl Shared {
                 count.map(|count| count as usize),
                 key.as_deref(),
             )
-            .map_err(RpcError::internal)?;
+            .map_err(RpcError::branch)?;
         if !summary.directory.join("gateway.json").exists() {
             // The child inherits the parent's route and workspace; its
             // creation identity and memory binding stay its own.
