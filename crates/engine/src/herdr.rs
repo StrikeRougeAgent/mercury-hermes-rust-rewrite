@@ -1,6 +1,10 @@
 //! Mercury-owned terminal identities and a private, per-profile Herdr Core.
 #[cfg(all(test, unix))]
 mod replay_tests;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod socket;
+#[cfg(test)]
+mod socket_tests;
 mod wire;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -120,7 +124,7 @@ impl Core {
         c.env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         for k in [
             "PATH",
@@ -161,6 +165,10 @@ impl Core {
             .env("XDG_STATE_HOME", home.join("state"))
             .env("XDG_CONFIG_HOME", home.join("config"))
             .current_dir(&home);
+        #[cfg(unix)]
+        if let Some(socket) = socket_override(&home, &self.session) {
+            c.env("HC_SOCKET", socket);
+        }
         #[cfg(windows)]
         c.creation_flags(0x08000000);
         Ok(c)
@@ -422,6 +430,30 @@ impl Core {
         Ok(())
     }
 }
+
+/// This host's runtime directory: the environment the Core child will also see, plus
+/// `/run/user/<uid>` when it exists. Reading the process environment is an OS boundary.
+#[cfg(unix)]
+#[cfg_attr(test, mutants::skip)]
+fn host_runtime() -> Option<PathBuf> {
+    socket::runtime_dir(
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        &socket::run_user_dir(unsafe { libc::getuid() }),
+    )
+}
+
+/// The `HC_SOCKET` Mercury passes to Core when Core's own socket path would exceed the
+/// platform's `sockaddr_un` limit, as `/tmp/mercury-<session>/<session>.sock`.
+#[cfg(unix)]
+pub fn socket_override(home: &Path, session: &str) -> Option<PathBuf> {
+    socket_for_runtime(home, session, host_runtime().as_deref())
+}
+
+#[cfg(unix)]
+fn socket_for_runtime(home: &Path, session: &str, runtime: Option<&Path>) -> Option<PathBuf> {
+    socket::socket_env(home, session, runtime, socket::socket_limit())
+}
+
 pub fn valid_id(s: &str) -> bool {
     s.len() == 43
         && s.bytes()
