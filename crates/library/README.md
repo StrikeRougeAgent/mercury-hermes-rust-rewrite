@@ -419,7 +419,8 @@ println!("wrote {:?}, kept {:?}", report.written, report.kept);
 | `config.yaml` | Overridden | Written | Kept once the profile has one; `force_config` takes the author's copy |
 | `cron/jobs.json` | Managed | Merged by job id, stored trimmed; a newly shipped job arrives paused | Same, and each job keeps the installer's enabled or paused state and run record |
 | `skills/<category>/<name>/` | Managed | Staged as a complete folder | Refresh pristine files, retire unchanged removed files and keep local additions and edits. Refuse a collision with another installed skill before writing. |
-| `memories/`, `sessions/`, `logs/`, `workspace/`, `home/`, `backups/`, `uploads/`, `cache/`, `local/`, `plugin-data/`, `state-snapshots/` | Preserved | Never read | Never touched |
+| `memories/`, `sessions/`, `logs/`, `plans/`, `workspace/`, `home/`, `backups/`, `uploads/`, `cache/`, `local/`, `plugin-data/`, `state-snapshots/` | Preserved | Never read | Never touched |
+| `profiles/` and its children | Preserved | No child profiles installed | Child identities, configuration and data stay local even with `force_config` |
 | `.env`, `auth.json`, `accounts-oauth.json`, `.mercury-storage-key` and its `.lock`, and `state.db` / `mercury.db` with their `-wal`, `-shm` and `-journal` sidecars, at any depth | Preserved | Never read | Never touched |
 | `mercury-profile-identity.json` | Preserved | Never written: the installer mints the profile's id | Never replaced, even when the manifest claims the file |
 

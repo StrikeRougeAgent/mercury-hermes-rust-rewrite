@@ -5993,8 +5993,14 @@ dependencies = [
 name = "mercury-signal-plugin"
 version = "0.5.0"
 dependencies = [
+ "anyhow",
+ "axum",
+ "futures-util",
  "mercury-gateway-core",
+ "reqwest",
+ "serde",
  "serde_json",
+ "tokio",
  "uuid",
 ]
 

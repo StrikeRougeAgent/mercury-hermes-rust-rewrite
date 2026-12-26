@@ -178,6 +178,7 @@ struct Provider {
 #[derive(Default)]
 struct ObservationReview {
     hold_capture: AtomicBool,
+    hold_next_reply: AtomicBool,
     verifications: AtomicUsize,
     original_decision_calls: AtomicUsize,
     updated_decision_verified: Notify,
@@ -185,6 +186,13 @@ struct ObservationReview {
     held: AtomicBool,
     started: Notify,
     finish: Notify,
+}
+impl ObservationReview {
+    async fn wait_for_admission(&self) {
+        if self.hold_next_reply.swap(false, Ordering::AcqRel) {
+            self.finish.notified().await;
+        }
+    }
 }
 impl Drop for Provider {
     fn drop(&mut self) {
@@ -311,6 +319,7 @@ async fn model(
     if let Some(schema) = request["response_format"].get("json_schema") {
         return structured_model(&memory_requests, &headers, &review, &request, schema).await;
     }
+    review.wait_for_admission().await;
     let messages = request["messages"].as_array().unwrap();
     let last = messages.last().unwrap();
     let send = |delta, finish| {
@@ -3502,6 +3511,9 @@ async fn an_interrupting_send_runs_before_existing_queued_work_and_alone() {
     let correction = json!({"session_id":sid,"submission_id":"interrupt-correction",
         "text":"use this layout","attachments":[attached["attachment"]],
         "interrupt_admission_id":head["admission_id"]});
+    // Keep the replacement in flight until the last prompt is admitted. A fast
+    // fixture can otherwise finish the entire queue before that socket round trip.
+    provider.observation_review.hold_next_reply.store(true, Ordering::Release);
     let admitted = client.ok("prompt.submit", correction.clone()).await;
     assert_eq!(admitted["status"], "queued");
     // A message admitted after the replacement never rides its execution: the replacement
@@ -3510,6 +3522,7 @@ async fn an_interrupting_send_runs_before_existing_queued_work_and_alone() {
         .ok("prompt.submit", json!({"session_id":sid,"submission_id":"interrupt-later","text":"after the correction","queued":true}))
         .await;
     assert_eq!(later["status"], "queued");
+    provider.observation_review.finish.notify_one();
     assert_eq!(
         client.event("message.complete").await["payload"]["status"],
         "interrupted"
