@@ -499,7 +499,7 @@ pub(crate) struct Chain {
     primary: Config,
     options: GenerationOptions,
     remaining: std::vec::IntoIter<FallbackProvider>,
-    pooled: bool,
+    pool_size: Option<usize>,
     routing: ProviderRoutingPolicy,
     required: RequiredCapabilities,
     skipped: Vec<String>,
@@ -515,7 +515,7 @@ impl Chain {
             primary,
             options,
             remaining: routes.into_iter(),
-            pooled: false,
+            pool_size: None,
             routing: ProviderRoutingPolicy::default(),
             required: RequiredCapabilities::default(),
             skipped: Vec::new(),
@@ -556,10 +556,12 @@ impl Chain {
         if self.skipped.is_empty() {
             return primary;
         }
-        anyhow::anyhow!(
-            "{primary:#}. No eligible fallback route remained ({})",
-            self.skipped.join("; ")
-        )
+        let reason = if self.pool_size.is_some() {
+            "No eligible saved credential for this model and profile"
+        } else {
+            "No eligible fallback route remained"
+        };
+        anyhow::anyhow!("{primary:#}. {reason} ({})", self.skipped.join("; "))
     }
 
     /// Start the resolved primary route, walking this chain when its client cannot be
@@ -601,8 +603,8 @@ impl Chain {
         profile: &Path,
         seen: &mut HashSet<[u8; 32]>,
     ) -> Option<Provider> {
-        if self.pooled {
-            return self.next_member(profile, seen).await;
+        if let Some(size) = self.pool_size {
+            return self.next_member(profile, seen, size).await;
         }
         for route in self.remaining.by_ref() {
             let label = format!("{} ({})", route.model, route.provider);

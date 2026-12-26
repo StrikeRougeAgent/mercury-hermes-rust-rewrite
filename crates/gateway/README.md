@@ -675,6 +675,8 @@ To pool API keys, save each account as a separate endpoint in this profile. Set 
 
 The pool applies only to unpinned primary turns on the selected direct API-key route. Each turn starts at the front of the list, skips cooling accounts before catalog discovery, and checks the saved scope, model, capabilities and profile routing policy. The provider must list that model. When no member qualifies the turn fails. An authentication rejection takes that key out of the pool until replaced. A late rejection cannot disable a new key. Removing an endpoint also prevents its reuse on a later model request in the same turn.
 
+If the pool runs out of eligible keys, the error identifies skipped entries by their position in `endpoints`, starting at 1. Check the saved endpoint for a missing key, replace a rejected key, or wait for a rate limit to clear. The review lists no endpoint names, addresses or key values. If another key qualifies, the turn continues without prompting for sign-in.
+
 A pooled usage row carries an opaque suffix derived from the endpoint ID, so a switch of account stays visible without recording display names or key material. Other routes retain their existing fallback policy. Managed sign-ins keep their grant-based cooldown across token renewal.
 
 ### Model fallbacks
