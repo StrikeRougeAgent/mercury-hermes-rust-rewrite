@@ -154,6 +154,13 @@ fn messaging_review_finds_package_directories_without_config_or_credentials() {
         assert!(bindings.iter().any(|r| r.reason.contains("plugins/feishu-platform")));
         assert!(!bindings.iter().any(|r| r.reason.contains("plugins/lark")));
     }
+    for item in preview.items.iter().filter(|item| item.reason.contains("Labs")) {
+        assert!(
+            report.pending.contains(item),
+            "Labs bindings must keep their preview unchanged without catalog advice for {}",
+            item.origin
+        );
+    }
     assert!(!target.root().join("plugins").exists());
     fs::create_dir_all(root.join("plugins/qqbot-platform")).unwrap();
     assert!(target.import_upstream_profile(root, &preview).is_err());
