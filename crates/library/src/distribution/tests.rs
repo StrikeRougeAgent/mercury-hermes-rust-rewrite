@@ -178,6 +178,11 @@ fn a_saved_distribution_source_cannot_expose_embedded_credentials() {
 #[test]
 fn distribution_urls_keep_git_credentials_out_of_the_source() {
     for source in [
+        "user:fixture@example.invalid:team/repo.git",
+        "deploy@example.invalid:team/repo.git",
+        "git@example.invalid:team?fixture/repo.git",
+        "example.invalid:team#fixture/repo.git",
+        "example.invalid:team\nfixture/repo.git",
         "https://fixture@example.invalid/team.git",
         "HTTPS://user:fixture@example.invalid/team.git",
         "http://:fixture@example.invalid/team",
@@ -199,6 +204,9 @@ fn distribution_urls_keep_git_credentials_out_of_the_source() {
         "git@example.invalid:team/repo.git",
         "github.com/team/repo",
         "./local #1",
+        "./local@work/repo.git",
+        "./local #1.git",
+        "example.invalid:team/repo.git",
     ] {
         validate_source(source).unwrap();
     }

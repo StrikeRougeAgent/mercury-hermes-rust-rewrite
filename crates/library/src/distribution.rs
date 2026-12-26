@@ -276,8 +276,16 @@ fn validate_source(raw: &str) -> Result<()> {
             url.password().is_none() && (url.username().is_empty() || url.scheme() == "ssh"),
             "Remove credentials from the distribution source or distribution.yaml. Use a Git credential helper or SSH agent."
         );
-    } else if !raw.starts_with("git@") && !raw.starts_with("github.com/") {
-        return Ok(());
+    } else {
+        // Git recognizes host:path before the first directory separator. Never
+        // persist ambiguous userinfo from a shorthand remote as a local path.
+        let prefix = raw.split(['/', '\\']).next().unwrap_or_default();
+        if prefix.contains(':') && !Path::new(raw).is_absolute() {
+            ensure!(!prefix.contains('@') || raw.starts_with("git@"),
+                "Use git@host:path or an ssh:// URL without a password for the distribution source.");
+        } else if !raw.starts_with("git@") && !raw.starts_with("github.com/") {
+            return Ok(());
+        }
     }
     ensure!(
         !raw.contains(['?', '#']) && !raw.chars().any(char::is_control),
