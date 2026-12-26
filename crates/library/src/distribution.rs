@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 /// The manifest that marks a directory as a distribution and describes what it ships.
@@ -135,6 +135,7 @@ impl Manifest {
     /// Read a manifest body, refusing the shapes the installer cannot act on.
     pub fn parse(text: &str) -> Result<Self> {
         let mut manifest: Self = serde_yaml::from_str(text).context("distribution.yaml is not a valid manifest")?;
+        validate_source(&manifest.source)?;
         manifest.name = manifest.name.trim().to_owned();
         ensure!(!manifest.name.is_empty(), "distribution.yaml names no distribution");
         for requirement in &mut manifest.env_requires {
@@ -265,10 +266,31 @@ fn durable(root: &Path) -> String {
     }
 }
 
+/// Sources travel in reports, profile listings and exported manifests. Git
+/// credentials must stay in the operator's helper or SSH agent.
+fn validate_source(raw: &str) -> Result<()> {
+    let raw = raw.trim();
+    if raw.contains("://") {
+        let url = url::Url::parse(raw).context("Invalid distribution repository URL")?;
+        ensure!(
+            url.password().is_none() && (url.username().is_empty() || url.scheme() == "ssh"),
+            "Remove credentials from the distribution source or distribution.yaml. Use a Git credential helper or SSH agent."
+        );
+    } else if !raw.starts_with("git@") && !raw.starts_with("github.com/") {
+        return Ok(());
+    }
+    ensure!(
+        !raw.contains(['?', '#']) && !raw.chars().any(char::is_control),
+        "Remove query strings, fragments and control characters from the distribution source or distribution.yaml."
+    );
+    Ok(())
+}
+
 impl Staged {
     fn resolve(raw: &str) -> Result<Self> {
         let raw = raw.trim();
         ensure!(!raw.is_empty(), "A distribution source is required");
+        validate_source(raw)?;
         if is_git_source(raw) {
             return Self::clone(raw);
         }
@@ -281,13 +303,18 @@ impl Staged {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("clone");
         let url = github_url(url);
-        let output = Command::new("git")
-            .args(["clone", "--depth", "1", "--quiet"])
+        let status = Command::new("git")
+            .args(["clone", "--depth", "1", "--quiet", "--"])
             .arg(&url)
             .arg(&root)
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
             .context("git is required to install a distribution from a URL")?;
-        ensure!(output.status.success(), "Could not clone {url}: {}", String::from_utf8_lossy(&output.stderr).trim());
+        // A helper or URL rewrite can put credentials in Git's stderr even
+        // when the original source is safe to persist.
+        ensure!(status.success(), "Could not clone the distribution ({status}). Check the repository and Git authentication.");
         // A checkout's history is not distribution content.
         fs::remove_dir_all(root.join(".git")).context("Could not remove the checkout's .git directory")?;
         Ok(Self { root, provenance: url, _clone: Some(temp) })
