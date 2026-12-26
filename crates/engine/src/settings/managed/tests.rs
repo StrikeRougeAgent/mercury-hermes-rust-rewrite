@@ -131,9 +131,9 @@ fn remote_configuration_wins_over_the_profile_and_a_local_pin_wins_over_it() {
     let settings = ProfileSettings::load(home.path()).unwrap();
     assert!(settings.redact_secrets, "the remote layer wins over the profile");
     let report_text = serde_json::to_string(&report(home.path()).unwrap()).unwrap();
-    assert!(report_text.contains("remote configuration from https://fleet.example/feed.json"), "{report_text}");
+    assert!(report_text.contains("remote configuration from https://fleet.example"), "{report_text}");
     let refused = format!("{:#}", ProfileSettings::update_dotted(home.path(), "redact_secrets", json!(false)).unwrap_err());
-    assert_eq!(refused, "Cannot set 'redact_secrets': it is managed by remote configuration from https://fleet.example/feed.json and cannot be changed.");
+    assert_eq!(refused, "Cannot set 'redact_secrets': it is managed by remote configuration from https://fleet.example and cannot be changed.");
 
     managed_pins(home.path(), json!({ "redact_secrets": false }));
     assert!(!ProfileSettings::load(home.path()).unwrap().redact_secrets, "the local administrator pin outranks the remote layer");
@@ -235,7 +235,7 @@ fn saving_and_reading_the_remote_layer_reports_a_missing_or_damaged_document() {
     };
     save_remote(home.path(), &config).unwrap();
     assert_eq!(load_remote(home.path()).unwrap(), Some(config.clone()));
-    assert_eq!(Managed::load(home.path()).layers()[0].source, "remote configuration from https://fleet.example/feed.json");
+    assert_eq!(Managed::load(home.path()).layers()[0].source, "remote configuration from https://fleet.example");
     assert_eq!(ProfileSettings::load(home.path()).unwrap().approval_mode, "manual", "the installed layer applies");
 
     save_remote(home.path(), &RemoteConfig { enabled: false, ..config.clone() }).unwrap();

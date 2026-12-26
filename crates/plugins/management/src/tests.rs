@@ -94,7 +94,23 @@ fn the_https_fetcher_reads_a_successful_body_and_refuses_an_error_status() {
     let url = serve("200 OK", Box::leak(body.clone().into_boxed_str()));
     assert_eq!(Https.get(&url).unwrap(), body);
     let url = serve("503 Service Unavailable", "{}");
-    assert_eq!(format!("{:#}", Https.get(&url).unwrap_err()), format!("The management feed at {url} answered 503"));
+    assert_eq!(format!("{:#}", Https.get(&url).unwrap_err()), format!("The management feed at {} answered 503", managed::source_label(&url)));
+}
+
+#[test]
+fn a_feed_url_is_private_after_refresh_and_in_diagnostics() {
+    let home = tempfile::tempdir().unwrap();
+    let url = serve("200 OK", Box::leak(feed_document().into_boxed_str()));
+    let source = format!("{url}?key=private-value");
+    let summary = refresh(home.path(), "alpha", &source, &Https).unwrap();
+    assert_eq!(summary.origin, url.trim_end_matches("/feed.json"));
+    let saved = std::fs::read_to_string(home.path().join(managed::REMOTE_DOCUMENT)).unwrap();
+    assert!(!saved.contains("private-value"));
+    assert!(!text(&summary).contains("private-value"));
+    assert_eq!(managed::source_label("https://user:private-value@fleet.example/org/key?q=test#token"), "https://fleet.example");
+    let url = serve("503 Service Unavailable", "{}");
+    let error = Https.get(&format!("{url}?key=private-value")).unwrap_err();
+    assert!(!format!("{error:#}").contains("private-value"));
 }
 
 #[test]

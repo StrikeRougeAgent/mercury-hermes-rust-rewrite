@@ -29,8 +29,7 @@ A layer is used only when its document parses and each pin names a settable prof
 whose value the typed settings accept. A missing document means no pin. A damaged document, an
 unknown setting, an invalid value or a pin on the profile's own bookkeeping
 (`settings_version`, `memory_provider_revision`) is reported by document and key name and then
-ignored, so a broken policy never stops a profile from opening. Reports never carry a pinned
-value.
+ignored, so a broken policy never stops a profile from opening. Warnings omit pin values. The settings report lists each effective value and its source.
 
 ## Managed layers
 
@@ -65,8 +64,8 @@ filesystem-permission model upstream managed scope uses.
 
 Fleet distribution feeds and service-specific remote configuration live in the optional
 `mercury-management-plugin` crate (`crates/plugins/management`), an optional `management` feature
-of the gateway executable. When the feature is absent the gateway works unchanged: nothing
-installs a remote layer, and the registry still enforces any layer already on disk.
+of the gateway executable. Build with `--features management` to use the feed commands.
+The registry enforces installed layers even in builds without the feed commands.
 
 A feed document is JSON with one version, service pins, per-profile overrides and a distribution
 list:
@@ -99,7 +98,9 @@ mercury-gateway management install <source> <name> [--data-dir PATH]
 ```
 
 `<source>` is a local feed document or an https URL; a plaintext URL is accepted only on the
-loopback interface. `disable` marks the installed layer disabled instead of deleting it, and
+loopback interface. The client refuses redirects. For a URL, the installed document and
+reports keep only the origin (scheme, host and port). `disable` marks the installed layer
+disabled instead of deleting it, and
 `enable` applies it again. Neither touches `agent-settings.json`, so disabling the plugin
 preserves the operator's overrides exactly as the registry resolved them before the layer was
 installed. `install` hands a feed-named distribution to the registry's own distribution

@@ -68,6 +68,17 @@ pub struct Managed {
     problems: Vec<String>,
 }
 
+/// Feed URLs may contain private paths, credentials and signed query strings.
+pub fn source_label(source: &str) -> String {
+    if !source.contains("://") {
+        return source.to_owned();
+    }
+    match reqwest::Url::parse(source) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => url.origin().ascii_serialization(),
+        _ => "remote source".to_owned(),
+    }
+}
+
 impl Managed {
     /// Read the local managed document and the remote layer, recording what could not be used.
     /// A missing file is the ordinary case of no pin; a damaged one is a redacted problem that
@@ -82,7 +93,7 @@ impl Managed {
         }
         if let Some(text) = read_text(&root.join(REMOTE_DOCUMENT), REMOTE_DOCUMENT, &mut managed.problems) {
             match serde_json::from_str::<RemoteConfig>(&text) {
-                Ok(config) if config.enabled => managed.push(format!("remote configuration from {}", config.origin), config.pins),
+                Ok(config) if config.enabled => managed.push(format!("remote configuration from {}", source_label(&config.origin)), config.pins),
                 Ok(_) => {}
                 Err(_) => managed.problems.push(format!("{REMOTE_DOCUMENT}: ignored, it is not a remote configuration document")),
             }
@@ -139,6 +150,9 @@ impl Managed {
 
     /// The effective settings: the saved profile with the pins overlaid.
     pub fn resolve(&self, saved: &ProfileSettings) -> Result<ProfileSettings> {
+        if self.layers.is_empty() {
+            return Ok(saved.clone());
+        }
         let mut document = serde_json::to_value(saved)?;
         self.apply(&mut document);
         serde_json::from_value(document).context("The pinned settings do not form a valid profile")

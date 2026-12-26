@@ -86,15 +86,18 @@ pub struct Https;
 
 impl Fetch for Https {
     fn get(&self, url: &str) -> Result<String> {
+        let origin = managed::source_label(url);
         let response = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("Could not start the management feed client")?
             .get(url)
             .send()
-            .with_context(|| format!("Could not read the management feed at {url}"))?;
-        ensure!(response.status().is_success(), "The management feed at {url} answered {}", response.status().as_u16());
-        response.text().context("Could not read the management feed body")
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("Could not read the management feed at {origin}"))?;
+        ensure!(response.status().is_success(), "The management feed at {origin} answered {}", response.status().as_u16());
+        response.text().map_err(reqwest::Error::without_url).context("Could not read the management feed body")
     }
 }
 
@@ -170,7 +173,7 @@ pub fn refresh(root: &Path, profile: &str, raw_source: &str, fetch: &dyn Fetch) 
     let source = feed_source(raw_source)?;
     let feed = read_feed(&source, fetch)?;
     let (service, pins) = pins_for(&feed, profile)?;
-    let config = RemoteConfig { enabled: true, origin: raw_source.to_owned(), pins };
+    let config = RemoteConfig { enabled: true, origin: managed::source_label(raw_source), pins };
     managed::save_remote(root, &config)?;
     Ok(summary(root, profile, &config, service))
 }
@@ -179,6 +182,7 @@ pub fn refresh(root: &Path, profile: &str, raw_source: &str, fetch: &dyn Fetch) 
 /// so disabling the layer puts their stored values back in force.
 pub fn set_enabled(root: &Path, profile: &str, enabled: bool) -> Result<Summary> {
     let mut config = managed::load_remote(root)?.with_context(|| format!("No remote configuration is installed for {profile}"))?;
+    config.origin = managed::source_label(&config.origin);
     config.enabled = enabled;
     managed::save_remote(root, &config)?;
     Ok(summary(root, profile, &config, None))
@@ -206,7 +210,7 @@ pub fn install(store: &Path, raw_source: &str, name: &str, fetch: &dyn Fetch) ->
 fn profile_home(store: Option<&Path>, profile: &str) -> Result<PathBuf> {
     let store = match store {
         Some(path) => path.to_owned(),
-        None => mercury_engine::Session::default_dir()?,
+        None => mercury_library::Library::open_default()?.root().to_owned(),
     };
     if profile == "default" {
         return Ok(store);
@@ -263,7 +267,7 @@ pub fn execute(args: &[String], fetch: &dyn Fetch) -> Result<String> {
     match words.as_slice() {
         ["feed", source] => {
             let listing = distributions(source, fetch)?;
-            let lines: Vec<String> = listing.into_iter().map(|entry| format!("{} {}\t{}", entry.name, if entry.version.is_empty() { "-" } else { &entry.version }, entry.source)).collect();
+            let lines: Vec<String> = listing.into_iter().map(|entry| format!("{} {}\t{}", entry.name, if entry.version.is_empty() { "-" } else { &entry.version }, managed::source_label(&entry.source))).collect();
             Ok(format!("{}\n", lines.join("\n")))
         }
         ["refresh", source] => {
@@ -281,10 +285,10 @@ pub fn execute(args: &[String], fetch: &dyn Fetch) -> Result<String> {
         ["install", source, name] => {
             let store = match store {
                 Some(path) => path,
-                None => mercury_engine::Session::default_dir()?,
+                None => mercury_library::Library::open_default()?.root().to_owned(),
             };
             let report = install(&store, source, name, fetch)?;
-            Ok(format!("Installed {} {} from {}\n", report.name, report.version, report.source))
+            Ok(format!("Installed {} {} from {}\n", report.name, report.version, managed::source_label(&report.source)))
         }
         ["feed" | "refresh" | "install" | "disable" | "enable", ..] => {
             anyhow::bail!("Use `mercury-gateway management --help` for the supported command arguments")
