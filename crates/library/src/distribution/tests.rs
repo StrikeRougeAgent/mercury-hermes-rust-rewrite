@@ -782,6 +782,45 @@ fn authored_second(root: &Path) {
 }
 
 #[test]
+fn an_upgrade_before_scheduler_migration_preserves_only_local_history() {
+    use serde_json::json;
+
+    let temporary = tempfile::tempdir().unwrap();
+    let source = directory(temporary.path(), "source");
+    authored(&source);
+    let library = Library::open(temporary.path().join("library")).unwrap();
+    install(&library, &source);
+    let home = library.profile_path("research-agent").unwrap();
+    let path = home.join("cron/jobs.json");
+    let mut local: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let at = "2026-01-02T09:00:00Z";
+    local["runs"] = json!([{
+        "id":"run-1","job_id":"daily","status":"completed","claimed_at":at,"finished_at":at,
+        "manual":false,"repeat_counted":true,"owner":"local","definition_revision":1,
+        "session_dir":"run-1","output":"saved answer"
+    }]);
+    local["inbox"] = json!([{
+        "id":"item","run_id":"run-1","job_id":"daily","job_name":"Daily","delivered_at":at,
+        "preview":"saved","output":"saved answer","unread":false,"read_at":at
+    }]);
+    fs::write(&path, local.to_string()).unwrap();
+    authored_second(&source);
+    let shipped = source.join("cron/jobs.json");
+    let mut update: serde_json::Value = serde_json::from_slice(&fs::read(&shipped).unwrap()).unwrap();
+    update["inbox"] = json!([{"id":"author-only"}]);
+    fs::write(shipped, update.to_string()).unwrap();
+    library.update_distribution("research-agent", false).unwrap();
+
+    let store = mercury_engine::cron::Store::open(&home).unwrap();
+    assert_eq!(store.jobs().unwrap().len(), 2);
+    assert_eq!(store.runs("daily").unwrap()[0].output, "saved answer");
+    let (items, unread) = store.inbox_items(10).unwrap();
+    assert_eq!((items.len(), unread), (1, 0));
+    assert_eq!(items[0].run_id, "run-1");
+    assert_eq!(items[0].read_at.as_deref(), Some(at));
+}
+
+#[test]
 fn a_job_id_with_stray_whitespace_is_stored_trimmed() {
     let temporary = tempfile::tempdir().unwrap();
     let source = directory(temporary.path(), "source");

@@ -1131,6 +1131,10 @@ fn is_cron_store(rel: &[String]) -> bool {
 struct JobStore {
     #[serde(default)]
     jobs: Vec<Job>,
+    // Until the scheduler migrates this file, runs, Inbox and other records live beside jobs.
+    // Only the local document is written back. Never import the author's history.
+    #[serde(flatten)]
+    records: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// Merge a distribution's cron definitions by job id. Shipped definitions refresh in place and
