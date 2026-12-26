@@ -492,16 +492,16 @@ mod tests {
         let _path = path_lock();
         let dir = TempDir::new();
         let pdf = dir.path().join("input.pdf");
-        std::fs::write(&pdf, fixture_pdf(1)).unwrap();
+        std::fs::write(&pdf, fixture_pdf(10)).unwrap();
         let output = TempDir::new();
         let fake = script(
             dir.path(),
             "fake",
-            "for last; do :; done\nprefix=$last\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-10.png\"\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-2.png\"\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-+2.png\"\nprintf 'x' > \"${prefix}-extra.png\"\nprintf 'x' > \"${prefix%/*}/notes.txt\"",
+            "for last; do :; done\nprefix=$last\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-10.png\"\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-9.png\"\nprintf '\\211PNG\\r\\n\\032\\n' > \"${prefix}-+9.png\"\nprintf 'x' > \"${prefix}-extra.png\"\nprintf 'x' > \"${prefix%/*}/notes.txt\"",
         );
-        let pages = render_with(&fake, &pdf, output.path(), 1, 25, Duration::from_secs(5)).unwrap();
+        let pages = render_with(&fake, &pdf, output.path(), 9, 10, Duration::from_secs(5)).unwrap();
         let page_numbers: Vec<u32> = pages.iter().map(|page| page.page).collect();
-        assert_eq!(page_numbers, [2, 10]);
+        assert_eq!(page_numbers, [9, 10]);
     }
 
     #[test]
