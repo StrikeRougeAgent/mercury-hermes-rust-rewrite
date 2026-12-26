@@ -169,7 +169,7 @@
     "crates/native-speech/src/decoder.rs#cached_hidden_states_match_full_prefix_and_reset": 29,
     "crates/native-speech/src/decoder.rs#decoder_fixture": 26,
     "crates/native-speech/src/lib.rs#transcribe": 29,
-    "crates/plugins/a2a/src/inbound.rs#dispatch": 30,
+    "crates/plugins/a2a/src/inbound.rs#dispatch": 27,
     "crates/plugins/acp/tests/editor.rs#exercise": 26,
     "crates/plugins/discord/src/delivery.rs#provision": 42,
     "crates/plugins/discord/src/delivery/render.rs#prepare_with": 31,
