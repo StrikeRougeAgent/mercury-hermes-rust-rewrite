@@ -127,5 +127,7 @@ fn group_backoff(results: &BTreeMap<String, &Value>) -> Option<Duration> {
     Some(Duration::from_secs(delay))
 }
 
+pub mod intake;
+
 #[cfg(test)]
 mod tests;

@@ -136,7 +136,7 @@ copied into the catalog once. Its source file is retained unchanged.
 
 The branch records where it came from. `branch_origin(id)` returns the parent and the number of turns copied, and `branches(id)` lists a conversation's branches, oldest first. Both survive a restart. A branch pins its own system instructions when its first new turn starts, so it reads the project instructions of its own workspace.
 
-The gateway uses `Library::branch_session_keyed(source_id, title, count, request_key)`. An omitted or zero count copies the whole transcript. A positive count selects the first turns with a prompt, transcript entries, or attachments. Retrying with the same source and request key returns the published branch. Use a new request key if an earlier attempt left an unpublished branch directory. Supply a title if the automatic numeric suffix has reached its limit.
+The gateway uses `Library::branch_session_keyed(source_id, title, count, request_key)`. An omitted or zero count copies the whole transcript. A positive count selects the first turns with a prompt, transcript entries, or attachments. The selection can end before a running turn but cannot include it. Retrying with the same source and request key returns the published branch. Use a new request key if an earlier attempt left an unpublished branch directory. Supply a title if the automatic numeric suffix has reached its limit.
 
 ## Move a conversation
 
@@ -244,6 +244,8 @@ folder row counts toward the 20,000-row limit, including orphaned references.
 
 - **Preserve** covers projects with all folders present, persona, notes,
   eligible skill folders and supported attachments. Skills require review.
+  A skill with more than four nested folder levels or 64 files stays pending
+  as a whole. Move deeper references up before importing again.
 - **Transform** joins compression continuations, keeps available project
   folders and converts supported settings. Routines arrive paused.
 - **Skip** leaves hidden or subagent sessions, archived or unavailable

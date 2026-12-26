@@ -215,7 +215,7 @@ Run from the checkout. Each advisor receives the question, then the aggregator r
 echo "Compare these alternatives" | cargo run --locked -p mercury-moa-plugin --example mixture -- /path/to/profile review
 ```
 
-The runner accepts one to eight distinct advisor slots, a question up to 32 KiB and answers up to 16 KiB each. It offers no tools. It prints ordered advisor outcomes, aggregation status and the final answer as JSON. No usable advice skips aggregation. A missing final answer returns a nonzero exit code. Outcomes count logical slots.
+The runner accepts one to eight distinct advisor slots, a question up to 32 KiB and answers up to 16 KiB each. Each advisor and the aggregator must return a JSON object with only a nonblank `answer` string. An invalid reply fails that slot but retains any reported usage. It offers no tools. It prints ordered advisor outcomes, aggregation status and the final answer as JSON. No usable advice skips aggregation. A missing final answer returns a nonzero exit code. Outcomes count logical slots.
 
 `advisor_spend` lists every advisor in the same order with its endpoint, model and the tokens its provider reported. `aggregator_spend` holds the single aggregation request and is `null` when aggregation was skipped. `tokens` is `null` when a reply carried no usage or the request was cancelled before one arrived. That is different from a reported zero, and the provider may still charge for it. A rejected answer keeps its reported tokens. `cost_micros` is in millionths of a US dollar and appears only for an endpoint and model with an entry in the profile's [`prompt_cache_prices`](../crates/gateway/README.md#prompt-cache-maintenance). Requests the engine retried before a reply arrived are not listed.
 

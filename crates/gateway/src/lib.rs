@@ -1475,6 +1475,13 @@ impl RpcError {
     fn unsupported(message: impl Into<String>) -> Self {
         Self::new(4001, "unsupported_control", message)
     }
+    fn branch(error: anyhow::Error) -> Self {
+        if error.is::<mercury_library::BranchBusy>() {
+            Self::new(4001, "session_busy", error.to_string())
+        } else {
+            Self::internal(error)
+        }
+    }
     fn internal(error: impl std::fmt::Display) -> Self {
         Self::new(-32603, "internal_error", error.to_string())
     }
@@ -1997,7 +2004,7 @@ impl Shared {
             .and_then(|options| options.imported.as_ref())
             .and_then(|profile| profile.error.as_deref()) == Some(provider_catalog::PROVIDER_CHANGED);
         let mut info = json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
-            "model":config.model,"provider":provider,"provider_kind":config.kind,"profile_id":self.profile_id,"profile_name":self.profile_name,
+            "model":config.model,"provider":provider,"provider_kind":config.kind,"direct_codex":mercury_engine::models::direct_codex(config),"profile_id":self.profile_id,"profile_name":self.profile_name,
             "title":summary.title,"source":settings.source,"stored_session_id":summary.id,"hidden":summary.hidden,"archived":summary.archived,
             "project_id":summary.project_id,"generation_options":settings.generation_options,"cwd":settings.cwd.as_ref().map(|p|p.to_string_lossy().to_string()).unwrap_or_default(),
             "running":view.running,"pending":view.authority.pending(&self.profile_id, &summary.id, self.authority_epoch),"execution_generation":view.generation,"revision":view.revision,
@@ -3243,7 +3250,7 @@ impl Shared {
                 count.map(|count| count as usize),
                 key.as_deref(),
             )
-            .map_err(RpcError::internal)?;
+            .map_err(RpcError::branch)?;
         if !summary.directory.join("gateway.json").exists() {
             // The child inherits the parent's route and workspace; its
             // creation identity and memory binding stay its own.
