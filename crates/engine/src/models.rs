@@ -580,13 +580,19 @@ pub fn cached_catalog(config: &Config) -> Option<Vec<Model>> {
     cliproxyapi::cached_catalog(config)
 }
 
-/// True when the final route is a direct Codex OAuth route and the model
-/// supports opt-in Persistent reasoning (Astra and its `-900k` variant).
-pub fn supports_persistent_reasoning(config: &Config, model: &Model) -> bool {
+/// A remote composer needs this routing fact without the endpoint or credentials.
+pub fn direct_codex(config: &Config) -> bool {
     config.kind == ProviderKind::Auto
         && accounts::for_base_url(&config.base_url)
             .is_some_and(|provider| provider.id == "openai-codex")
-        && model.supports_reasoning != Some(false)
+}
+
+pub fn supports_persistent_reasoning(config: &Config, model: &Model) -> bool {
+    direct_codex(config) && persistent_model(model)
+}
+
+pub fn persistent_model(model: &Model) -> bool {
+    model.supports_reasoning != Some(false)
         && crate::provider::is_persistent_model(&model.id)
         && (model.reasoning_efforts.is_empty()
             || model.reasoning_efforts.iter().any(|level| level == "persistent"))

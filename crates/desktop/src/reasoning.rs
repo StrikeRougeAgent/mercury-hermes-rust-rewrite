@@ -48,6 +48,18 @@ fn allows_off(app:&Mercury)->bool{
     }
     !app.composer_config().model.rsplit('/').next().unwrap_or_default().starts_with("gpt-6.1-sol")
 }
+pub(super) fn persistent(app: &Mercury, model: &mercury_engine::models::Model) -> bool {
+    if app.chat.is_remote() {
+        return app.channel_model().is_none() && app.chat.remote_direct_codex
+            && mercury_engine::models::persistent_model(model);
+    }
+    mercury_engine::models::supports_persistent_reasoning(&app.composer_config(), model)
+}
+
+pub(super) fn remote_level(app: &Mercury, level: &str) -> bool {
+    supports(app) && ((level == "none" && allows_off(app)) || levels(app).iter().any(|(id, _)| *id == level))
+}
+
 fn levels(app:&Mercury)->Vec<(&'static str, &'static str)> {
     let model = app.composer_model();
     let advertised = model.as_deref().map(|model| model.reasoning_efforts.as_slice()).unwrap_or_default();
@@ -56,7 +68,7 @@ fn levels(app:&Mercury)->Vec<(&'static str, &'static str)> {
         levels.push(("default", tr("Default")));
     }
     levels.extend(LEVELS.into_iter().filter(|(wire, _)| advertised.is_empty() || advertised.iter().any(|level| level == wire)));
-    if model.as_deref().is_some_and(|model| mercury_engine::models::supports_persistent_reasoning(&app.composer_config(), model)) {
+    if model.as_deref().is_some_and(|model| persistent(app, model)) {
         levels.push(("persistent", tr("Persistent")));
     }
     levels
@@ -73,6 +85,11 @@ impl Operation<Option<Rectangle>> for FindTrigger{
     fn container(&mut self,id:Option<&Id>,bounds:Rectangle){if id==Some(&Id::new(TRIGGER)){self.0=Some(bounds);}}
     fn finish(&self)->Outcome<Option<Rectangle>>{Outcome::Some(self.0)}
 }
+pub(super) fn apply_remote(app: &mut Mercury, changes: serde_json::Value) -> Task<Message> {
+    let changes = changes.as_object().cloned().unwrap_or_default();
+    if app.running { app.hold_remote_settings(changes) } else { app.sync_selected_settings(Some(changes)) }
+}
+
 pub(super) fn update(app:&mut Mercury,action:Action)->Task<Message>{
     match action{
         Action::Open if app.screen==Screen::Chat && supports(app)=>{
@@ -111,8 +128,7 @@ pub(super) fn update(app:&mut Mercury,action:Action)->Task<Message>{
                 return Task::none();
             };
             if app.chat.is_remote() {
-                let changes = changes.as_object().cloned().unwrap_or_default();
-                return if app.running { app.hold_remote_settings(changes) } else { app.sync_selected_settings(Some(changes)) };
+                return apply_remote(app, changes);
             }
             let old = std::mem::replace(&mut app.models.options, desired);
             if let Err(error)=app.models.save_options(&app.config){

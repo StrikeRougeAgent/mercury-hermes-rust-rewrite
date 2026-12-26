@@ -654,8 +654,19 @@ fn slash_reasoning(app: &mut Mercury, arg: &str) -> Task<Message> {
     let level = arg.to_lowercase();
     if level.is_empty() { app.note(crate::tr_format!("Reasoning effort: {}", "推理强度：{}", "推理強度：{}", reasoning::effective(app))); return Task::none(); }
     if !["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"].contains(&level.as_str()) { app.error(tr("Use /reasoning minimal|low|medium|high|xhigh|max|none.")); return Task::none(); }
-    if level == "persistent" && !app.composer_model().as_deref().is_some_and(|model| mercury_engine::models::supports_persistent_reasoning(&app.composer_config(), model)) {
+    if level == "persistent" && !app.composer_model().as_deref().is_some_and(|model| reasoning::persistent(app, model)) {
         app.error(tr("Persistent reasoning is only available on a direct Codex Astra route.")); return Task::none();
+    }
+    if app.chat.is_remote() {
+        if !reasoning::remote_level(app, &level) {
+            app.error(tr("This model does not support that reasoning effort."));
+            return Task::none();
+        }
+        let object = app.composer_model().is_some_and(|model| model.supports("reasoning"));
+        return reasoning::apply_remote(app, serde_json::json!({
+            "reasoning_effort": level,
+            "reasoning_object": object,
+        }));
     }
     app.models.options.reasoning_effort = Some(level.clone());
     match app.models.save_options(&app.config) { Ok(()) => app.note(crate::tr_format!("Reasoning effort set to {level}.", "已将推理强度设为 {level}。", "已將推理強度設為 {level}。")), Err(e) => app.error(e) }
