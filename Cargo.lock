@@ -6020,10 +6020,12 @@ dependencies = [
  "anyhow",
  "axum",
  "futures-util",
+ "mercury-engine",
  "mercury-gateway-core",
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
 ]

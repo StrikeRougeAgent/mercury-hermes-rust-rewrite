@@ -44,7 +44,11 @@ Run `cargo test --locked -p mercury-signal-plugin --lib` for offline fixtures. T
 
 ## Device readiness
 
-[`readiness::Link`](../plugins/signal/src/readiness.rs) checks one configured device and holds its only receive stream. It is available with the same `signal-delivery` feature. Nothing in the gateway opens a link yet, so ordinary chat needs no daemon and a build without the feature has no Signal code. The caller supplies the loopback address, the account's service ID and a sink for the raw stream.
+[`readiness::Link`](../plugins/signal/src/readiness.rs) checks one configured device and holds its only receive stream. It is available with the same `signal-delivery` feature. Nothing in the gateway opens a link yet, so ordinary chat needs no daemon and a build without the feature has no Signal code. For raw bytes use `Link::open` with the loopback address, account service ID and a sink.
+
+For native intake, call [`Link::intake`](../plugins/signal/src/readiness/receive.rs) with the same device, verified linked identity and existing gateway ingress. Keep that link for status and repair. Run its consumer with current outbound timestamps and a callback that stages attachments using gateway media grants. On admission failure, drop the link and reopen against the same profile. The consumer checkpoints the position before the first event, then commits each input with its cursor. Reconnect uses [signal-cli replay](https://github.com/AsamK/signal-cli/blob/v0.14.10/src/main/java/org/asamk/signal/http/SseEventBuffer.java). A cursor cannot prove delivery outside the daemon buffer.
+
+[Loopback tests](../plugins/signal/src/readiness/tests/intake.rs) exercise direct, Note to Self and group input, including a failed first admission and profile restart. Profile activation, live media retrieval and controlled-device qualification remain open.
 
 | State | What it means | What the operator does |
 | --- | --- | --- |

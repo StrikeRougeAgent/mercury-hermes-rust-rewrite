@@ -22,6 +22,9 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod receive;
+pub use receive::Incoming;
+
 const MAX_REPLY: usize = 256 * 1024;
 /// The first release with both event replay and caller-chosen send timestamps.
 const MIN_PATCH: u64 = 10;
@@ -157,6 +160,15 @@ impl Link {
     }
 
     fn with_timing(device: Device, sink: mpsc::Sender<Received>, timing: Timing) -> Result<Self> {
+        Self::start(device, sink, timing, watch::channel(None).1)
+    }
+
+    fn start(
+        device: Device,
+        sink: mpsc::Sender<Received>,
+        timing: Timing,
+        committed: watch::Receiver<Option<String>>,
+    ) -> Result<Self> {
         let client = Client::builder()
             .no_proxy()
             .redirect(redirect::Policy::none())
@@ -167,6 +179,7 @@ impl Link {
         let worker = Worker {
             daemon: Daemon {
                 device,
+                committed,
                 client,
                 timing,
             },
@@ -313,6 +326,7 @@ impl Worker {
 
 struct Daemon {
     device: Device,
+    committed: watch::Receiver<Option<String>>,
     client: Client,
     timing: Timing,
 }
@@ -386,10 +400,13 @@ impl Daemon {
         let mut url = self.device.url("/api/v1/events");
         url.query_pairs_mut()
             .append_pair("account", &self.device.aci.to_string());
-        let request = self
+        let mut request = self
             .client
             .get(url)
             .header(header::ACCEPT, "text/event-stream");
+        if let Some(id) = self.committed.borrow().as_deref() {
+            request = request.header("Last-Event-ID", id);
+        }
         let Ok(Ok(response)) = timeout(self.timing.request, request.send()).await else {
             return Err(Readiness::DaemonUnavailable);
         };
