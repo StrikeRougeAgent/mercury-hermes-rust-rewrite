@@ -173,6 +173,49 @@ async fn subsecond_and_long_clips_produce_a_single_bounded_jpeg() {
     );
 }
 
+#[tokio::test]
+async fn cancelled_and_failed_decodes_release_their_temp_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let leftovers = || std::fs::read_dir(dir.path()).unwrap().count();
+    let input = b"0000ftypfixture";
+    let cancel = CancellationToken::new();
+    let missing = OsStr::new("mercury-no-such-decoder");
+    let error = decode_in(
+        input,
+        &cancel,
+        missing,
+        Duration::from_secs(5),
+        dir.path().to_path_buf(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(error.to_string().contains("FFmpeg"), "{error}");
+    assert_eq!(leftovers(), 0);
+    #[cfg(windows)]
+    let quitter = OsStr::new("cmd");
+    #[cfg(not(windows))]
+    let quitter = OsStr::new("false");
+    for timeout in [Duration::from_secs(10), Duration::ZERO] {
+        assert!(
+            decode_in(input, &cancel, quitter, timeout, dir.path().to_path_buf())
+                .await
+                .is_err()
+        );
+        assert_eq!(leftovers(), 0);
+    }
+    let pending = decode_in(
+        input,
+        &cancel,
+        quitter,
+        Duration::from_secs(10),
+        dir.path().to_path_buf(),
+    );
+    let (result, ()) = tokio::join!(biased; pending, async { cancel.cancel() });
+    assert!(result.err().unwrap().to_string().contains("cancelled"));
+    assert_eq!(leftovers(), 0);
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn interrupted_decodes_do_not_return_partial_frames() {

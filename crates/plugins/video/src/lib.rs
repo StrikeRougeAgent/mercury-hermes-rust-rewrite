@@ -1,7 +1,7 @@
 //! Local-only MP4 sampling. The caller owns route eligibility and draft admission.
 use anyhow::{Context, Result, ensure};
 use image::{RgbImage, codecs::jpeg::JpegEncoder, imageops};
-use std::{ffi::OsStr, io::Write, process::Stdio, sync::Arc, time::Duration};
+use std::{ffi::OsStr, io::Write, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
 use tokio_util::sync::CancellationToken;
 
@@ -27,13 +27,23 @@ async fn decode(
     decoder: &OsStr,
     timeout: Duration,
 ) -> Result<Storyboard> {
+    decode_in(input, cancel, decoder, timeout, std::env::temp_dir()).await
+}
+
+async fn decode_in(
+    input: &[u8],
+    cancel: &CancellationToken,
+    decoder: &OsStr,
+    timeout: Duration,
+    temp_dir: PathBuf,
+) -> Result<Storyboard> {
     ensure!(!cancel.is_cancelled(), "Video sampling cancelled");
     ensure!(
         input.len() <= 4 * 1024 * 1024 && input.get(4..8) == Some(b"ftyp"),
         "Choose an MP4 file up to 4 MiB"
     );
     // A seekable private copy also works for MP4 files with the index at the end.
-    let mut file = tempfile::NamedTempFile::new()?;
+    let mut file = tempfile::NamedTempFile::new_in(temp_dir)?;
     file.write_all(input)?;
     let path = file.into_temp_path();
     let mut cmd = Command::new(decoder);
