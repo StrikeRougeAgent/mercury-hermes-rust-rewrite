@@ -14,10 +14,10 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE, LocalFree},
     Security::{
-        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce,
+        ACL, ACL_REVISION, ACL_SIZE_INFORMATION, AclSizeInformation, AddAccessAllowedAce,
         Authorization::{GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo},
-        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
-        GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor,
+        DACL_SECURITY_INFORMATION, EqualSid, GetAclInformation, GetSecurityDescriptorControl,
+        GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, IsValidAcl,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED,
         SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
         SetSecurityDescriptorControl, SetSecurityDescriptorDacl, SetSecurityDescriptorOwner,
@@ -30,7 +30,7 @@ use windows_sys::Win32::{
         WRITE_DAC,
     },
     System::{
-        SystemServices::{ACCESS_ALLOWED_ACE_TYPE, SECURITY_DESCRIPTOR_REVISION},
+        SystemServices::SECURITY_DESCRIPTOR_REVISION,
         Threading::{GetCurrentProcess, OpenProcessToken},
     },
 };
@@ -183,7 +183,7 @@ fn private(file: &File, user: &User) -> io::Result<bool> {
             &mut sd,
         ))?;
         let result = match ptr::NonNull::new(owner) {
-            Some(owner) if EqualSid(user.sid(), owner.as_ptr()) != 0 => single_owner(sd, acl, user.sid()),
+            Some(owner) if EqualSid(user.sid(), owner.as_ptr()) != 0 => single_owner(sd, acl, user),
             _ => Err(ErrorKind::PermissionDenied.into()),
         };
         LocalFree(sd);
@@ -191,27 +191,59 @@ fn private(file: &File, user: &User) -> io::Result<bool> {
     }
 }
 
-// SAFETY: sd, acl (possibly null), and the account SID belong to the live
-// descriptor and token held by private(). GetAce returns a borrowed entry.
-unsafe fn single_owner(sd: *mut std::ffi::c_void, acl: *mut ACL, sid: PSID) -> io::Result<bool> {
+// SAFETY: sd and its possibly null DACL remain live until private releases sd.
+unsafe fn single_owner(sd: *mut std::ffi::c_void, acl: *const ACL, user: &User) -> io::Result<bool> {
     let (mut control, mut revision) = (0, 0);
-    let mut entry = ptr::null_mut();
     unsafe {
         check(GetSecurityDescriptorControl(
             sd,
             &mut control,
             &mut revision,
         ))?;
-        if control & SE_DACL_PROTECTED == 0 || acl.is_null() || (*acl).AceCount != 1 {
+        if control & SE_DACL_PROTECTED == 0 {
             return Ok(false);
         }
-        check(GetAce(acl, 0, &mut entry))?;
-        let ace = ptr::NonNull::new(entry.cast::<ACCESS_ALLOWED_ACE>())
-            .ok_or(ErrorKind::InvalidData)?.as_ptr();
-        Ok(u32::from((*ace).Header.AceType) == ACCESS_ALLOWED_ACE_TYPE
-            && (*ace).Header.AceFlags == 0
-            && (*ace).Mask == FILE_ALL_ACCESS
-            && EqualSid(ptr::addr_of_mut!((*ace).SidStart).cast(), sid) != 0)
+        matches_owner_acl(acl, user)
+    }
+}
+
+// SAFETY: acl points to a valid, live ACL.
+unsafe fn acl_size(acl: *const ACL) -> io::Result<ACL_SIZE_INFORMATION> {
+    let mut size = ACL_SIZE_INFORMATION::default();
+    unsafe {
+        check(GetAclInformation(
+            acl,
+            ptr::from_mut(&mut size).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        ))?;
+    }
+    Ok(size)
+}
+
+// SAFETY: acl is null or borrowed from a live descriptor or ACL buffer.
+unsafe fn matches_owner_acl(acl: *const ACL, user: &User) -> io::Result<bool> {
+    if acl.is_null() || unsafe { IsValidAcl(acl) } == 0 {
+        return Ok(false);
+    }
+    let size = unsafe { acl_size(acl) }?;
+    if size.AceCount != 1 {
+        return Ok(false);
+    }
+    let expected = user.acl()?;
+    let len = size.AclBytesInUse as usize;
+    let header = size_of::<ACL>();
+    if len <= header || len > size_of_val(&*expected)
+        || size.AclBytesInUse != unsafe { acl_size(expected.as_ptr().cast()) }?.AclBytesInUse
+    {
+        return Ok(false);
+    }
+    // Both ACLs contain exactly one entry of the same validated length. Compare
+    // its type, flags, mask and SID together, ignoring header and unused capacity.
+    unsafe {
+        let actual = std::slice::from_raw_parts(acl.cast::<u8>(), len);
+        let owner = std::slice::from_raw_parts(expected.as_ptr().cast::<u8>(), len);
+        Ok(actual[header..] == owner[header..])
     }
 }
 
@@ -254,6 +286,31 @@ mod tests {
     }
 
     #[test]
+    fn only_one_plain_full_access_entry_for_the_owner_matches() -> io::Result<()> {
+        use windows_sys::Win32::Security::{AddAccessAllowedAceEx, OBJECT_INHERIT_ACE};
+        let user = User::current()?;
+        let mut buf = [0u32; 64]; // Room for two entries even with maximum-length SIDs.
+        let capacity = size_of_val(&buf) as u32;
+        let acl = buf.as_mut_ptr().cast();
+        // SAFETY: the aligned ACL buffer and the token outlive all calls.
+        unsafe {
+            assert!(!matches_owner_acl(ptr::null(), &user)?);
+            check(InitializeAcl(acl, capacity, ACL_REVISION))?;
+            check(AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, user.sid()))?;
+            assert!(matches_owner_acl(acl, &user)?);
+            check(AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, user.sid()))?;
+            assert!(!matches_owner_acl(acl, &user)?);
+            for (flags, mask) in [(0, GENERIC_READ), (OBJECT_INHERIT_ACE, FILE_ALL_ACCESS)] {
+                check(InitializeAcl(acl, capacity, ACL_REVISION))?;
+                assert!(!matches_owner_acl(acl, &user)?);
+                check(AddAccessAllowedAceEx(acl, ACL_REVISION, flags, mask, user.sid()))?;
+                assert!(!matches_owner_acl(acl, &user)?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn replacement_stays_private_and_linked_files_are_refused() -> io::Result<()> {
         let user = User::current()?;
         let dir = tempfile::tempdir()?;
@@ -272,7 +329,7 @@ mod tests {
 
     #[test]
     fn an_unrelated_sid_cannot_claim_the_history_file() -> io::Result<()> {
-        use windows_sys::Win32::Security::{CreateWellKnownSid, WinWorldSid};
+        use windows_sys::Win32::Security::{CreateWellKnownSid, WinLocalSid, WinWorldSid};
         let mut user = User::current()?;
         let file = tempfile::Builder::new().make(create)?;
         let mut bytes = SECURITY_MAX_SID_SIZE;
@@ -281,8 +338,21 @@ mod tests {
         unsafe {
             check(CreateWellKnownSid(WinWorldSid, ptr::null_mut(), sid.as_mut_ptr().cast(), &mut bytes))?;
         }
+        let owner_acl = user.acl()?;
         user.token.User.Sid = sid.as_mut_ptr().cast();
+        // SAFETY: both the original ACL and the replacement SID remain live.
+        assert!(!unsafe { matches_owner_acl(owner_acl.as_ptr().cast(), &user) }?);
         assert_eq!(private(file.as_file(), &user).unwrap_err().kind(), ErrorKind::PermissionDenied);
+
+        // An equally long SID must fail on the entry's contents alone.
+        let world_acl = user.acl()?;
+        let world_len = bytes;
+        bytes = SECURITY_MAX_SID_SIZE;
+        unsafe {
+            check(CreateWellKnownSid(WinLocalSid, ptr::null_mut(), user.sid(), &mut bytes))?;
+            assert_eq!(bytes, world_len);
+            assert!(!matches_owner_acl(world_acl.as_ptr().cast(), &user)?);
+        }
         Ok(())
     }
 
