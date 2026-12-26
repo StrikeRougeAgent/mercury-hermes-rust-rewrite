@@ -677,6 +677,11 @@ mod tests {
         assert!(catalog_for_review(root).is_err());
         assert_eq!(status(root), Status::default());
         assert_eq!(catalog(root), fresh);
+        // An I/O error must not look like a profile without a status file.
+        fs::remove_file(status_path(root)).unwrap();
+        fs::create_dir(status_path(root)).unwrap();
+        assert!(catalog_for_review(root).is_err());
+        assert!(status_path(root).is_dir());
     }
 
     #[test]
