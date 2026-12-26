@@ -244,6 +244,8 @@ folder row counts toward the 20,000-row limit, including orphaned references.
 
 - **Preserve** covers projects with all folders present, persona, notes,
   eligible skill folders and supported attachments. Skills require review.
+  A skill with more than four nested folder levels or 64 files stays pending
+  as a whole. Move deeper references up before importing again.
 - **Transform** joins compression continuations, keeps available project
   folders and converts supported settings. Routines arrive paused.
 - **Skip** leaves hidden or subagent sessions, archived or unavailable
