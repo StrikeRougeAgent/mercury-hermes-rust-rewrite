@@ -17,6 +17,7 @@ mod chat_scroll;
 mod sync;
 mod hud_native;
 mod files;
+mod focus_order;
 mod project_folder;
 mod imports;
 #[cfg(target_os = "macos")]
@@ -85,6 +86,8 @@ mod ssh_tunnel;
 mod interaction_tests;
 #[cfg(test)]
 mod hud_navigation_tests;
+#[cfg(test)]
+mod focus_order_tests;
 #[cfg(test)]
 mod ui_performance;
 #[cfg(test)]
@@ -1241,6 +1244,32 @@ impl Mercury {
         }
         Task::none()
     }
+    /// Tab and Shift+Tab move between the text fields of a settings page.
+    fn settings_tab(&self, event: &keyboard::Event, status: iced::event::Status, window: iced::window::Id) -> Option<Task<Message>> {
+        let keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Tab), modifiers, .. } = event else { return None };
+        let plain = modifiers.is_empty() || *modifiers == keyboard::Modifiers::SHIFT;
+        if self.webview.window != Some(window) || status == iced::event::Status::Captured || !plain || !self.settings_uncovered() { return None; }
+        // A shortcut someone bound to Tab keeps it.
+        if self.shortcuts.bindings().action_for_event(event, false).is_some() { return None; }
+        Some(focus_order::step(!modifiers.shift()))
+    }
+    /// A settings page with nothing layered over it.
+    fn settings_uncovered(&self) -> bool {
+        let covered = [
+            self.commands.is_open(),
+            self.models.picker,
+            self.onboarding.open,
+            self.tray.open,
+            self.usage_stats.dialog,
+            self.tls_prompt.is_some(),
+            // The pane sends every key to the bot's own desktop.
+            self.bot_screen.live_open(),
+            // Keep the settings form inactive while a floating input surface is up.
+            self.quick_entry.window.is_some(),
+            self.hud.on,
+        ];
+        matches!(self.screen, Screen::Provider | Screen::Import) && !covered.contains(&true)
+    }
     /// ⌘W/Ctrl+W typed in `window`: the HUD leaves HUD mode, a repeat or a chord
     /// landing as focus arrives is swallowed, Quick Entry dismisses itself,
     /// and only the main window can close a chat tab.
@@ -1277,7 +1306,7 @@ impl Mercury {
             if status == iced::event::Status::Ignored { return self.voice_update(voice::Action::CancelRecord); }
             return Task::none();
         }
-        if let Some(task)=reasoning::keyboard(self,&event){return task;}
+        if let Some(task)=reasoning::keyboard(self,&event).or_else(||self.settings_tab(&event,status,window)){return task;}
         if self.models.picker && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.close_model_picker(); }
         let action = self.shortcuts.bindings().action_for_event(&event, status == iced::event::Status::Captured);
         if self.commands.is_open() {
