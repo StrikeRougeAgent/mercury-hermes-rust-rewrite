@@ -109,6 +109,8 @@ mercury gateway service ready --data-dir "$home"
 mercury gateway chat --data-dir "$home" --session "$session" --resume
 ```
 
+The restart journal stays on this installation. Named-profile backups omit it, and restoring an older archive discards its restart receipts.
+
 `restart` acknowledges the operation before the owner drains and exits nonzero to request relaunch. For long drains, retry the 30-second readiness check. The first local resume of that chat reports `payload.restart` with the same `operation_id` and a `completed` or `failed` state. A different manager, an unhealthy replacement or a replacement that died during startup cannot report success. If no owner returns, collect the failure after three minutes with `mercury gateway restart-result --data-dir "$home" --session "$session"`. This consumes the same result as resume. The profile's `gateway-restarts.sqlite3` stores at most 64 uncollected operations; subsequent requests prune entries 30 days past deadline. Output failures roll back collection. Consumers recovering from a crash between output and acknowledgement can deduplicate by operation ID.
 
 ### Chat and administration from a terminal
