@@ -383,6 +383,10 @@ The preview checks platform sections in `config.yaml` and legacy
 `.env` variable names. The same package names work in lists and under
 `plugins/`, including `platforms/lark`, `weixin-platform` and `qqbot`.
 Feishu and Lark share one review row that lists each detected location.
+If the destination's catalog withdrawal record is unreadable or its installation
+index lists that package twice, the report asks for repair before review.
+A new profile without an update record uses the bundled catalog. The import
+leaves the index, update record and connection state untouched.
 The preview records explicit enablement, recognized chat
 policies and the sizes of user lists. It identifies private fields such
 as `home_channel` and `account_id` by name. Confirm their values in the
