@@ -528,6 +528,7 @@ async fn passive_settings_and_late_save_actions_cannot_change_the_active_owner()
     app.profile_settings.recall.saving = Some(generation);
     // An owner save can settle while a different agent's settings are visible.
     crate::profiles::show_other_agent_settings(app, mercury_library::Library::open(other.path().to_owned()).unwrap());
+    assert!(crate::profiles::owner_active(app), "the save must settle while another agent is open");
     let _ = app.update(recall_message(Action::Saved(root, generation, false)));
     assert!(!app.profile_settings.recall.saving());
     assert!(app.banner.as_ref().unwrap().text.contains("Could not change prompt suggestions"));

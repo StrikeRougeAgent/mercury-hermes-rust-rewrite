@@ -833,7 +833,6 @@ pub(crate) fn show_other_agent_settings(app: &mut Mercury, library: mercury_libr
     app.profiles.open_agent("other".into(), library);
     app.profiles.selected = Some("other".into());
     app.profiles.settings = Some(Section::Model);
-    assert!(owner_active(app));
 }
 
 #[cfg(test)]
