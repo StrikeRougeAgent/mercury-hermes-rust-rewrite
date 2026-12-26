@@ -30,6 +30,11 @@ impl NativeRestoreRequest {
         self.plan.summary()
     }
 
+    /// Names of the manual recovery copies in the inspected bytes.
+    pub fn memory_recovery_files(&self) -> Vec<&str> {
+        self.plan.memory_recovery_files()
+    }
+
     pub fn operation_id(&self) -> &str {
         &self.operation
     }

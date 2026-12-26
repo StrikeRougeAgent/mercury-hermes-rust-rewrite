@@ -8,6 +8,8 @@ use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
 use uuid::Uuid;
 
+pub mod readiness;
+
 /// The caller supplies the response from the same verified daemon account as the attempt.
 /// Recipients must be canonical `aci:<uuid>` identities and room.chat the exact group ID.
 pub fn group_send_result(

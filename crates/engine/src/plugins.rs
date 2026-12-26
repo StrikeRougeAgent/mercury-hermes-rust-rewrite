@@ -98,7 +98,7 @@ fn open_install_lock(root: &Path) -> Result<fs::File> {
         .open(dir(root).join(".install.lock"))?)
 }
 
-struct InstallationLock(fs::File);
+pub(super) struct InstallationLock(fs::File);
 
 /// A held profile install or deletion fence. Like `InstallationLock` it unlocks before closing:
 /// a program being started at that moment shares the open file until it runs, so closing alone
@@ -197,7 +197,7 @@ fn wait_for_installation(root: &Path) -> Result<InstallationLock> {
     }
 }
 
-fn lock_plugin_startup(root: &Path) -> Result<InstallationLock> {
+pub(super) fn lock_plugin_startup(root: &Path) -> Result<InstallationLock> {
     let lock = open_install_lock(root)?;
     crate::file_lock::shared(&lock).context("The plugin is being installed or changed")?;
     Ok(InstallationLock(lock))

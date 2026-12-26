@@ -42,7 +42,9 @@ runs=$(gh api "repos/$repo/actions/runs?head_sha=$sha&per_page=100" --paginate \
 [[ -n "$runs" ]] || { echo "No CI workflows yet for $sha."; exit 0; }
 jobs=$(while IFS=$'\t' read -r name id _; do
   WF=$name gh api "repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100" --paginate \
-    --jq '.jobs[] | [env.WF, .name, .status, (.conclusion // ""), .html_url, .id] | @tsv'
+    --jq '.jobs[] | [env.WF, .name, .status, (.conclusion // ""), .html_url, .id,
+      (.runner_id // "-"), (if .steps == null then "-" else (.steps | length) end),
+      ([.steps[]? | select(.conclusion == "failure" or .conclusion == "timed_out") | .name][0] // "-")] | @tsv'
 done <<<"$runs")
 
 failed=$(awk -F'\t' '$3 == "completed" && ($4 == "failure" || $4 == "timed_out" || $4 == "startup_failure" || $4 == "action_required")' <<<"$jobs")
@@ -62,8 +64,11 @@ if (( n_failed == 0 && cancelled == 0 )) && [[ -z "$failed_runs" && -z "$cancell
   echo "Nothing has failed and there is no comment to update."; exit 0
 fi
 
-# Text from a log goes inside a fence; a fence in the log must not close it.
-fence() { sed 's/```/` ` `/g'; }
+if (( n_failed > 0 || cancelled > 0 )); then
+  build_dir=$(mktemp -d)
+  trap 'rm -rf -- "$build_dir"' EXIT
+  rustc --edition=2021 "$here/ci-review-jobs.rs" -o "$build_dir/ci-review-jobs"
+fi
 
 {
   echo "$marker"
@@ -80,16 +85,8 @@ fence() { sed 's/```/` ` `/g'; }
   fi
   echo
   echo "Commit \`${sha:0:7}\` · $passed passed · $n_failed failed · $n_running running · $skipped skipped$( ((cancelled)) && echo " · $cancelled cancelled")"
-  if (( n_failed > 0 )); then
-    echo
-    while IFS=$'\t' read -r wf name _ conclusion url id; do
-      echo "<details open><summary><b>$wf / $name</b> ($conclusion) · <a href=\"$url\">log</a></summary>"
-      echo
-      echo '```text'
-      "$here/ci-failures.sh" "$repo" "$id" 25 | fence
-      echo '```'
-      echo "</details>"
-    done <<<"$failed"
+  if (( n_failed > 0 || cancelled > 0 )); then
+    "$build_dir/ci-review-jobs" "$here/ci-failures.sh" "$repo" <<<"$jobs"
   fi
   if [[ -n "$failed_runs" ]]; then printf '\nFailed workflows: %s\n' "$(tr '\n' ' ' <<<"$failed_runs")"; fi
   if [[ -n "$cancelled_runs" ]]; then printf '\nCancelled workflows: %s\n' "$(tr '\n' ' ' <<<"$cancelled_runs")"; fi

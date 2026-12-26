@@ -20,6 +20,11 @@ tokio-util = "0.7"
 debug = 0
 incremental = false
 
+# On macOS, loading a fresh gateway can consume the ten-second discovery
+# deadline. Strip only this package in the test profile.
+[profile.test.package.mercury-gateway]
+strip = "symbols"
+
 # Mutation testing (CI's "Changed code is tested"): rebuilds one crate per mutant, so keep
 # incremental compilation on there even though plain dev builds turn it off.
 [profile.mutants]

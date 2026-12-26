@@ -40,6 +40,26 @@ Each client discovered the owner through local runtime protocol 1 and opened `/a
 
 A fresh connection resumed the same running session and pending prompt. Retrying the submission returned the original admission ID. `approval.respond` resolved the one-time choice. The terminal `message.complete` text was “Clock read successfully.” All three history responses contained four messages, including the clock tool result.
 
+### Methods changed through `56b897886c`
+
+The stock contract added four methods and revised five between [`dbe8d791fa`](https://github.com/NousResearch/hermes-agent/blob/dbe8d791fae6e7aa7aedfcdbba27103c72001b50/apps/shared/src/gateway-contract.openrpc.json) and [`56b897886c`](https://github.com/NousResearch/hermes-agent/blob/56b897886c4709c56b915c6e8b3bf90654052fca/apps/shared/src/gateway-contract.openrpc.json). The table covers the three clients above. The [pinned client](https://github.com/NousResearch/hermes-agent/blob/caafe5389ae585ef77387a962aee05b1bcf17029/apps/shared/src/gateway-contract.openrpc.json) has none of the additions and the earlier form of each revision. [1.0.0](https://github.com/NousResearch/hermes-agent/blob/2e0157dd930767521e3f9ed1a7f61a7b59a0576d/apps/shared/src/gateway-contract.openrpc.json) matches `56b897886c` for all nine. [1.0.6](https://github.com/NousResearch/hermes-agent/blob/bfc3c81caa2837c53baa6930c3c9a458b1c0acc0/apps/shared/src/gateway-contract.openrpc.json) differs from it in `vault.update` alone.
+
+A [Rust fixture](crates/gateway/src/methods/tests/openrpc_changes.rs) sends each request to a running gateway and checks every reply field against the declared result. It uses the published contracts. The stock client programs were not run for these methods.
+
+| Method | Request | Mercury's reply | Status and owner |
+| --- | --- | --- | --- |
+| `client.activity` | `sessions`, `idle_seconds`, `basis`. Optional `can_alert`, `away` | `-32601`, and absent from `rpc.discover` | Unsupported. `client.capabilities` does not report `client_activity`, so 1.0 clients send no reports. [#407](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/407) |
+| `groups.members.update` | `room_id`, `event_id`, `expected_revision`, `members`. Optional `profile` | `-32601`, and absent from `rpc.discover` | Unsupported. [#407](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/407). [#294](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/294) closed without it |
+| `shared_metrics.desktop_connections` | `day`. Optional `profile`, `inventory`, `used_kinds`, `used_count`, `switches` | `-32601`, and absent from `rpc.discover` | Unsupported, like every `shared_metrics` method. [#407](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/407) |
+| `vault.update` | Optional `profile`, `id`, `label`, `origin`, `secret`. 1.0.6 adds `expected_revision` | `-32601`, and absent from `rpc.discover` | Unsupported, like every `vault` method. [#288](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/288) |
+| `bot_relay.deliver` | `id` is new and required, with `profile` and `message` | A receipt with `status: queued` and the caller's `id` as `delivery_id`. A retry returns the same receipt | Native. A pinned client sends no `id` and gets `4090` |
+| `mcp.catalog` | Optional `profile` | `servers`, always empty | Native. The stock revision removed its bundled catalog |
+| `mcp.servers.add` | `name`, with `config` or `preset` | `ok`, `name` and `server` for an HTTP server | Native for HTTP. A preset or stdio command gets `4063`. Requires the private local client |
+| `mcp.servers.test` | `name`. `refresh` is new and optional | `ok`, `oauth_needed` and `tools` with the new `schema_chars` | Native. Mercury keeps no connection to reuse, so either `refresh` value probes afresh. Requires the private local client. [#488](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/488) |
+| `skills.reload` | Optional `session_id`, `profile` | `output` and `result`, without the optional `unchanged` and `commands` fields | Native. The two missing fields belong to [#290](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/290) |
+
+A shared caller gets `4403` from the two private methods. No optional plugin serves any of the nine. [#597](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/597) covers `reload.mcp`, which this range did not change.
+
 ### Reading discovery results
 
 `rpc.discover` filters the inventory by connection, installed adapters and grants. Legacy startup probes remain available. A method with a permitted read can still reject a write. Use the native snapshot when `client.hello` reports `snapshot_required`. An unknown method returns `-32601`, an unsupported transport can return `4001`, and a forbidden operation returns `4403`. The [Rust connection tests](crates/gateway/src/methods/tests/client_hello.rs) check these cases separately. Wider client workflows and supervised cutover still need their own evidence.

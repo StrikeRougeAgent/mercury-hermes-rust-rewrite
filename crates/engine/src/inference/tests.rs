@@ -692,3 +692,118 @@ async fn structured_tool_fallback_recovers_before_tool_run_and_never_resets_tool
     assert_eq!(calls_on_healthy.load(Ordering::SeqCst), 1);
     server.abort();
 }
+
+/// A provider bills for tokens whether or not the answer is usable.
+#[tokio::test]
+async fn a_meter_keeps_reported_tokens_when_the_structured_answer_is_rejected() {
+    let router = Router::new()
+        .route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
+            let finish = if body["model"] == "cut" { "length" } else { "stop" };
+            let mut reply = json!({"choices":[{"message":{"content":"{\"ok\":true}"},"finish_reason":finish}]});
+            if body["model"] != "silent" {
+                reply["usage"] = json!({"prompt_tokens":100,"completion_tokens":7,
+                    "prompt_tokens_details":{"cached_tokens":60}});
+            }
+            Json(reply)
+        }));
+    let (base, server) = serve(router).await;
+    let home = tempfile::tempdir().unwrap();
+    let schema = json!({"type":"object"});
+    let reported = Usage { input: 40, output: 7, cache_read: 60, cache_write: 0 };
+    let chat = |model: &str| Config {
+        base_url: format!("{base}/v1"), model: model.into(), api_key: "fixture".into(), ..Default::default()
+    };
+    for (model, accepted, expected) in [
+        ("good", true, Some(reported)),
+        ("cut", false, Some(reported)),
+        ("silent", true, None),
+    ] {
+        let route = CompletionInference::open(home.path(), &chat(model), &InferenceTarget::Chat, None, None).await.unwrap();
+        let meter = Meter::default();
+        let result = route.complete_json_metered("system", "input", "fixture", &schema, &meter).await;
+        assert_eq!(result.is_ok(), accepted, "{model}");
+        assert_eq!(meter.total(), expected, "{model}");
+        // A second request on the same meter adds to the first.
+        let _ = route.complete_json_metered("system", "input", "fixture", &schema, &meter).await;
+        assert_eq!(meter.total().map(|usage| usage.output), expected.map(|usage| usage.output * 2), "{model}");
+    }
+
+    // Only an exact endpoint and model match has a price.
+    let priced = CompletionInference::open(home.path(), &chat("good"), &InferenceTarget::Chat, None, None).await.unwrap();
+    assert_eq!(priced.estimate_micros(&reported), None);
+    let card = json!({"prompt_cache_prices":[{"base_url":format!("{base}/v1"),"model":"good",
+        "input":2.0,"output":10.0,"cache_read":0.5,"write_5m":2.5}]});
+    ProfileSettings::update(home.path(), card.as_object().unwrap()).unwrap();
+    assert_eq!(priced.estimate_micros(&reported), Some(40 * 2 + 7 * 10 + 30));
+    let other = CompletionInference::open(home.path(), &chat("cut"), &InferenceTarget::Chat, None, None).await.unwrap();
+    assert_eq!(other.estimate_micros(&reported), None);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_meter_reads_anthropic_and_responses_replies() {
+    let router = Router::new()
+        .route("/anthropic/v1/messages", post(|| async {
+            Json(json!({"content":[{"type":"text","text":"{\"ok\":true}"}],"stop_reason":"max_tokens",
+                "usage":{"input_tokens":11,"output_tokens":3,"cache_read_input_tokens":5,"cache_creation_input_tokens":2}}))
+        }))
+        .route("/openai/v1/responses", post(|| async {
+            ([("content-type", "text/event-stream")], concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"ok\\\":true}\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":9,\"output_tokens\":4}}}\n\n",
+            ))
+        }));
+    let (base, server) = serve(router).await;
+    let home = tempfile::tempdir().unwrap();
+    for (path, wire, accepted, expected) in [
+        ("anthropic/v1/messages", None, false, Usage { input: 11, output: 3, cache_read: 5, cache_write: 2 }),
+        ("openai/v1", Some(crate::cliproxyapi::Wire::CodexResponses), true, Usage { input: 9, output: 4, cache_read: 0, cache_write: 0 }),
+    ] {
+        let config = Config { base_url: format!("{base}/{path}"), model: "fixture".into(), api_key: "fixture".into(), ..Default::default() };
+        let route = ProviderRoute { wire, ..ProviderRoute::new(config, None) };
+        let inference = CompletionInference::open_route(home.path(), &route, &InferenceTarget::Chat, None, None).await.unwrap();
+        let meter = Meter::default();
+        let result = inference.complete_json_metered("system", "input", "fixture", &json!({"type":"object"}), &meter).await;
+        assert_eq!(result.is_ok(), accepted, "{path}");
+        assert_eq!(meter.total(), Some(expected), "{path}");
+    }
+    server.abort();
+}
+
+/// The Responses stream reports the bill on its closing event, also when that event is a refusal
+/// to finish.
+#[tokio::test]
+async fn a_meter_keeps_the_usage_of_a_responses_answer_that_was_cut_short() {
+    let router = Router::new().route("/v1/responses", post(|Json(body): Json<Value>| async move {
+        let used = json!({"input_tokens":9,"output_tokens":4});
+        let (kind, response) = match body["model"].as_str().unwrap() {
+            "cut" => ("response.incomplete", json!({"incomplete_details":{"reason":"max_output_tokens"},"usage":used})),
+            "cut-silent" => ("response.incomplete", json!({"incomplete_details":{"reason":"max_output_tokens"},"usage":null})),
+            "failed" => ("response.failed", json!({"error":{"code":"invalid_prompt","message":"refused"},"usage":used})),
+            "empty" => ("response.completed", json!({"output":[],"usage":used})),
+            _ => ("response.completed", json!({"usage":used})),
+        };
+        let mut events = String::new();
+        if body["model"] != "empty" {
+            events += &format!("data: {}\n\n", json!({"type":"response.output_text.delta","delta":"{\"ok\":true}"}));
+        }
+        events += &format!("data: {}\n\n", json!({"type":kind,"response":response}));
+        ([("content-type", "text/event-stream")], events)
+    }));
+    let (base, server) = serve(router).await;
+    let home = tempfile::tempdir().unwrap();
+    let reported = Some(Usage { input: 9, output: 4, cache_read: 0, cache_write: 0 });
+    for (model, accepted, expected) in [
+        ("good", true, reported), ("cut", false, reported), ("cut-silent", false, None),
+        ("failed", false, reported), ("empty", false, reported),
+    ] {
+        let config = Config { base_url: format!("{base}/v1"), model: model.into(), api_key: "fixture".into(), ..Default::default() };
+        let route = ProviderRoute { wire: Some(crate::cliproxyapi::Wire::CodexResponses), ..ProviderRoute::new(config, None) };
+        let inference = CompletionInference::open_route(home.path(), &route, &InferenceTarget::Chat, None, None).await.unwrap();
+        let meter = Meter::default();
+        let result = inference.complete_json_metered("system", "input", "fixture", &json!({"type":"object"}), &meter).await;
+        assert_eq!(result.is_ok(), accepted, "{model}");
+        assert_eq!(meter.total(), expected, "{model}: counted once");
+    }
+    server.abort();
+}

@@ -1165,6 +1165,13 @@ struct ProviderFailure {
     retry_until: Option<Instant>,
     cooldown_route: Option<[u8; 32]>,
     committed: bool,
+    /// What the provider reported for the reply it did not finish.
+    usage: Option<crate::usage::Usage>,
+}
+
+/// Tokens reported with a reply that ended in this error.
+fn failed_usage(error: &anyhow::Error) -> Option<crate::usage::Usage> {
+    error.downcast_ref::<ProviderFailure>()?.usage
 }
 
 impl ProviderFailure {
@@ -1176,6 +1183,7 @@ impl ProviderFailure {
             retry_until: None,
             cooldown_route: None,
             committed: false,
+            usage: None,
         }
     }
 }
@@ -2829,6 +2837,7 @@ impl Provider {
             ..ResponsesStream::default()
         };
         let mut committed = false;
+        let mut usage = None;
         let result = async {
             while let Some(event) = events.next().await {
                 // Keep reflected parser and transport diagnostics out of the conversation.
@@ -2854,6 +2863,11 @@ impl Provider {
                     Protocol::Anthropic => !anthropic.blocks.is_empty(),
                     Protocol::Responses => responses.has_output || responses.content_bytes > 0 || !responses.calls.is_empty(),
                 };
+                usage = match self.protocol {
+                    Protocol::OpenAi => openai.usage,
+                    Protocol::Anthropic => anthropic.usage,
+                    Protocol::Responses => responses.usage,
+                };
                 if done? {
                     break;
                 }
@@ -2865,11 +2879,6 @@ impl Provider {
                     route: scope.to_owned(), reasoning_content, parts: Vec::new(),
                 }
             });
-            let usage = match self.protocol {
-                Protocol::OpenAi => openai.usage,
-                Protocol::Anthropic => anthropic.usage,
-                Protocol::Responses => responses.usage,
-            };
             let truncated = openai.finish.as_deref() == Some("length");
             let calls = match self.protocol {
                 Protocol::OpenAi => openai.finish(),
@@ -2892,6 +2901,7 @@ impl Provider {
                 Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
             };
             failure.committed |= committed;
+            failure.usage = usage;
             failure.set_retry_after(retry_after);
             failure.into()
         })
@@ -3092,6 +3102,10 @@ impl ResponsesStream {
         }
         let index = event["output_index"].as_u64().unwrap_or(self.next_item);
         if event["type"] == "response.output_item.done" { self.next_item = index.saturating_add(1); }
+        // Every closing event can carry the bill, including one for an answer cut short.
+        if let Some(usage) = event.pointer("/response/usage").and_then(crate::usage::Usage::responses) {
+            self.usage = Some(usage);
+        }
         match event["type"].as_str().unwrap_or_default() {
             // A refusal is the provider's answer: shown, not reported as an empty response.
             "response.output_text.delta" | "response.refusal.delta" => if let Some(delta) = event["delta"].as_str().filter(|delta| !delta.is_empty()) {
@@ -3110,9 +3124,6 @@ impl ResponsesStream {
                 self.complete_message(index, &event["item"], emit)?;
             }
             "response.completed" | "response.done" => {
-                if let Some(usage) = event.pointer("/response/usage").and_then(crate::usage::Usage::responses) {
-                    self.usage = Some(usage);
-                }
                 if let Some(items) = completed_output(&event) {
                     let mut final_ids = HashSet::new();
                     for (index, item) in items.iter().enumerate() {

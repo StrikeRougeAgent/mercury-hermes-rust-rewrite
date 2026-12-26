@@ -1690,3 +1690,4 @@ async fn a_failed_prompt_refresh_aborts_the_move_and_a_retry_repairs_it() {
 
 mod machine_facts;
 mod mcp;
+mod openrpc_changes;

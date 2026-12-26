@@ -13,6 +13,8 @@ use std::{
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
+#[path = "openai_compat/open_webui.rs"]
+mod open_webui;
 #[path = "openai_compat/responses.rs"]
 mod responses;
 

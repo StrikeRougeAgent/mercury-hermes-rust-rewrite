@@ -200,13 +200,36 @@ pub struct SkillUse {
     pub revision: String,
 }
 
+// Only the worker running the contention regression alters its next
+// connection's busy handler. Other tests keep the normal database timeout.
+#[cfg(test)]
+std::thread_local! {
+    static USAGE_BUSY: std::cell::Cell<Option<fn(i32) -> bool>> = const { std::cell::Cell::new(None) };
+}
+
 impl Store {
+    #[cfg(test)]
+    pub(crate) fn on_next_usage_busy(callback: fn(i32) -> bool) {
+        USAGE_BUSY.set(Some(callback));
+    }
+
     /// Record only content that was successfully supplied to the harness.
     pub fn record_use(&self, usage: SkillUse) -> Result<()> {
         self.record_use_at(usage, chrono::Utc::now().timestamp_millis())
     }
 
     pub(super) fn record_use_at(&self, usage: SkillUse, now_ms: i64) -> Result<()> {
+        self.record_checked_at(&usage, now_ms, || Ok(()))
+    }
+
+    /// Acquire the writer before final authorization. The authorization guards
+    /// stay alive through commit, including when the usage row already exists.
+    pub(crate) fn record_checked_at<G>(
+        &self,
+        usage: &SkillUse,
+        now_ms: i64,
+        authorize: impl FnOnce() -> Result<G>,
+    ) -> Result<()> {
         if usage.source == SkillSource::Managed {
             validate_name(&usage.name)?;
             ensure!(
@@ -224,8 +247,14 @@ impl Store {
                 "Invalid skill usage identity"
             );
         }
-        let db = db::open(&self.root)?;
-        db.execute(
+        let mut db = db::open(&self.root)?;
+        #[cfg(test)]
+        if let Some(callback) = USAGE_BUSY.take() {
+            db.busy_handler(Some(callback))?;
+        }
+        let change = db::writing(&mut db)?;
+        let _access = authorize()?;
+        change.execute(
             "INSERT INTO skill_usage
              (source, id, revision, name, read_count, first_used_ms, last_used_ms)
              VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)
@@ -241,6 +270,7 @@ impl Store {
                 now_ms
             ],
         )?;
+        change.commit()?;
         Ok(())
     }
 

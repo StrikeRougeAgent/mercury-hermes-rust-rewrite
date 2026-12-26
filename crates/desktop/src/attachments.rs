@@ -683,6 +683,42 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_attachment_blocks_composer_slash_commands_until_it_finishes() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let _chat = open_chat(&mut app, "Pending attachment slash");
+            let source = tempfile::tempdir().unwrap();
+            let path = source.path().join("paste.png");
+            fs::write(&path, b"png").unwrap();
+            let _ = app.attachment_action(Action::Pasted(path));
+            assert_eq!(app.draft_files.pending, 1);
+
+            app.banner = None;
+            let blocked = app.send_prompt("/version".into(), true);
+            assert!(iced_runtime::task::into_stream(blocked).is_none(), "a pending attachment holds the slash command");
+            assert!(
+                app.banner.as_ref().is_some_and(|banner| banner.text.contains("Adding attachment")),
+                "the pending attachment is named"
+            );
+
+            app.draft_files.pending = 0;
+            let _ = app.send_prompt("/version".into(), true);
+            assert!(
+                app.banner.as_ref().is_some_and(|banner| banner.text.starts_with("Mercury ")),
+                "the command runs once staging finishes"
+            );
+
+            app.banner = None;
+            app.draft_files.pending = 1;
+            let _ = app.send_prompt("/version".into(), false);
+            assert!(
+                app.banner.as_ref().is_some_and(|banner| banner.text.starts_with("Mercury ")),
+                "another caller does not own this draft's pending attachment"
+            );
+        });
+    }
+
+    #[test]
     fn a_paste_counts_the_attachments_already_waiting_against_the_limit() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Mercury::new();

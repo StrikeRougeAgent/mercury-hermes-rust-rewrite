@@ -50,6 +50,10 @@ if [[ -z "$found" ]]; then
                END { for (i = (n > 15 ? n - 15 : 0); i < n; i++) print buf[i % 15] }' <<<"$clean")
 fi
 
+# Keep the fallback context as well as the timeout status for the review reporter.
+if grep -Fqx '##[error]Process completed with exit code 124.' <<<"$clean"; then
+  echo 'Process completed with exit code 124.'
+fi
 total=$(grep -c . <<<"$found" || true)
 head -n "$max" <<<"$found"
 if (( total > max )); then echo "... and $((total - max)) more lines in the job log"; fi

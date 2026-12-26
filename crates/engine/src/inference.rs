@@ -8,6 +8,7 @@ use crate::{
     portal,
     provider::{self, Provider},
     settings::ProfileSettings,
+    usage::tokens::{Meter, Usage},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -411,6 +412,32 @@ impl CompletionInference {
         self.complete_json_with_route(system, input, name, schema).await.map(|(value, _)| value)
     }
 
+    /// `complete_json` that also adds what each provider reply reported to `meter`. The meter
+    /// keeps its figure when the answer is rejected or this future is dropped.
+    pub async fn complete_json_metered(
+        &self,
+        system: &str,
+        input: &str,
+        name: &str,
+        schema: &Value,
+        meter: &Meter,
+    ) -> Result<Value> {
+        run_structured!(self, false, true, |provider| {
+            provider.complete_json(system, input, name, schema, meter).await
+        }).map(|(value, _)| value)
+    }
+
+    /// The price of `usage` on the selected route in millionths of a US dollar. `None` unless the
+    /// profile's `prompt_cache_prices` names this exact endpoint and model.
+    pub fn estimate_micros(&self, usage: &Usage) -> Option<u64> {
+        let settings = ProfileSettings::load(&self.home).ok()?;
+        settings
+            .prompt_cache_prices
+            .iter()
+            .find(|price| price.names(self.task.provider.config()))
+            .map(|price| price.cost(*usage))
+    }
+
     pub(crate) async fn complete_json_with_route(
         &self,
         system: &str,
@@ -419,7 +446,7 @@ impl CompletionInference {
         schema: &Value,
     ) -> Result<(Value, ModelIdentity)> {
         run_structured!(self, false, true, |provider| {
-            provider.complete_json(system, input, name, schema).await
+            provider.complete_json(system, input, name, schema, &Meter::default()).await
         })
     }
 

@@ -134,7 +134,7 @@ fn finished_output(mut bytes: Vec<u8>) -> String {
 /// Run a script to completion. `cancelled` is asked while it runs.
 pub(super) async fn run(profile: &Path, script: &str, workdir: Option<&Path>, timeout: Duration, cancelled: impl Fn() -> bool) -> Result<Output> {
     let path = resolve(profile, script)?;
-    let argv = command(&path)?;
+    let argv = processes::first_to_end(command(&path)?);
     let directory = workdir.map_or_else(|| path.parent().expect("a script has a folder").to_owned(), Path::to_owned);
     let mut command = CommandWrap::with_new(&argv[0], |command| {
         command.args(&argv[1..]).current_dir(directory).env("HERMES_HOME", profile)
@@ -316,6 +316,15 @@ mod tests {
         let Preflight::Agent(prompt) = preflight(&store, &claim).await.unwrap() else { panic!("the agent runs") };
         assert!(prompt.len() <= crate::MAX_PROMPT_BYTES, "{}", prompt.len());
         assert!(prompt.ends_with(&"check".repeat(1000)), "the job's own prompt is kept whole");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_script_starts_with_the_highest_oom_score() {
+        crate::processes::oom_tests::lower_own_score().unwrap();
+        let dir = profile("score.sh", "sh -c 'cat /proc/self/oom_score_adj'");
+        let output = run(dir.path(), "score.sh", None, Duration::from_secs(30), || false).await.unwrap();
+        assert_eq!(output.text, "1000");
     }
 
     #[cfg(unix)]

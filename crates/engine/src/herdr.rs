@@ -1,4 +1,6 @@
 //! Mercury-owned terminal identities and a private, per-profile Herdr Core.
+#[cfg(all(test, unix))]
+mod replay_tests;
 mod wire;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -374,6 +376,12 @@ impl Core {
             }
             Err(e) => return Err(e.into()),
         }
+        // The record above holds the requested command, so a retry still matches a record from a
+        // version without the OOM prefix. Only the agent command that starts here gets the prefix.
+        let argv = match conversation {
+            Some(_) => crate::processes::first_to_end(argv.to_vec()),
+            None => argv.to_vec(),
+        };
         rpc.call("terminal.run",json!({"name":terminal.name,"argv":argv,"cwd":terminal.cwd,"size":{"cols":cols,"rows":rows},"no_parent":true,"no_notify":true})).await?;
         Ok(terminal)
     }

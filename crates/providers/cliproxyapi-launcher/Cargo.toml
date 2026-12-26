@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [features]
+ui-test = ["desktop", "mercury-desktop/ui-test"]
 gateway = ["dep:mercury-gateway"]
 video-frames = ["desktop", "mercury-desktop/video-frames"]
 desktop = ["dep:mercury-desktop"]

@@ -34,15 +34,6 @@ fn rate(settings: &ProfileSettings, provider: &Provider) -> Option<Rates> {
         .cloned()
 }
 
-/// Price per million tokens is numerically equal to microdollars per token.
-fn cost(price: &Rates, usage: Usage) -> u64 {
-    (usage.input as f64 * price.input
-        + usage.output as f64 * price.output
-        + usage.cache_read as f64 * price.cache_read
-        + usage.cache_write as f64 * price.write_5m)
-        .ceil() as u64
-}
-
 pub(crate) struct Plan {
     provider: Provider,
     budget: usize,
@@ -248,7 +239,7 @@ impl SummaryPreparation {
         let Some(usage) = output.usage else {
             return Ok(false);
         };
-        let micros = cost(&plan.price, usage);
+        let micros = plan.price.cost(usage);
         let identity = inference::effective_identity(provider);
         usage::append(
             &job.session,

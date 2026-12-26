@@ -183,6 +183,8 @@ mod tests {
     async fn approved_agent_pty_is_reattachable_only_by_its_owner() -> Result<()> {
         let profile = tempfile::tempdir()?;
         let _fixture_host = fixture_host::FixtureHost::for_profile(profile.path());
+        #[cfg(target_os = "linux")]
+        crate::processes::oom_tests::lower_own_score().unwrap();
         let workspace = tempfile::tempdir()?;
         let cwd = workspace.path().join("agent-cwd");
         std::fs::create_dir(&cwd)?;
@@ -191,7 +193,7 @@ mod tests {
         let make = || {
             Request::parse(
                 "terminal",
-                json!({"command":r#"pwd > cwd-proof.txt; read -r word; printf 'GOT:%s\n' "$word"; read -r next"#,"workdir":cwd,"background":true,"pty":true,"persist_on_release":true}),
+                json!({"command":r#"pwd > cwd-proof.txt; cat /proc/self/oom_score_adj > score-proof.txt 2>/dev/null; read -r word; printf 'GOT:%s\n' "$word"; read -r next"#,"workdir":cwd,"background":true,"pty":true,"persist_on_release":true}),
             )
         };
         let started = owner.invoke(make()?, 1, "agent-run", None).await?;
@@ -245,6 +247,8 @@ mod tests {
         assert!(output.contains("GOT:works"), "PTY did not report the submitted input: {output}");
         let cwd_evidence = std::fs::read_to_string(cwd.join("cwd-proof.txt"))?;
         assert!(cwd_evidence.contains("agent-cwd"), "PTY did not start in its requested cwd: {cwd_evidence}");
+        #[cfg(target_os = "linux")]
+        crate::processes::oom_tests::assert_highest_score(&cwd.join("score-proof.txt"));
         resumed
             .invoke(
                 Request::parse("process_manage", json!({"action":"close","session_id":id}))?,

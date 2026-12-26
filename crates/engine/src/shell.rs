@@ -277,8 +277,10 @@ impl Command {
         #[cfg(not(windows))]
         let executable = &shell;
         let executable = pip.as_ref().unwrap_or(executable);
-        let mut command = CommandWrap::with_new(executable, |cmd| {
-            cmd.env_clear().envs(environment.values);
+        // A script that a composer command runs can start many processes, as a terminal command can.
+        let argv = processes::first_to_end(vec![executable.as_os_str().to_owned()]);
+        let mut command = CommandWrap::with_new(&argv[0], |cmd| {
+            cmd.args(&argv[1..]).env_clear().envs(environment.values);
             cmd.current_dir(cwd)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
@@ -552,6 +554,28 @@ mod tests {
         assert_eq!(output.code, 3);
         #[cfg(unix)]
         assert_eq!(output.stdout, "hello\nworld");
+    }
+
+    // The policy lets a composer command run a script of the workspace, and that script can start many processes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_composer_script_starts_with_the_highest_oom_score() {
+        crate::processes::oom_tests::lower_own_score().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        std::fs::write(cwd.join("score.py"), "print(open('/proc/self/oom_score_adj').read(), end='')").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let output = runtime
+            .block_on(
+                Command::parse("python3 score.py")
+                    .unwrap()
+                    .capture(&cwd, CancellationToken::new(), &[]),
+            )
+            .unwrap();
+        assert_eq!(output.stdout, "1000\n", "{}", output.stderr);
     }
 
     #[cfg(windows)]

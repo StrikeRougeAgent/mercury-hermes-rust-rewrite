@@ -190,3 +190,67 @@ fn a_missing_home_does_not_start_inspection_or_stay_busy() {
     assert!(iced_runtime::task::into_stream(task).is_none());
     assert!(!state.busy && state.request.is_none() && state.error.is_some());
 }
+
+#[tokio::test]
+async fn inspect_shows_only_recoverable_names_before_import_and_clears_them_on_change() {
+    use crate::interaction_tests::{element_texts, in_isolated_profile};
+    if !in_isolated_profile() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = Library::open(dir.path().join("original")).unwrap();
+    let destination = Library::open(dir.path().join("current")).unwrap();
+    let notes = source.root().join("memories");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(notes.join("USER.md"), "private preference").unwrap();
+    std::fs::write(notes.join("provider.db"), "private index").unwrap();
+    let path = dir.path().join("one.json");
+    source.export_native_backup(&path).unwrap();
+    let (mut app, _boot) = Mercury::new();
+    app.library = Some(destination.clone());
+    let select = Action::SourcePath(path.to_str().unwrap().to_owned());
+    let _ = app.backup.update(select, app.library.clone(), false);
+    let result = finish(
+        app.backup
+            .update(Action::Inspect, app.library.clone(), false),
+    )
+    .await;
+    let _ = app.backup.update(result, app.library.clone(), false);
+    let labels = element_texts(view(&app)).join("\n");
+    assert!(
+        labels.contains("Available for manual recovery — memories/USER.md"),
+        "{labels}"
+    );
+    assert!(labels.contains("Reliquary records") && labels.contains("plugin memory stores"));
+    for hidden in [
+        "private preference",
+        "private index",
+        "provider.db",
+        "SOUL.md",
+        "MEMORY.md",
+    ] {
+        assert!(!labels.contains(hidden), "{labels}");
+    }
+    app.library = Some(source);
+    assert!(!element_texts(view(&app)).join("\n").contains("USER.md"));
+    app.library = Some(destination);
+    let _ = app.backup.update(
+        Action::SourcePath(String::new()),
+        app.library.clone(),
+        false,
+    );
+    assert!(!element_texts(view(&app)).join("\n").contains("USER.md"));
+}
+
+#[tokio::test]
+async fn empty_memory_preview_is_explicit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = backup(dir.path());
+    let home = Library::open(dir.path().join("home")).unwrap();
+    let action = finish(state.update(Action::Inspect, Some(home.clone()), false)).await;
+    let _ = state.update(action, Some(home), false);
+    assert_eq!(
+        memory_preview(state.plan.as_ref().unwrap()),
+        "No memory or persona files in this backup."
+    );
+}

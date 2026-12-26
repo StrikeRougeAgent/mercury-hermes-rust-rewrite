@@ -36,10 +36,24 @@ pub struct Rates {
 }
 
 impl Rates {
+    /// Whether Mercury may maintain a cache at this price. Named gateways manage their own.
     pub(crate) fn matches(&self, config: &Config) -> bool {
-        config.kind == ProviderKind::Auto
-            && config.model.trim() == self.model
+        config.kind == ProviderKind::Auto && self.names(config)
+    }
+
+    /// Whether this entry prices exactly this endpoint and model.
+    pub(crate) fn names(&self, config: &Config) -> bool {
+        config.model.trim() == self.model
             && scope_for(&config.base_url, config.kind).is_ok_and(|scope| scope == self.base_url)
+    }
+
+    /// Price per million tokens is numerically equal to microdollars per token.
+    pub(crate) fn cost(&self, usage: Usage) -> u64 {
+        (usage.input as f64 * self.input
+            + usage.output as f64 * self.output
+            + usage.cache_read as f64 * self.cache_read
+            + usage.cache_write as f64 * self.write_5m)
+            .ceil() as u64
     }
 
     fn write(&self, tier: Tier) -> Option<f64> {

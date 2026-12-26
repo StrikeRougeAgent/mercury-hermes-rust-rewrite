@@ -1,5 +1,8 @@
 use std::{env, path::PathBuf, process::Command};
 
+#[path = "build/revision.rs"]
+mod revision;
+
 fn main() {
     // Windows: embed a Common Controls v6 manifest dependency in every
     // linked binary, unit-test harness included. Without it, imports that resolve into
@@ -45,7 +48,9 @@ fn main() {
     {
         return;
     }
-    println!("cargo:rerun-if-changed={}", root.join(".git/HEAD").display());
+    for path in revision::inputs(&root, &git) {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
     if let Some(revision) = git(&["rev-parse", "HEAD"])
         .filter(|value| value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
     {
