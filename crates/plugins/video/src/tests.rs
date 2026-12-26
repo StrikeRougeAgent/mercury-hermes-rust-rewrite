@@ -208,40 +208,6 @@ async fn cancelled_and_failed_decodes_release_their_temp_files() {
     assert_eq!(leftovers(), 0);
 }
 
-#[tokio::test]
-async fn a_subsecond_clip_survives_review_for_the_selected_route() {
-    if !std::process::Command::new("ffmpeg")
-        .arg("-version")
-        .output()
-        .is_ok_and(|output| output.status.success())
-    {
-        eprintln!("Skipping real MP4 clips because FFmpeg is unavailable");
-        return;
-    }
-    let board = storyboard(&clip("0.2"), &CancellationToken::new())
-        .await
-        .unwrap();
-    assert_eq!(board.frames, 1);
-    let preview = qualify::ReviewedPreview {
-        storyboard: board.clone(),
-        decoder_version: "fixture".into(),
-        codec: "h264".into(),
-        session_id: "session-9".into(),
-        model: "model-z".into(),
-        audio_omitted: true,
-    };
-    let route = qualify::RouteCapability {
-        plugin_enabled: true,
-        protocol: "responses".into(),
-        supports_vision: true,
-        session_id: "session-9".into(),
-        model: "model-z".into(),
-    };
-    let sent = qualify::submit_reviewed(&route, &preview, true).unwrap();
-    assert_eq!(sent.frames, 1);
-    assert!(!sent.audio_included);
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn interrupted_decodes_do_not_return_partial_frames() {
