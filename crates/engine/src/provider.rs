@@ -1928,6 +1928,10 @@ impl Provider {
         self
     }
 
+    pub(crate) fn is_fallback(&self) -> bool {
+        self.fallback_credentials.is_some()
+    }
+
     pub(crate) fn protect_fallback(mut self, credentials: Vec<String>) -> Self {
         self.fallback_credentials = Some(credentials);
         self

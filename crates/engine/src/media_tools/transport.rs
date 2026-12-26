@@ -2,10 +2,13 @@
 //! instance) may be local; a model-supplied link is resolved, refused when any
 //! address is private, and connected to the checked addresses with redirects
 //! reported rather than followed.
-use crate::media_tools::MAX_REPLY_BYTES;
+
 use anyhow::{Context as _, Result, ensure};
 use serde_json::Value;
 use std::{future::Future, net::SocketAddr, pin::Pin, time::Duration};
+
+/// The largest provider reply a media tool reads.
+pub(crate) const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 
 /// One HTTP reply reduced to what a web tool reads.
 #[derive(Clone, Debug, PartialEq, Eq)]

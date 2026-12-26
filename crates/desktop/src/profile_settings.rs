@@ -39,6 +39,7 @@ const FIELDS:&[Field]=&[
     field(View::Advanced,"web_tools","Web research tools","Allow Mercury to search the web and read public pages.",Kind::Check),
     field(View::Advanced,"web_search_url","Search instance","SearXNG base URL the web research tools use. Leave blank to leave them unconfigured.",Kind::Text),
     field(View::Advanced,"media_tools","Media tools","Allow Mercury to ask about images and PDFs, generate images and speak text.",Kind::Check),
+    field(View::Advanced,"image_generation","Image generation","Allow the image plugin to generate images when media tools are enabled.",Kind::Check),
     field(View::Advanced,"image_model","Image model","Image-capable model on the selected provider route. Leave blank to use the selected model when it advertises image output.",Kind::Text),
     field(View::Advanced,"speech_model","Speech model","OpenAI-compatible speech model. Leave blank to leave speech unconfigured.",Kind::Text),
     field(View::Advanced,"speech_voice","Speech voice","Voice the speech model speaks with.",Kind::Text),

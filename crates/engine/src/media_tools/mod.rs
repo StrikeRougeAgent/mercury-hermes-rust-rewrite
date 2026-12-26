@@ -7,12 +7,8 @@
 //! request leaves. Media results use the same MCP-shaped blocks as an MCP tool
 //! result, so the turn stores the bytes with `tool_media` and the next request
 //! carries them to the model.
-use crate::{
-    settings::ProfileSettings,
-    tools,
-};
+use crate::{settings::ProfileSettings, tools::Context};
 use serde_json::{Value, json};
-use std::path::Path;
 
 mod invoke;
 mod route;
@@ -23,7 +19,7 @@ mod tests;
 pub(crate) use invoke::invoke;
 pub use route::Route;
 pub(crate) use route::route_changed;
-pub(crate) use transport::{Http, Reply, Scope, Transport};
+pub(crate) use transport::{Http, MAX_REPLY_BYTES, Reply, Scope, Transport};
 
 /// The tools this module owns, in publication order.
 pub const TOOLS: [&str; 5] = [
@@ -34,8 +30,6 @@ pub const TOOLS: [&str; 5] = [
     "text_to_speech",
 ];
 
-/// The largest provider reply a media tool reads.
-pub(crate) const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EXTRACT_CHARS: usize = 60_000;
 const MAX_RESULTS: usize = 10;
 const DEFAULT_RESULTS: usize = 5;
@@ -217,6 +211,9 @@ fn image_state(settings: &ProfileSettings, route: &Route, image_available: bool)
     if !settings.media_tools {
         return (DISABLED, "not_required", "Media tools are turned off for this profile.".into());
     }
+    if !settings.image_generation {
+        return (DISABLED, "not_required", "Image generation is turned off for this profile.".into());
+    }
     if !image_available {
         return (
             DISABLED,
@@ -386,7 +383,7 @@ pub fn spec(name: &str) -> Option<Value> {
 pub(crate) struct Request<'a> {
     pub settings: &'a ProfileSettings,
     pub route: &'a Route,
-    pub context: &'a tools::Context,
+    pub context: &'a Context,
     pub plugin: Option<ImagePlugin>,
 }
 
@@ -398,51 +395,9 @@ pub(crate) fn refusal(report: &Report) -> Value {
     value
 }
 
-/// Run one advertised media tool: confirm it like an external egress tool, reload the profile
-/// settings, refuse a destination or permission that changed while approval waited, then run.
-pub(crate) async fn dispatch(
-    call: &crate::ToolCall,
-    args: &Value,
-    context: &tools::Context,
-    events: &async_channel::Sender<crate::Event>,
-    settings: &ProfileSettings,
-    profile: &Path,
-    route: &Route,
-    image_plugin: Option<ImagePlugin>,
-) -> anyhow::Result<(bool, Value)> {
-    let name = call.name.as_str();
-    // Network and paid routes are confirmed in smart mode like an external tool.
-    if settings.needs_approval(name, false, true)
-        && !crate::request_approval(call.clone(), events, settings.approval_timeout).await?
-    {
-        return Ok((false, crate::denial_result()));
-    }
-    let Some(current) = ProfileSettings::load(profile)
-        .ok()
-        .filter(|current| current.tool_enabled(name))
-    else {
-        return Ok((false, crate::unavailable_tool()));
-    };
-    if route_changed(settings, &current, route, profile) {
-        return Ok((false, crate::unavailable_tool()));
-    }
-    let _effect = crate::hosted_effects::enter()?;
-    let request = Request {
-        settings: &current,
-        route,
-        context,
-        plugin: image_plugin,
-    };
-    let value = invoke(name, args, &request, &Http)
-        .await
-        .unwrap_or_else(|error| json!({"error": format!("{error:#}")}));
-    Ok((true, value))
-}
-
-impl crate::Session {
-    /// Register or remove the optional stock image-generation client for this session's media
-    /// tools. Without it, `image_generate` is not advertised and ordinary chat still works.
-    pub fn set_image_plugin(&mut self, plugin: Option<ImagePlugin>) {
-        self.image_plugin = plugin;
-    }
+pub(crate) fn capture(
+    approved: bool, owner: Option<&str>, name: &str, output: &Value, servers: &[crate::mcp::Mcp],
+) -> bool {
+    approved && crate::tool_media::has_media(output)
+        && (owner == Some("media") || servers.iter().any(|server| server.contains(name)))
 }

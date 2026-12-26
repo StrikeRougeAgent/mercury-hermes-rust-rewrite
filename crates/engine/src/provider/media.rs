@@ -61,10 +61,6 @@ impl MediaClient {
         &self.0.config
     }
 
-    pub(crate) fn classify(&self) -> crate::fallback::RouteClassification {
-        crate::fallback::classify_route(&self.0)
-    }
-
     /// The API root this route's sibling endpoints (`/audio/speech`) hang off: the resolved model
     /// endpoint with its wire suffix trimmed once, so an already complete endpoint never gains a
     /// second suffix.

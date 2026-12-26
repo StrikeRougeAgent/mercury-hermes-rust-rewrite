@@ -1519,19 +1519,21 @@ fn tool_setting_key(name: &str) -> Option<&'static str> {
         | "archive_read" | "echo_read" | "create_memory" | "memory_context_retrieval"
         | "memory_read" | "memory_traverse" | "list_pins" | "pin_anchor" | "modify_anchor"
         | "delete_anchor" => "memory_tool",
-        "web_search" | "web_extract" => "web_tools",
-        "vision_analyze" | "image_generate" | "text_to_speech" => "media_tools",
+        "web" | "web_search" | "web_extract" => "web_tools",
+        "media" | "vision_analyze" | "image_generate" | "text_to_speech" => "media_tools",
         "get_current_time" => "clock_tools",
         _ => return None,
     })
 }
 
 fn toolsets(settings: &ProfileSettings) -> Vec<Value> {
-    let groups: [(&str, &str, &[&str]); 4] = [
+    let groups: [(&str, &str, &[&str]); 6] = [
         ("file", "Read and change files in the project folder", &["list_directory", "read_file", "write_file", "patch", "search_files"]),
         ("terminal", "Run commands", &["terminal", "process_manage"]),
         ("skills", "Read skills and propose managed changes", &["skills_list", "skill_view", "skill_manage"]),
         ("memory", "Remember across conversations", &["memory"]),
+        ("web", "Search and read public web pages", &["web_search", "web_extract"]),
+        ("media", "Analyze images and PDFs, generate images and speak text", &["vision_analyze", "image_generate", "text_to_speech"]),
     ];
     let groups = groups.iter().map(|(name, description, names)| json!({"name":name,"description":description,"tool_count":names.len(),
         "enabled":settings.tool_enabled(names[0]),"tools":names}));
@@ -1557,14 +1559,7 @@ fn shown_description(description: &str) -> String {
 
 /// The `/tools` listing grouped by toolset, with each tool's parameters and
 /// profile-enabled flag. A wanted name narrows the listing to that one tool.
-fn tool_show(settings: &ProfileSettings, provider: &mercury_engine::Config, image_available: bool, wanted: Option<&str>) -> std::result::Result<Value, RpcError> {
-    // Each web and media tool publishes the route it runs on (provider, model, capability,
-    // entitlement and state) so a listing never advertises a route the profile cannot use.
-    let route = mercury_engine::media_tools::Route::from_config(provider);
-    let routes: std::collections::HashMap<&str, Value> = mercury_engine::media_tools::reports(settings, &route, image_available)
-        .iter()
-        .map(|report| (report.tool, report.to_json()))
-        .collect();
+fn tool_show(settings: &ProfileSettings, routes: &std::collections::HashMap<&str, Value>, wanted: Option<&str>) -> std::result::Result<Value, RpcError> {
     let mut section_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for toolset in toolsets(settings) {
         let section = toolset["name"].as_str().unwrap_or_default().to_owned();

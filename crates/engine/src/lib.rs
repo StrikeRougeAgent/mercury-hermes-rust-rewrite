@@ -249,6 +249,11 @@ pub(crate) fn opencode_conversation_session(profile_root: &Path, directory: &Pat
 }
 
 impl Session {
+    /// Without the stock plugin, image generation is never advertised.
+    pub fn set_image_plugin(&mut self, plugin: Option<media_tools::ImagePlugin>) {
+        self.image_plugin = plugin;
+    }
+
     /// Grant this gateway-owned conversation its own local process registry.
     pub fn enable_local_processes(&mut self, conversation:&str) -> Result<ProcessControls> {
         let registry = self.processes.get_or_insert_with(|| processes::Registry::new(self.tools.workspace_root(), &self.directory));
@@ -629,19 +634,8 @@ impl Session {
                             &self.profile_root, &mut tried, config, options, controls.delegate_wire, &events,
                         ).await?;
                         hosted_effects::check()?;
-                        let route = media_tools::Route::of(&primary, &self.profile_root);
-                        let identity = primary.cooldown_identity();
-                        tried.insert(primary.route_identity());
-                        let provider = if fallbacks.has_next() && fallback::cooling(&identity)
-                            && let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await
-                        {
-                            let _ = events.try_send(Event::Warning(format!(
-                                "The primary provider is rate limited. Using fallback model {}.", next.config().model
-                            )));
-                            next.protect_fallback(primary.failed_credentials())
-                        } else {
-                            primary
-                        };
+                        let route = media_tools::Route::for_turn(&primary, &self.profile_root, &original);
+                        let provider = fallbacks.after_cooldown(primary, &self.profile_root, &mut tried, &events).await;
                         (provider, route)
                     }
                     Err(error) => {
@@ -1570,13 +1564,11 @@ impl Session {
                         native_enrolled: self.native_enrolled,
                         session_id,
                         skill_read: &mut skill_read,
-                        media_route,
+                        media_route: (owner.map(String::as_str) == Some("media")).then_some(media_route),
                         image_plugin: self.image_plugin,
                     };
                     let (approved, output) = handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.settings, &self.profile_root, contract).await?;
-                    if approved && tool_media::has_media(&output)
-                        && (media_tools::Capability::of(&call.name).is_some() || mcp.iter().any(|server| server.contains(&call.name)))
-                    {
+                    if media_tools::capture(approved, owner.map(String::as_str), &call.name, &output, &mcp) {
                         media_result = Some(output);
                         (approved, String::new())
                     } else {
@@ -1665,8 +1657,41 @@ struct ToolContract<'a> {
     native_enrolled: bool,
     session_id: Option<String>,
     skill_read: &'a mut Option<managed_skills::SkillUse>,
-    media_route: &'a media_tools::Route,
+    media_route: Option<&'a media_tools::Route>,
     image_plugin: Option<media_tools::ImagePlugin>,
+}
+
+// A missing external owner must never fall through to a same-named built-in.
+fn external_tool<'a>(
+    servers: &'a mut [mcp::Mcp], owner: Option<&str>, name: &str,
+) -> Result<Option<&'a mut mcp::Mcp>, ()> {
+    owner.map(|id| {
+        servers.iter_mut().find(|server| server.owner() == Some(id) && server.contains(name)).ok_or(())
+    }).transpose()
+}
+
+// Keep approval and the post-approval permission check in the turn dispatcher.
+async fn dispatch_media(
+    call: &ToolCall, args: &Value, context: &tools::Context, events: &Sender<Event>,
+    settings: &settings::ProfileSettings, profile: &Path, route: &media_tools::Route,
+    plugin: Option<media_tools::ImagePlugin>,
+) -> Result<(bool, Value)> {
+    if settings.needs_approval(&call.name, false, true)
+        && !request_approval(call.clone(), events, settings.approval_timeout).await?
+    {
+        return Ok((false, denial_result()));
+    }
+    let Some(current) = enabled_tool_settings(profile, &call.name) else {
+        return Ok((false, unavailable_tool()));
+    };
+    if media_tools::route_changed(settings, &current, route, profile) {
+        return Ok((false, unavailable_tool()));
+    }
+    let _effect = hosted_effects::enter()?;
+    let request = media_tools::Request { settings: &current, route, context, plugin };
+    let value = media_tools::invoke(&call.name, args, &request, &media_tools::Http)
+        .await.unwrap_or_else(|error| json!({"error": format!("{error:#}")}));
+    Ok((true, value))
 }
 
 fn unavailable_tool() -> Value {
@@ -1789,18 +1814,12 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         let value = memory.apply_approved(prepared).unwrap_or_else(|error| memory::error_result(&error));
         return Ok((true, value));
     }
-    let external = if let Some(owner) = contract.external_owner.as_deref() {
-        let Some(server) = mcp.iter_mut().find(|server| server.owner() == Some(owner) && server.contains(&call.name)) else {
-            return Ok((false, unavailable_tool()));
-        };
-        Some(server)
-    } else {
-        None
-    };
-    // A built-in media name never takes a call that belongs to an external server.
-    if external.is_none() && media_tools::Capability::of(&call.name).is_some() {
-        return media_tools::dispatch(&call, &args, context, events, settings, profile, contract.media_route, contract.image_plugin).await;
+    if let Some(route) = contract.media_route {
+        return dispatch_media(call, &args, context, events, settings, profile, route, contract.image_plugin).await;
     }
+    let Ok(external) = external_tool(mcp, contract.external_owner.as_deref(), &call.name) else {
+        return Ok((false, unavailable_tool()));
+    };
     let mutates = if external.is_none() {
         match tools::validate(&call.name, &args, context) {
             Ok(approval) => approval.mutates_workspace,

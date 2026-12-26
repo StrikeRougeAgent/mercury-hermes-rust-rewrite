@@ -4,7 +4,6 @@ use crate::{
     Config,
     provider::{Protocol, Provider},
     settings::ProfileSettings,
-    tools,
 };
 use anyhow::{Context as _, Result};
 use base64::Engine as _;
@@ -68,9 +67,9 @@ impl Transport for Recording {
     }
 }
 
-pub(super) fn workspace() -> (tempfile::TempDir, tools::Context) {
+pub(super) fn workspace() -> (tempfile::TempDir, Context) {
     let dir = tempfile::tempdir().unwrap();
-    let context = tools::Context::new(dir.path()).unwrap();
+    let context = Context::new(dir.path()).unwrap();
     (dir, context)
 }
 
@@ -91,7 +90,7 @@ pub(super) fn live_route(base_url: &str, api_key: &str, profile: &std::path::Pat
 pub(super) fn request<'a>(
     settings: &'a ProfileSettings,
     route: &'a Route,
-    context: &'a tools::Context,
+    context: &'a Context,
     plugin: Option<ImagePlugin>,
 ) -> Request<'a> {
     Request {
@@ -221,6 +220,11 @@ fn image_route_states_follow_plugin_switch_wire_capability_and_model() {
     assert_eq!(report.model, "fixture-image");
     assert_eq!(report.capability, "image_generation");
     assert_eq!(report.entitlement, "entitled");
+    settings.image_generation = false;
+    assert_eq!(super::report("image_generate", &settings, &route, true).unwrap().state, DISABLED);
+    assert!(!settings.tool_enabled("image_generate"));
+    assert!(settings.tool_enabled("vision_analyze") && settings.tool_enabled("text_to_speech"));
+    settings.image_generation = true;
     // A catalog row that denies image output refuses the model.
     let denied = fixture_route("m", Protocol::OpenAi, None, None, true, "http://fixture/v1/chat/completions", &[("fixture-image", Some(false))]);
     assert_eq!(super::report("image_generate", &settings, &denied, true).unwrap().state, UNCONFIGURED);
@@ -321,7 +325,7 @@ fn route_capture_records_endpoint_protocol_and_credentials() {
     let invalid = Route::from_config(&Config { base_url: "http://127.0.0.1:9/v1".into(), model: String::new(), ..Default::default() });
     assert_eq!(invalid.endpoint, "http://127.0.0.1:9/v1");
     assert_eq!(invalid.host, "127.0.0.1");
-    let portal = Route::from_config(&Config { base_url: "https://inference-api.nousresearch.com/v1".into(), model: "nous/hermes".into(), ..Default::default() });
+    let portal = Route::from_config(&Config { base_url: "https://inference-api.nousresearch.com/v1".into(), model: "nous/fixture".into(), ..Default::default() });
     assert!(!portal.credentialed || crate::portal::is_available());
 }
 
@@ -338,6 +342,9 @@ fn a_waited_approval_refuses_changed_route_settings() {
     assert!(route_changed(&base, &edit, &route, profile.path()));
     let mut edit = base.clone();
     edit.media_tools = false;
+    assert!(route_changed(&base, &edit, &route, profile.path()));
+    let mut edit = base.clone();
+    edit.image_generation = false;
     assert!(route_changed(&base, &edit, &route, profile.path()));
     let mut edit = base.clone();
     edit.image_model = "image".into();

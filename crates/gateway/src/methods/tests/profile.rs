@@ -294,8 +294,17 @@ async fn profiles_configure_applies_sections_and_gates_writes() {
     assert_eq!(enabled, ["file", "terminal"]);
     assert_eq!(fs::read_to_string(home.join("SOUL.md")).unwrap(), "Be terse.");
 
+    let flags = ProfileSettings::load(&home).unwrap();
+    assert!(!flags.web_tools && !flags.media_tools);
+    let saved = call("profiles.configure", json!({"name":"work","enabled_toolsets":["web","media"]})).await.unwrap();
+    assert_eq!(saved["applied"]["toolsets"], true);
+    let active = call("profiles.describe", json!({"name":"work"})).await.unwrap();
+    let groups: Vec<_> = active["toolsets"].as_array().unwrap().iter().filter(|ts| ts["enabled"] == true)
+        .map(|ts| ts["name"].as_str().unwrap()).collect();
+    assert_eq!(groups, ["web", "media"]);
+
     // Sections are independent: an unknown toolset fails its section, not the save.
-    let partial = call("profiles.configure", json!({"name":"work","soul":"Be short.","enabled_toolsets":["web"],
+    let partial = call("profiles.configure", json!({"name":"work","soul":"Be short.","enabled_toolsets":["unknown_toolset"],
         "enabled_mcp_servers":["no_such_server"],"description":"hi","ui_meta":{"a":1}})).await.unwrap();
     assert_eq!(partial, json!({"ok":false,"applied":{"ui_meta":false,"soul":true,"description":false,"toolsets":false,"mcp_servers":false}}));
     assert_eq!(call("profiles.describe", json!({"name":"work"})).await.unwrap()["soul"], "Be short.");
@@ -802,6 +811,10 @@ async fn tools_show_lists_registered_tools_with_their_settings_state() {
     assert_eq!(listed(&shown, "web_extract")["route"]["state"], "unconfigured");
     assert_eq!(listed(&shown, "image_generate")["route"]["state"], "disabled");
     assert_eq!(listed(&shown, "text_to_speech")["route"]["state"], "unconfigured");
+    for (tool, group) in [("web_search", "web"), ("image_generate", "media")] {
+        let one = call("tools.show", json!({"name":tool})).await.unwrap();
+        assert_eq!(one["sections"][0]["name"], group);
+    }
     // A route's switch is reflected by the next listing, not cached.
     let disabled = call("tools.configure", json!({"action":"disable","names":["vision_analyze"]})).await.unwrap();
     assert_eq!(disabled["changed"], json!(["vision_analyze"]));
@@ -866,10 +879,10 @@ async fn tools_configure_persists_toolset_changes_tools_show_reflects() {
     assert_eq!(one["sections"][0]["tools"][0]["enabled"], true);
 
     // Unknown names, bad actions, and empty targets are rejected unchanged.
-    assert!(call("tools.configure", json!({"action":"disable","names":["web"]})).await.is_err());
+    assert!(call("tools.configure", json!({"action":"disable","names":["unknown_toolset"]})).await.is_err());
     assert!(call("tools.configure", json!({"action":"toggle","names":["file"]})).await.is_err());
     assert!(call("tools.configure", json!({"action":"disable","names":[]})).await.is_err());
-    assert!(call("tools.configure", json!({"action":"disable","names":["terminal","web"]})).await.is_err());
+    assert!(call("tools.configure", json!({"action":"disable","names":["terminal","unknown_toolset"]})).await.is_err());
     let listed = call("tools.list", json!({})).await.unwrap();
     let terminal = listed["toolsets"].as_array().unwrap().iter().find(|ts| ts["name"] == "terminal").unwrap();
     assert_eq!(terminal["enabled"], true);

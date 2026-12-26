@@ -6,8 +6,7 @@
 //! move a tool onto another account or endpoint. It also remembers the profile's saved provider
 //! record so a call whose approval waited can refuse a destination that changed meanwhile.
 use crate::{
-    Config,
-    provider::{Protocol, Provider, media::MediaClient},
+    provider::{Config, Protocol, Provider, media::MediaClient},
     settings::ProfileSettings,
 };
 use std::{collections::BTreeMap, path::Path, sync::Arc};
@@ -32,10 +31,18 @@ pub struct Route {
 }
 
 impl Route {
+    /// Provider startup can already have switched accounts before returning to the turn.
+    pub(crate) fn for_turn(provider: &Provider, profile: &Path, original: &Config) -> Self {
+        if provider.is_fallback() {
+            return Self::unresolved(original);
+        }
+        Self::of(provider, profile)
+    }
+
     /// Capture the route of a resolved turn provider, before any fallback can replace it.
     pub(crate) fn of(provider: &Provider, profile: &Path) -> Self {
         let client = MediaClient::new(provider);
-        let classification = client.classify();
+        let classification = crate::fallback::classify_route(provider);
         let config = client.config();
         let host = client
             .endpoint()
@@ -73,7 +80,7 @@ impl Route {
 
     fn of_listing(provider: &Provider, config: &Config) -> Self {
         let client = MediaClient::new(provider);
-        let classification = client.classify();
+        let classification = crate::fallback::classify_route(provider);
         let host = client
             .endpoint()
             .host_str()
@@ -231,6 +238,7 @@ pub(crate) fn route_changed(
     let unchanged = before.web_tools == after.web_tools
         && before.web_search_url == after.web_search_url
         && before.media_tools == after.media_tools
+        && before.image_generation == after.image_generation
         && before.image_model == after.image_model
         && before.speech_model == after.speech_model
         && before.speech_voice == after.speech_voice

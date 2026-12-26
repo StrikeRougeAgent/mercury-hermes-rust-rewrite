@@ -19,6 +19,7 @@ The route is captured once from the provider the turn selected, before a chat fa
 - **Settings → Tools** (desktop profile settings) or the profile file:
   - `web_tools` turns both web tools on or off; `web_search_url` is the SearXNG base URL. Blank leaves both tools `unconfigured`.
   - `media_tools` turns the vision, image and speech tools on or off.
+  - `image_generation` lets you turn off the stock image plugin without disabling vision or speech. The gateway lists these tools under the media toolset and both research tools under web.
   - `image_model` names an image-capable model on the selected route; blank uses the selected model only when the model catalog advertises image output.
   - `speech_model` names an OpenAI-compatible speech model (`/audio/speech`); blank leaves speech `unconfigured`. `speech_voice` chooses the voice.
 - `web_search` and `web_extract` need no paid provider: `web_search` calls the configured search instance, and `web_extract` reads a public page directly. A model-supplied link is resolved and refused when any address is private; the request connects to the checked addresses and reports a redirect instead of following it.
