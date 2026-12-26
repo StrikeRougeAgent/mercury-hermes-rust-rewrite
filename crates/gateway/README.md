@@ -683,6 +683,8 @@ Once reported usage reaches 80% of the chat's compression budget, a completed op
 
 The default gateway build links the optional Rust document plugin, which renders PDF pages through the host's `pdftoppm` renderer (from poppler-utils). Core owns attachment limits, staging, cleanup, credentials and provider selection; the plugin only checks renderer availability in `PATH` without starting a process and renders requested pages at 150 DPI. `pdf.attach` queues each rendered page as an image in the session's staged set, with a 4 MiB decoded limit for inline PDFs, a 50 MiB limit for local paths, 25 pages per call and a 120-second render timeout.
 
+The renderer may stop at the end of a shorter document. A missing first or intermediate page fails the entire batch before staging.
+
 Before advertising `pdf.attach` in `rpc.discover`, the gateway checks both that the document plugin is bundled and that its renderer is available. A gateway built without the `document` feature answers `-32601` for `pdf.attach` and omits it from discovery. A profile whose host lacks `pdftoppm` also omits it from discovery, and a direct call answers a static 5028 `render_failed` naming the missing renderer. Ordinary attachments (`file.attach`, `image.attach*`, `media.attach*`) and provider chat continue to work in both cases. Each profile served by `gateway host` inherits the host's configured document plugin.
 
 ## Provider routing and recovery
