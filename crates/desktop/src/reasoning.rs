@@ -19,7 +19,7 @@ pub(super) fn effective(app:&Mercury)->&str{
     )
 }
 pub(super) fn short(effort:Option<&str>)->&'static str{
-    match effort.unwrap_or("medium"){"default"=>tr("Default"),"none"=>tr("Off"),"minimal"=>tr("Min"),"low"=>tr("Low"),"medium"=>tr("Med"),"high"=>tr("High"),"xhigh"=>tr("XHigh"),"max"=>tr("Max"),"ultra"=>tr("Ultra→Max"),"persistent"=>tr("Persistent"),_=>tr("Med")}
+    match effort.unwrap_or("medium"){"default"=>tr("Default"),"none"=>tr("Off"),"minimal"=>tr("Min"),"low"=>tr("Low"),"high"=>tr("High"),"xhigh"=>tr("XHigh"),"max"=>tr("Max"),"ultra"=>tr("Ultra→Max"),"persistent"=>tr("Persistent"),_=>tr("Med")}
 }
 pub(super) fn label(app: &Mercury) -> &str {
     if !app.chat.is_remote() { return tr(app.models.reasoning_label(app.config.kind)); }
@@ -328,6 +328,18 @@ mod tests {
             app.config.model = "route/gpt-6.1-sol".into();
             assert!(!allows_off(&app));
         });
+    }
+
+    #[test]
+    fn reasoning_short_labels_distinguish_every_effort_from_the_fallback() {
+        for (effort, label) in [
+            ("default", "Default"), ("none", "Off"), ("minimal", "Min"), ("low", "Low"),
+            ("medium", "Med"), ("high", "High"), ("xhigh", "XHigh"), ("max", "Max"),
+            ("ultra", "Ultra→Max"), ("persistent", "Persistent"), ("unknown", "Med"),
+        ] {
+            assert_eq!(short(Some(effort)), label, "{effort}");
+        }
+        assert_eq!(short(None), "Med");
     }
 
     #[test]

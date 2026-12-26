@@ -83,6 +83,12 @@ fn the_remote_catalog_drives_context_and_the_reasoning_menu_handles_no_efforts()
                 ..Default::default()
             },
         ];
+        assert!(reasoning::remote_level(&app, "none"));
+        assert!(!reasoning::remote_level(&app, "high"));
+        app.models.catalog[1].reasoning_efforts = vec!["high".into()];
+        assert!(!reasoning::remote_level(&app, "none"));
+        assert!(reasoning::remote_level(&app, "high"));
+        app.models.catalog[1].reasoning_efforts = vec!["none".into()];
         assert_eq!(app.context_window(), Some(32_000));
         app.models.catalog[1].context_length = Some(0);
         assert_eq!(app.context_window(), None);
