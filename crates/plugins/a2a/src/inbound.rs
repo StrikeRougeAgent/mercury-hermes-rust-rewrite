@@ -216,17 +216,7 @@ async fn dispatch(
                 .send(&message.message_id, &text)
                 .await
                 .map_err(refusal)?;
-            let task = if immediate {
-                project(receipt, &identity.context_id)?
-            } else {
-                observe(
-                    owner,
-                    &route,
-                    receipt,
-                    "Task still running. Retry with the same messageId.",
-                )
-                .await?
-            };
+            let task = sent_task(owner, &route, receipt, immediate).await?;
             Ok(json!(SendMessageResponse::Task(task)))
         }
         methods::GET_TASK => {
@@ -262,6 +252,24 @@ fn cancel_response(task: Task) -> Result<Value, A2AError> {
 
 fn next_poll_delay(interval: Duration) -> Duration {
     (interval * 2).min(Duration::from_millis(500))
+}
+
+async fn sent_task(
+    owner: &PeerOwner,
+    route: &Route<'_>,
+    receipt: Value,
+    immediate: bool,
+) -> Result<Task, A2AError> {
+    if immediate {
+        return project(receipt, &route.identity().context_id);
+    }
+    observe(
+        owner,
+        route,
+        receipt,
+        "Task still running. Retry with the same messageId.",
+    )
+    .await
 }
 
 // Wait on the existing admission. A transport disconnect drops only this observer.
