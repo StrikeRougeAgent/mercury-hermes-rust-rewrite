@@ -1134,7 +1134,7 @@ Obsolete generic body-only signatures (`X-Webhook-Signature` or `X-Hermes-Signat
 
 ## Verification
 
-For long chats, `session.transcript` and `GET /api/sessions/{id}/messages` turn only the selected rows into message JSON. A REST request with `before_cursor` also projects the cursor row to verify its content. Hidden turns keep their original row numbers. Reads of a closed chat still load the saved history from disk. Native pages use decimal offsets and reverse the rows for `order=latest`. REST pages keep chronological order within each page.
+For long chats, `session.transcript` and `GET /api/sessions/{id}/messages` turn only the selected rows into message JSON. An anchored read also projects the cursor row to verify its content. Hidden turns keep their original row numbers. Reads of a closed chat still load the saved history from disk. Native oldest-first pages use decimal offsets. For `order=latest`, send `next_cursor` back as `cursor` with the same session and order. Rows arrive newest first and new appends do not shift the next page. Older numeric cursors are still accepted as offsets. REST pages keep chronological order within each page.
 
 `session.stats` counts stored prompts and entries, including compacted turns. It borrows the history without copying message text, attachments or tool results into JSON. Its timestamps follow the same rules as the transcript. Per-session token information remains unavailable.
 
