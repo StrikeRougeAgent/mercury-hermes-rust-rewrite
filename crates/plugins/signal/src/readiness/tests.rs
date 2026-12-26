@@ -671,19 +671,26 @@ mod intake {
 
     #[tokio::test]
     async fn a_failed_group_admission_replays_from_the_last_committed_frame() {
-        timeout(Duration::from_secs(30), replay(false))
+        timeout(Duration::from_secs(30), replay(false, 50))
             .await
             .unwrap();
     }
 
     #[tokio::test]
     async fn a_failed_first_frame_can_be_resumed() {
-        timeout(Duration::from_secs(30), replay(true))
+        timeout(Duration::from_secs(30), replay(true, 50))
             .await
             .unwrap();
     }
 
-    async fn replay(first: bool) {
+    #[tokio::test]
+    async fn a_restarted_daemon_reports_a_gap_while_replaying_the_first_frame() {
+        timeout(Duration::from_secs(30), replay(true, 51))
+            .await
+            .unwrap();
+    }
+
+    async fn replay(first: bool, retry_instance: u64) {
         let (daemon, url, server) = Fixture::start().await;
         let profile = tempfile::tempdir().unwrap();
         let model = test_support::Model::new().await;
@@ -727,9 +734,10 @@ mod intake {
                 daemon.resumed.lock().unwrap().as_deref(),
                 retry.then_some("50-2")
             );
+            let instance = if retry { retry_instance } else { 50 };
             let send = |id, envelope: &Value| {
                 let data = json!({"account":NUMBER,"envelope":envelope});
-                let bytes = format!("id: 50-{id}\r\nevent: receive\r\ndata: {data}\r\n\r\n");
+                let bytes = format!("id: {instance}-{id}\r\nevent: receive\r\ndata: {data}\r\n\r\n");
                 let streams = daemon.streams.lock().unwrap();
                 for chunk in bytes.as_bytes().chunks(23) {
                     streams
@@ -786,6 +794,10 @@ mod intake {
                     Some(&mercury_gateway_core::messaging::GatewayError::Invalid)
                 );
             }
+            if first && retry {
+                let status = gateway.messaging_status().await.unwrap();
+                assert_eq!(status["connections"][0]["gap"], retry_instance != 50);
+            }
             drop(link);
             for (envelope, files) in [
                 (&direct, vec![]),
@@ -818,6 +830,14 @@ mod intake {
                     }
                     sleep(Duration::from_millis(10)).await;
                 }
+                // Invalid quote text must not block the triggering message.
+                let mut invalid = direct.clone();
+                invalid["timestamp"] = json!(4);
+                invalid["dataMessage"]["quote"]["text"] = json!("bad\0quote");
+                let event = parse_envelope(local, &HashSet::new(), &invalid).unwrap();
+                let result = event.submit(&ingress, vec![], None).await.unwrap();
+                assert_eq!(result.receipts[0].disposition, Disposition::Accepted);
+                assert!(!result.receipts[0].repeated);
             }
             drop(ingress);
             gateway.shutdown().await.unwrap();

@@ -18,6 +18,10 @@ pub struct SignalQuote {
 }
 
 impl SignalQuote {
+    fn expires_ms(now: std::time::Duration) -> i64 {
+        now.as_millis() as i64 + 60_000
+    }
+
     async fn submit(
         self,
         ingress: &Ingress,
@@ -36,7 +40,7 @@ impl SignalQuote {
             message_id: self.timestamp.to_string(),
         };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| GatewayError::Invalid)?;
-        let expires_ms = now.as_millis() as i64 + 60_000;
+        let expires_ms = Self::expires_ms(now);
         // Each handoff binds its deadline. The input ID and preparation token stay
         // stable across reconnects, including a crash before the quote was admitted.
         let mut result = ingress.stage_handoff(Handoff {
@@ -310,6 +314,22 @@ mod tests {
 
     fn empty_echoes() -> HashSet<i64> {
         HashSet::new()
+    }
+
+    #[test]
+    fn quote_preparation_expires_one_minute_after_intake() {
+        let now = std::time::Duration::from_millis(1_800_000_000_123);
+        assert_eq!(SignalQuote::expires_ms(now), 1_800_000_060_123);
+    }
+
+    #[test]
+    fn number_fallback_requires_one_to_fifteen_ascii_digits() {
+        for phone in ["+", "+1234567890123456", "+12a", "+１２", "123"] {
+            assert_eq!(canonical(&Value::Null, &json!(phone)), None);
+        }
+        for phone in ["+1", "+123456789012345"] {
+            assert_eq!(canonical(&Value::Null, &json!(phone)).as_deref(), Some(phone));
+        }
     }
 
     /// Acceptance 1: a direct message keeps its sender, quote and conversation identity.
