@@ -170,6 +170,8 @@ With `--json` a completed batch prints `imported`, `already_imported`, `failed`,
 
 `profile install` and `profile update` work on the profile store before any gateway starts, so they need no running owner. `profile show` prints the distribution a profile came from.
 
+Use a repository address without embedded credentials, a query or a fragment. Use a Git credential helper or SSH agent for private repositories. If an older profile records credentials in `source`, remove them from its `distribution.yaml` and rotate them before running `profile show` or `profile update`. Mercury leaves the original file untouched when it refuses the address.
+
 ```sh
 mercury-gateway profile install github.com/acme/research-bot --name research
 mercury-gateway profile update research --json
