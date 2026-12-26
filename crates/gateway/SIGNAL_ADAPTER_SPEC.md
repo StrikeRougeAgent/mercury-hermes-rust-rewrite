@@ -48,7 +48,7 @@ Run `cargo test --locked -p mercury-signal-plugin --lib` for offline fixtures. T
 
 | State | What it means | What the operator does |
 | --- | --- | --- |
-| `daemon_unavailable` | No usable answer at the configured address | Start signal-cli with its HTTP daemon there |
+| `daemon_unavailable` | No usable answer at the configured address | Check the daemon address and RPC responses |
 | `unsupported_version` | Outside 0.14.10 and later 0.14 releases | Install a supported release and restart the daemon |
 | `single_account_daemon` | The daemon was started for one account and cannot confirm which | Restart it without an account option |
 | `account_missing` | The account is not linked, or was unlinked from the phone | Link the device again or select a linked account |
@@ -57,7 +57,7 @@ Run `cargo test --locked -p mercury-signal-plugin --lib` for offline fixtures. T
 
 The link checks the account before opening the stream, because a daemon hands each message out once. It checks again afterwards. A daemon loads an account linked since it started only when asked for it by ID, so an earlier listing can miss it. An unlinked account keeps its open stream, so the link repeats the check every minute. Keep the daemon's `--sse-keepalive-interval` below 50 seconds.
 
-`repair` checks at once. One task owns every connection, so repeating it never adds a listener, and it leaves a working stream open. Retries start after about a second and slow to a minute. A stream has to last that long before the wait starts over. The sink sees `Opened` before each new stream and must drop any partial event it holds. Resuming from the last persisted event ID, the account lease and the profile connection settings belong to the intake work below.
+`repair` checks the account and daemon version at once. A temporary RPC failure changes the status to `daemon_unavailable` while the receive stream keeps delivering. A successful check restores `ready` on that same stream. A missing account or incompatible daemon ends the stream. Retries start after about a second and slow to a minute. A stream has to last that long before the wait starts over. The sink sees `Opened` before each new stream and must drop any partial event it holds. The intake owner manages replay, the account lease and the profile connection settings.
 
 `cargo test --locked -p mercury-signal-plugin --lib` runs a disposable daemon through unlinking, a restart and repair. No live device was used.
 
