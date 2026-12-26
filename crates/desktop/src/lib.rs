@@ -1424,7 +1424,11 @@ impl Mercury {
         let alert=notifications::on_event(self,&message);
         if self.hud.on && matches!(&message, Message::Edit(_) | Message::Send | Message::Gateway(..)) { self.hud.touch(); }
         if matches!(&message,Message::Models(models::Action::Disconnected(_))|Message::PortalStart){self.billing.clear();}
+        #[cfg(feature = "prompt-history")]
+        let refresh_recall = profile_settings::refresh_recall(&message);
         let work = self.update_inner(message);
+        #[cfg(feature = "prompt-history")]
+        let work = Task::batch([work, profile_settings::sync_recall(self, refresh_recall)]);
         let drafting = self.settle_endpoint_draft(endpoint_draft);
         accounts::sign_in::retain_local(self);
         let after = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));

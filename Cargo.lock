@@ -5651,6 +5651,7 @@ dependencies = [
  "mercury-engine",
  "mercury-gateway",
  "mercury-library",
+ "mercury-local-prompt-history-plugin",
  "mercury-onboarding-plugin",
  "mercury-reliquary-plugin",
  "mercury-telegram",
@@ -5794,6 +5795,7 @@ dependencies = [
  "mercury-gateway-core",
  "mercury-kanban-plugin",
  "mercury-library",
+ "mercury-local-prompt-history-plugin",
  "mercury-openai-plugin",
  "mercury-optimization-plugin",
  "mercury-pdf-plugin",
@@ -5895,6 +5897,20 @@ dependencies = [
  "serde_yaml",
  "tar",
  "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mercury-local-prompt-history-plugin"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "fs2",
+ "libc",
+ "mercury-engine",
+ "regex",
+ "tempfile",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 

@@ -1393,6 +1393,10 @@ impl Mercury {
                 .on_press(Message::Navigate(Screen::Git)).padding([2, 6]).style(quiet_button));
         }
         dock = dock.extend(self.goal_row());
+        #[cfg(feature = "prompt-history")]
+        {
+            dock = dock.extend(crate::profile_settings::recall_hint(self));
+        }
         if let Some(popup) = slash::popup(self) { dock = dock.push(popup); }
         if self.composer_menu {
             let has_text = !self.composer.is_empty();

@@ -1078,6 +1078,21 @@ Mercury enqueues protected source capture after committing the verified transcri
 
 A native client with profile-wide access can read `free_tier.status`. The private profile client can also receive an active browser challenge, provision the free tier, acknowledge its notice, and report the challenge result. [Free-tier dispatch](src/methods.rs)
 
+## Owner prompt history
+
+Build the gateway and Desktop with the optional `prompt-history` Cargo feature. Desktop forwards it to its bundled gateway. Enable **Suggest sent prompts** in [Chat settings](../../docs/first-chat.md#reuse-a-prompt-in-another-local-chat) for each local profile that should participate. The feature is off by default. Neither method appears in `rpc.discover` without both the plugin and an active local opt-in.
+
+Only the private native owner of the mounted profile can use these calls. A remote login, bot, member, scoped session or peer route cannot borrow that access. The gateway checks any supplied `profile` or `profile_id`. Clients cannot supply a path or select a different owner.
+
+| Method | Request | Reply |
+| --- | --- | --- |
+| `prompt.history.list` | `{}` | `{"entries":["most recent","older"]}` |
+| `prompt.history.add` | `{"text":"owner-entered prompt"}` | `{"ok":true}` after a write, or `{"ok":false}` for blank or credential-shaped text |
+
+The private client can also supply the current opt-in UUID as `generation` on either request. A change to that value invalidates outstanding requests. The gateway rejects unexpected fields, non-string text and prompts over 2,000 Unicode characters. Desktop only records acknowledged composer sends. It never scans transcripts, unsent drafts, model responses or tool results to build suggestions.
+
+The [plugin](../plugins/prompt-history/src/lib.rs) reads prompt_toolkit multiline records from `.hermes_history` under the profile root. It filters imported and new entries independently of chat redaction settings. On a successful append it keeps the newest occurrence of each eligible entry, up to 1,000 entries and 2 MiB, and replaces the file atomically. An oversized file is read from the tail, discarding the partial leading record. On Unix, the store requires a regular file belonging to the current user with one link and enforces mode `0600`. On Windows it rejects reparse points, extra links and files owned by another account. The temporary file starts with an owner-only [protected access list](https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-setsecurityinfo). The plugin verifies permissions before reading or writing. Disabling suggestions preserves the file for other clients. A named-profile export can carry `.hermes_history`, but it omits the consent and lock files. Imports discard those files even in nested profiles and require a new opt-in on the receiving device.
+
 ## Search saved session history
 
 Search accepts combining accents in a word. Each excerpt is limited to 240 characters and includes a match when the matching word fits within that limit.

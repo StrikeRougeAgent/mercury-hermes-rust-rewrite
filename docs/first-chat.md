@@ -97,6 +97,16 @@ When a remote machine is connected, choose **All connected machines** in the sid
 
 **Refresh** updates the combined list. If a machine is unavailable, use **Retry** beside it while the other chats remain usable. **Stop** appears beside the running chat on its own machine. Choose **Back to this machine** to leave the combined view.
 
+## Reuse a prompt in another local chat
+
+In builds with the [optional prompt history plugin](../crates/gateway/README.md#owner-prompt-history), open **Settings → Chat** and turn on **Suggest sent prompts**. This is off by default, including after a named profile import. **Personality** is still available independently.
+
+If the gateway cannot load suggestions, **Retry** in **Settings → Chat** checks the same connection again. It reads history without resending any prompt.
+
+Type the start of a prompt you sent from the composer. **Use suggestion** fills in the draft. Review it and press **Send** when ready. **Dismiss** hides that suggestion until you edit the draft. These controls leave normal typing and input method shortcuts alone.
+
+This setting stores eligible prompts in a **plaintext** history file inside the current local profile. Other clients using that same file can read them. Mercury skips credential-shaped text, but a filter cannot recognize every sensitive message. Turn the setting off to clear suggestions and stop reads and writes. Existing history remains on disk. To erase it, turn the setting off, close other clients sharing the file and remove `.hermes_history` in that profile. This leaves the chat transcripts intact.
+
 ## Branch into a different project
 
 In an idle local chat, send `/branch Other project` with the destination project's name or ID. Use `/branch` without a name to inherit the current workspace. The original chat keeps its transcript and folder.
