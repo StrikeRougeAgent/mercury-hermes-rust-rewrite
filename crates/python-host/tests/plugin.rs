@@ -519,7 +519,10 @@ def register(ctx):
         json!({"ok": false, "error": "No board matches 'zzz'"}));
 
     let failed = call(json!({"error": "invalid board"}));
-    assert_eq!(failed["result"]["isError"], false, "{failed}");
+    assert_eq!(failed["result"]["isError"], true, "{failed}");
+    let plain = call(json!({"payload": text(&failed)}));
+    assert_eq!(plain["result"]["isError"], false, "{plain}");
+    assert_eq!(text(&plain), text(&failed));
     assert_eq!(serde_json::from_str::<Value>(&text(&failed)).unwrap(),
         json!({"error": "invalid board", "retry": false}));
 

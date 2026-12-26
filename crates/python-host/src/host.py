@@ -502,7 +502,7 @@ class PluginHost(RegistrationBoundary):
             with self._scope(params.get("context", {})):
                 kwargs = {"task_id": params["task_id"]} if "task_id" in params else {}
                 text = dumps(call(entry[1], (params.get("arguments", {}),), kwargs, running))
-            failed = False
+            failed = self._compat is not None and isinstance(text, self._compat.ToolError)
         except asyncio.CancelledError:
             text, failed = json.dumps({"error": "Cancelled"}), True
         except Exception as exc:
