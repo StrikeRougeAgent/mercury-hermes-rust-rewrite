@@ -1,9 +1,12 @@
 //! Signal envelope intake: turn signal-cli receive-stream envelopes into canonical intake events
 //! for direct chats, Note to Self and groups, and commit each logical input exactly once across
 //! disconnects via a persisted checkpoint.
-use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashSet};
-use std::path::Path;
+use mercury_gateway_core::messaging::{
+    Advance, AttachmentRef, GatewayError, InboundBody, InboundEvent, Ingress, IntakeResult,
+    MediaSource, Message, Room, RoomKind, Sender,
+};
+use serde_json::Value;
+use std::collections::HashSet;
 use uuid::Uuid;
 
 /// The message a reply points back at.
@@ -76,24 +79,34 @@ fn number_of(envelope: &Value) -> &Value {
         .unwrap_or(&Value::Null)
 }
 
-/// `aci:<uuid>` when the uuid field parses to a non-nil UUID, else the number field.
-fn canonical(uuid_field: &Value, number_field: &Value) -> Option<String> {
-    if let Some(id) = uuid_field.as_str().and_then(|raw| Uuid::parse_str(raw).ok())
-        && !id.is_nil()
-    {
-        return Some(format!("aci:{id}"));
-    }
-    number_field.as_str().map(str::to_owned)
+/// An identity verified for the linked device before opening its stream.
+#[derive(Clone, Copy)]
+pub struct LinkedDevice<'a> {
+    pub aci: Uuid,
+    pub number: Option<&'a str>,
+    pub device: u32,
 }
 
-/// Whether the envelope's source or a sent message's destination names the local account,
-/// accepting either its ACI or its number form.
-fn is_local(field_uuid: &Value, field_number: &Value, local_account: &str) -> bool {
-    field_number.as_str() == Some(local_account)
-        || field_uuid
-            .as_str()
-            .and_then(|raw| Uuid::parse_str(raw).ok())
-            .is_some_and(|id| format!("aci:{id}") == local_account)
+fn canonical(uuid: &Value, number: &Value) -> Option<String> {
+    if !uuid.is_null() {
+        let id = Uuid::parse_str(uuid.as_str()?).ok()?;
+        return (!id.is_nil()).then(|| format!("aci:{id}"));
+    }
+    let phone = number.as_str()?;
+    let digits = phone.strip_prefix('+')?;
+    if digits.is_empty() || digits.len() > 15 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(phone.to_owned())
+}
+
+impl LinkedDevice<'_> {
+    fn matches(self, address: &str, number: &Value) -> bool {
+        if self.aci.is_nil() || address != format!("aci:{}", self.aci) {
+            return false;
+        }
+        number.is_null() || number.as_str().is_some_and(|value| self.number == Some(value))
+    }
 }
 
 fn parse_quote(message: &Value) -> Option<SignalQuote> {
@@ -107,23 +120,16 @@ fn parse_quote(message: &Value) -> Option<SignalQuote> {
     })
 }
 
-fn parse_attachments(message: &Value) -> Vec<SignalAttachment> {
-    message["attachments"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    Some(SignalAttachment {
-                        id: item["id"].as_str()?.to_owned(),
-                        content_type: item["contentType"].as_str().map(str::to_owned),
-                        filename: item["filename"].as_str().map(str::to_owned),
-                        size: item["size"].as_u64(),
-                    })
-                })
-                .collect()
+fn parse_attachments(message: &Value) -> Option<Vec<SignalAttachment>> {
+    let Some(items) = message.get("attachments") else { return Some(Vec::new()); };
+    items.as_array()?.iter().map(|item| {
+        Some(SignalAttachment {
+            id: item["id"].as_str().filter(|id| !id.trim().is_empty())?.to_owned(),
+            content_type: item["contentType"].as_str().map(str::to_owned),
+            filename: item["filename"].as_str().map(str::to_owned),
+            size: item["size"].as_u64(),
         })
-        .unwrap_or_default()
+    }).collect()
 }
 
 /// Classify one receive-stream envelope. Returns `None` for anything that is not inbound input:
@@ -133,7 +139,7 @@ fn parse_attachments(message: &Value) -> Vec<SignalAttachment> {
 /// `outbound_echo_timestamps` holds the sent timestamps Mercury itself submitted: a Note to Self
 /// frame carrying one of them is our own echo, not new input.
 pub fn parse_envelope(
-    local_account: &str,
+    local: LinkedDevice<'_>,
     outbound_echo_timestamps: &HashSet<i64>,
     envelope: &Value,
 ) -> Option<SignalIntakeEvent> {
@@ -144,23 +150,25 @@ pub fn parse_envelope(
         .get("syncMessage")
         .and_then(|sync| sync.get("sentMessage"))
         .filter(|message| message.is_object());
+    if data.is_some() && sync_sent.is_some() { return None; }
     let (route, message, timestamp) = if let Some(message) = data {
         // A live data message: direct unless it carries a group.
         let timestamp = envelope["timestamp"].as_i64()?;
-        let route = message["groupInfo"]["groupId"]
-            .as_str()
-            .map(|group_id| SignalRoute::Group {
-                group_id: group_id.to_owned(),
-            })
-            .unwrap_or(SignalRoute::Direct {
-                peer: sender.clone(),
-            });
+        let route = match message.get("groupInfo") {
+            Some(group) => SignalRoute::Group {
+                group_id: group["groupId"].as_str().filter(|id| !id.trim().is_empty())?.to_owned(),
+            },
+            None => SignalRoute::Direct { peer: sender.clone() },
+        };
         (route, message, timestamp)
     } else if let Some(sent) = sync_sent {
         // A synced sent frame is Note to Self only when we sent it to ourselves, outside any
         // group — and not a Mercury outbound echo.
-        let is_self = is_local(&envelope["sourceUuid"], number_of(envelope), local_account)
-            && is_local(&sent["destinationUuid"], &sent["destination"], local_account)
+        let destination = canonical(&sent["destinationUuid"], &sent["destination"])?;
+        let is_self = local.device != 0
+            && envelope["sourceDevice"].as_u64()? == u64::from(local.device)
+            && local.matches(&sender, number_of(envelope))
+            && local.matches(&destination, &sent["destination"])
             && !sent.get("groupInfo").is_some_and(Value::is_object);
         let timestamp = sent["timestamp"].as_i64()?;
         if !is_self || outbound_echo_timestamps.contains(&timestamp) {
@@ -176,56 +184,50 @@ pub fn parse_envelope(
         timestamp,
         message["message"].as_str().map(str::to_owned),
         parse_quote(message),
-        parse_attachments(message),
+        parse_attachments(message)?,
     ))
 }
 
-/// The intake commit log: which event ids already produced a turn, and the newest committed
-/// timestamp. Persisted so a reconnect or restart cannot double-commit a replayed envelope.
-#[derive(Clone, Debug, Default)]
-pub struct IntakeCheckpoint {
-    pub checkpoint_ts: i64,
-    pub committed: BTreeSet<String>,
-}
-impl IntakeCheckpoint {
-    /// Commit a new event exactly once. Already-committed ids — replayed envelopes from before or
-    /// after the checkpoint — are dropped. The checkpoint advances to the newest committed input.
-    pub fn accept(&mut self, event: SignalIntakeEvent) -> Option<SignalIntakeEvent> {
-        if !self.committed.insert(event.event_id.clone()) {
-            return None;
-        }
-        self.checkpoint_ts = self.checkpoint_ts.max(event.timestamp);
-        Some(event)
-    }
-
-    /// Persist the commit log (caller picks the conversation-scoped path).
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        std::fs::write(
-            path,
-            serde_json::to_vec_pretty(&json!({
-                "checkpoint_ts": self.checkpoint_ts,
-                "committed": self.committed.iter().collect::<Vec<_>>(),
-            }))
-            .map_err(std::io::Error::other)?,
-        )
-    }
-
-    /// Reload the commit log after a restart or reconnect. A missing file starts empty.
-    pub fn load(path: &Path) -> std::io::Result<Self> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
-            }
-            Err(error) => return Err(error),
+impl SignalIntakeEvent {
+    /// Authorize each protected media read against exactly the route used for admission.
+    pub fn media_source(&self) -> MediaSource {
+        let (kind, chat) = match &self.route {
+            SignalRoute::Group { group_id } => (RoomKind::Group, group_id),
+            SignalRoute::Direct { peer } => (RoomKind::Direct, peer),
+            SignalRoute::NoteToSelf => (RoomKind::Direct, &self.sender),
         };
-        let saved: Value = serde_json::from_str(&text).map_err(std::io::Error::other)?;
-        let checkpoint_ts = saved["checkpoint_ts"].as_i64().unwrap_or(0);
-        let committed = saved["committed"]
-            .as_array()
-            .map(|ids| ids.iter().filter_map(|id| id.as_str().map(str::to_owned)).collect())
-            .unwrap_or_default();
-        Ok(Self { checkpoint_ts, committed })
+        MediaSource {
+            event_id: self.event_id.clone(),
+            room: Room { kind, chat: chat.clone(), thread: None },
+            sender: Sender { id: self.sender.clone(), roles: Default::default() },
+            mentioned: false,
+        }
+    }
+
+    /// Submit to the active profile owner. Attachment references must come from
+    /// its media grants and stay paired with the original daemon attachment IDs.
+    pub async fn submit(
+        self,
+        ingress: &Ingress,
+        staged: Vec<(String, AttachmentRef)>,
+        advance: Option<Advance>,
+    ) -> Result<IntakeResult, GatewayError> {
+        if self.attachments.iter().map(|a| &a.id).ne(staged.iter().map(|(id, _)| id)) {
+            return Err(GatewayError::Invalid);
+        }
+        let source = self.media_source();
+        let event = InboundEvent {
+            id: source.event_id,
+            room: source.room,
+            sender: source.sender,
+            reply_anchor: Some(self.timestamp.to_string()),
+            mentioned: source.mentioned,
+            body: InboundBody::Message(Message {
+                text: self.text.unwrap_or_default(),
+                attachments: staged.into_iter().map(|(_, file)| file).collect(),
+            }),
+        };
+        ingress.submit(vec![event], advance).await
     }
 }
 
@@ -238,6 +240,10 @@ mod tests {
     const LOCAL_ACI: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     const PEER_ACI: &str = "01234567-89ab-4def-8123-0123456789ab";
 
+    fn local() -> LinkedDevice<'static> {
+        LinkedDevice { aci: Uuid::parse_str(LOCAL_ACI).unwrap(), number: Some(LOCAL), device: 3 }
+    }
+
     fn empty_echoes() -> HashSet<i64> {
         HashSet::new()
     }
@@ -246,7 +252,7 @@ mod tests {
     #[test]
     fn a_direct_message_keeps_sender_quote_and_identity() {
         let event = parse_envelope(
-            LOCAL,
+            local(),
             &empty_echoes(),
             &json!({"envelope":{
                 "sourceUuid":PEER_ACI,"sourceNumber":"+19998887777",
@@ -282,27 +288,27 @@ mod tests {
     fn note_to_self_is_routed_and_mercury_echoes_are_dropped() {
         let sync = |timestamp: i64| {
             json!({"envelope":{
-                "sourceUuid":LOCAL_ACI,"sourceNumber":LOCAL,
+                "sourceUuid":LOCAL_ACI,"sourceNumber":LOCAL,"sourceDevice":3,
                 "timestamp":timestamp,
                 "syncMessage":{"sentMessage":{"timestamp":timestamp,"destination":LOCAL,
                     "destinationUuid":LOCAL_ACI,"message":"reminder"}}
             }})
         };
-        let event = parse_envelope(LOCAL, &empty_echoes(), &sync(1800000000001)).unwrap();
+        let event = parse_envelope(local(), &empty_echoes(), &sync(1800000000001)).unwrap();
         assert_eq!(event.route, SignalRoute::NoteToSelf);
         assert_eq!(event.sender, format!("aci:{LOCAL_ACI}"));
         assert_eq!(event.timestamp, 1800000000001);
         assert_eq!(event.event_id, format!("self:aci:{LOCAL_ACI}:1800000000001"));
         // The same frame replaying a timestamp Mercury sent is an echo, not input.
         let echoes: HashSet<i64> = [1800000000001].into_iter().collect();
-        assert_eq!(parse_envelope(LOCAL, &echoes, &sync(1800000000001)), None);
+        assert_eq!(parse_envelope(local(), &echoes, &sync(1800000000001)), None);
     }
 
     /// Acceptance 1: a group message keeps its group, sender and attachment identities.
     #[test]
     fn a_group_message_keeps_sender_and_attachment_identity() {
         let event = parse_envelope(
-            LOCAL,
+            local(),
             &empty_echoes(),
             &json!({"envelope":{
                 "sourceUuid":PEER_ACI,"sourceNumber":"+19998887777",
@@ -337,42 +343,37 @@ mod tests {
         assert_eq!(event.event_id, format!("group:Z3JvdXA=:aci:{PEER_ACI}:1800000000002"));
     }
 
-    /// Acceptance 2: replay before and after the persisted checkpoint commits each input once.
     #[test]
-    fn replays_across_a_reconnect_commit_each_event_exactly_once() {
-        let echoes = empty_echoes();
-        let direct = |timestamp: i64| {
-            parse_envelope(
-                LOCAL,
-                &echoes,
-                &json!({"envelope":{"sourceUuid":PEER_ACI,"timestamp":timestamp,
-                    "dataMessage":{"message":format!("m{timestamp}")}}}),
-            )
-            .unwrap()
-        };
-        let dir = std::env::temp_dir().join(format!("mercury-signal-intake-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("intake.json");
-        let mut checkpoint = IntakeCheckpoint::default();
-        assert!(checkpoint.accept(direct(100)).is_some());
-        assert!(checkpoint.accept(direct(200)).is_some());
-        // The stream drops before the daemon's backlog replay. Save, reload, replay.
-        checkpoint.save(&path).unwrap();
-        let mut restored = IntakeCheckpoint::load(&path).unwrap();
-        assert_eq!(restored.checkpoint_ts, 200);
-        // Before-checkpoint replays and after-checkpoint arrivals each commit exactly once.
-        assert!(restored.accept(direct(100)).is_none(), "replayed event must not re-commit");
-        assert!(restored.accept(direct(200)).is_none());
-        let fresh = restored.accept(direct(300)).unwrap();
-        assert_eq!(fresh.event_id, restored.committed.iter().last().unwrap().clone());
-        assert!(restored.accept(direct(300)).is_none(), "a replayed new event is also dropped");
-        assert_eq!(restored.committed.len(), 3);
-        assert_eq!(restored.checkpoint_ts, 300);
-        // A second reload keeps the same memory.
-        let reloaded = IntakeCheckpoint::load(&path).unwrap();
-        assert_eq!(reloaded.committed, checkpoint.committed);
-        assert!(IntakeCheckpoint::load(&dir.join("missing.json")).unwrap().committed.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
+    fn an_owner_number_never_overrides_mismatched_account_or_device_evidence() {
+        let valid = json!({"sourceUuid":LOCAL_ACI,"sourceNumber":LOCAL,"sourceDevice":3,
+            "syncMessage":{"sentMessage":{"timestamp":12,"destination":LOCAL,
+                "destinationUuid":LOCAL_ACI,"message":"private"}}});
+        for (path, bad) in [
+            ("/sourceUuid", json!(PEER_ACI)),
+            ("/sourceUuid", json!("invalid")),
+            ("/sourceNumber", json!("+19998887777")),
+            ("/sourceDevice", json!(4)),
+            ("/syncMessage/sentMessage/destinationUuid", json!(PEER_ACI)),
+            ("/syncMessage/sentMessage/destination", json!("+19998887777")),
+        ] {
+            let mut frame = valid.clone();
+            *frame.pointer_mut(path).unwrap() = bad;
+            assert!(parse_envelope(local(), &empty_echoes(), &frame).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn malformed_groups_and_partial_attachments_never_enter_a_direct_route() {
+        for bad in [
+            json!({"groupInfo":{}}), json!({"groupInfo":{"groupId":" "}}),
+            json!({"attachments":[{"id":"first"},{}]}), json!({"attachments":[{"id":""}]}),
+            json!({"attachments":false}),
+        ] {
+            let mut message = bad;
+            message["message"] = json!("private");
+            let frame = json!({"sourceUuid":PEER_ACI,"timestamp":10,"dataMessage":message});
+            assert!(parse_envelope(local(), &empty_echoes(), &frame).is_none());
+        }
     }
 
     /// Acceptance 3: ambiguous, empty and non-Note-to-Self sync frames are ignored cleanly.
@@ -385,9 +386,9 @@ mod tests {
             json!({"timestamp":10,"destination":LOCAL,"destinationUuid":LOCAL_ACI,
                 "groupInfo":{"groupId":"Z3JvdXA="},"message":"out"}),
         ] {
-            let envelope = json!({"envelope":{"sourceUuid":LOCAL_ACI,"sourceNumber":LOCAL,
+            let envelope = json!({"envelope":{"sourceUuid":LOCAL_ACI,"sourceNumber":LOCAL,"sourceDevice":3,
                 "timestamp":10,"syncMessage":{"sentMessage":sent}}});
-            assert_eq!(parse_envelope(LOCAL, &echoes, &envelope), None);
+            assert_eq!(parse_envelope(local(), &echoes, &envelope), None);
         }
         // Receipts and empty or identity-less envelopes carry no intake.
         for envelope in [
@@ -401,11 +402,11 @@ mod tests {
             json!({"envelope":{"sourceNumber":"+19998887777",
                 "dataMessage":{"message":"no timestamp"}}}),
         ] {
-            assert_eq!(parse_envelope(LOCAL, &echoes, &envelope), None, "{envelope}");
+            assert_eq!(parse_envelope(local(), &echoes, &envelope), None, "{envelope}");
         }
         // A number-only sender still resolves, as a number — not an ACI.
         let event = parse_envelope(
-            LOCAL,
+            local(),
             &echoes,
             &json!({"envelope":{"sourceNumber":"+19998887777","timestamp":9,
                 "dataMessage":{"message":"hi"}}}),
@@ -413,5 +414,117 @@ mod tests {
         .unwrap();
         assert_eq!(event.sender, "+19998887777");
         assert_eq!(event.route, SignalRoute::Direct { peer: "+19998887777".into() });
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+    use mercury_engine::CancellationToken;
+    use mercury_gateway_core::messaging::*;
+    use std::{sync::Arc, time::Duration};
+    use tokio::sync::mpsc;
+
+    #[derive(Clone)]
+    struct Fixture(mpsc::UnboundedSender<Ingress>);
+
+    impl AdapterFactory for Fixture {
+        fn descriptor(&self) -> Descriptor {
+            Descriptor {
+                platform: "signal-fixture".into(),
+                version: CONTRACT_VERSION,
+                capabilities: Capabilities { attachments: true, ..Capabilities::TEXT },
+            }
+        }
+
+        fn connect(&self, _: CancellationToken) -> AdapterFuture<'_, Result<VerifiedAdapter, ConnectionFailure>> {
+            Box::pin(async {
+                Ok(VerifiedAdapter { account: "linked".into(), adapter: Arc::new(self.clone()) })
+            })
+        }
+    }
+
+    impl Adapter for Fixture {
+        fn listen(&self, ingress: Ingress, stop: CancellationToken) -> AdapterFuture<'_, ConnectionFailure> {
+            Box::pin(async move {
+                self.0.send(ingress).unwrap();
+                stop.cancelled().await;
+                ConnectionFailure::Stopped
+            })
+        }
+
+        fn prepare(&self, _: &DeliveryIntent) -> Result<Vec<DeliveryPart>, PreparationFailure> {
+            Err(PreparationFailure::Unsupported)
+        }
+
+        fn send(&self, _: SendAttempt, _: Ingress, _: CancellationToken) -> AdapterFuture<'_, DeliveryResult> {
+            Box::pin(async { DeliveryResult::Rejected })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reopened_owner_deduplicates_both_sides_of_the_checkpoint() {
+        let profile = tempfile::tempdir().unwrap();
+        let model = test_support::Model::new().await;
+        let local = LinkedDevice { aci: Uuid::from_u128(1), number: None, device: 2 };
+        let peer = Uuid::from_u128(2);
+        let direct = |ts| parse_envelope(local, &HashSet::new(), &serde_json::json!({
+            "sourceUuid":peer.to_string(), "timestamp":ts, "dataMessage":{"message":"hello"}
+        })).unwrap();
+        let mut stored = None;
+        for (prior, next) in [(None, 100), (Some(100), 200), (Some(200), 300)] {
+            let (ready, mut connected) = mpsc::unbounded_channel();
+            let config = AdapterConfig {
+                name: "signal-fixture".into(),
+                factory: Arc::new(Fixture(ready)),
+                policy: AccessPolicy {
+                    users: [format!("aci:{peer}"), format!("aci:{}", local.aci)].into_iter().collect(),
+                    rooms: [("group1".into(), RoomPolicy::default())].into_iter().collect(),
+                    ..Default::default()
+                },
+            };
+            let gateway = model.gateway(profile.path(), vec![config]).await;
+            let ingress = tokio::time::timeout(Duration::from_secs(10), connected.recv()).await.unwrap().unwrap();
+            let note = parse_envelope(local, &HashSet::new(), &serde_json::json!({
+                "sourceUuid":local.aci.to_string(), "sourceDevice":2,
+                "syncMessage":{"sentMessage":{"timestamp":4,"destinationUuid":local.aci.to_string(),"message":"note"}}
+            })).unwrap();
+            let group = parse_envelope(local, &HashSet::new(), &serde_json::json!({
+                "sourceUuid":peer.to_string(), "timestamp":5, "dataMessage":{
+                    "message":"attached", "groupInfo":{"groupId":"group1"}, "attachments":[{"id":"one"}]
+                }
+            })).unwrap();
+            let file = match stored.take() {
+                Some(file) => file,
+                None => {
+                    let manifest = AttachmentManifest { name: "note.txt".into(), size: Some(5), sha256: None };
+                    let grant = ingress.authorize_media(group.media_source(), manifest,
+                        MediaPurpose::Attachment, Duration::from_secs(60)).await.unwrap();
+                    ingress.stage_attachment(grant, || async { Ok(&b"hello"[..]) }).await.unwrap()
+                }
+            };
+            stored = Some(file.clone());
+            assert!(matches!(group.clone().submit(&ingress, vec![("wrong".into(), file.clone())], None).await, Err(GatewayError::Invalid)));
+            for (event, files) in [(note, vec![]), (group, vec![("one".into(), file)])] {
+                let accepted = event.submit(&ingress, files, None).await.unwrap();
+                assert_eq!(accepted.receipts[0].disposition, Disposition::Accepted);
+                assert_eq!(accepted.receipts[0].repeated, prior.is_some());
+            }
+            let stream = "receive".to_owned();
+            let previous = ingress.checkpoint(stream.clone()).await.unwrap();
+            assert_eq!(previous, prior.map(|n: i32| n.to_string()));
+            if let Some(ts) = prior {
+                let replay = direct(ts).submit(&ingress, vec![], None).await.unwrap();
+                assert!(replay.receipts[0].repeated);
+            }
+            let advance = Advance { stream, previous, checkpoint: next.to_string() };
+            let accepted = direct(next).submit(&ingress, vec![], Some(advance)).await.unwrap();
+            assert_eq!(accepted.receipts[0].disposition, Disposition::Accepted);
+            assert!(!accepted.receipts[0].repeated);
+            let replay = direct(next).submit(&ingress, vec![], None).await.unwrap();
+            assert!(replay.receipts[0].repeated);
+            drop(ingress);
+            gateway.shutdown().await.unwrap();
+        }
     }
 }

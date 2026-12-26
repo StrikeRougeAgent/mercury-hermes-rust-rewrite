@@ -8,3 +8,9 @@ publish = false
 mercury-gateway-core = { path = "../../gateway/core" }
 serde_json = "1"
 uuid = "1"
+
+[dev-dependencies]
+mercury-engine = { path = "../../engine" }
+mercury-gateway-core = { path = "../../gateway/core", features = ["test-support"] }
+tempfile = "3"
+tokio.workspace = true
