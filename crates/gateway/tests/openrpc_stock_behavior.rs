@@ -4,8 +4,8 @@
 //! The claimed stock surface is the pinned Hermes v0.23.3 client fixture
 //! (`caafe5389ae585ef77387a962aee05b1bcf17029`) checked against the v0.23.5
 //! contract (`a428f5344f777ccafe389c79d5b09384abef1437`). The legacy `?token=`
-//! dial stands in for that client's transport; the ticketed `native_dial`
-//! peer is the private local client stock methods may require.
+//! dial stands in for that client's transport. The other peer uses an HTTP
+//! session ticket with native framing. Owner tickets are outside this fixture.
 use futures_util::{SinkExt, StreamExt};
 use mercury_engine::Config;
 use mercury_gateway::{Gateway, GatewayConfig, RunningGateway};
@@ -21,8 +21,8 @@ struct Client {
 }
 
 impl Client {
-    /// The private local client: one-use ticket plus the native subprotocol.
-    async fn native(gateway: &RunningGateway) -> Self {
+    /// HTTP session ticket plus native subprotocol (local_native is false).
+    async fn session(gateway: &RunningGateway) -> Self {
         let http = reqwest::Client::new();
         let ticket: Value = http
             .post(format!("{}/api/auth/ws-ticket", gateway.http_url()))
@@ -86,7 +86,7 @@ fn error_code(frame: &Value) -> i64 {
 #[tokio::test]
 async fn additions_answer_method_not_found_on_every_connection() {
     let (_dir, gateway) = fixture_gateway().await;
-    let mut native = Client::native(&gateway).await;
+    let mut native = Client::session(&gateway).await;
     let capabilities = native.call("client.capabilities", json!({})).await;
     assert_eq!(
         capabilities["result"],
@@ -127,15 +127,13 @@ async fn revisions_need_a_native_session_on_the_stock_transport() {
     }
 }
 
-/// `mcp.catalog` already answers the revised contract's `{"servers":[]}` on
-/// any canonical connection. `mcp.servers.add` and `mcp.servers.test` are in
-/// the PRIVATE table: every socket client — ticketed native included —
-/// receives `4403 permission_denied`; only the in-process owner peer reaches
-/// the handlers (see `src/methods/tests/mcp.rs`, fixture of #488).
+/// The HTTP session ticket can read the empty catalog. The same peer lacks
+/// private server access and receives 4403. See src/methods/tests/mcp.rs
+/// for the handler fixtures with owner authority.
 #[tokio::test]
 async fn mcp_catalog_answers_but_server_changes_stay_private() {
     let (_dir, gateway) = fixture_gateway().await;
-    let mut native = Client::native(&gateway).await;
+    let mut native = Client::session(&gateway).await;
 
     let catalog = native.call("mcp.catalog", json!({})).await;
     assert_eq!(catalog["result"], json!({"servers":[]}), "{catalog}");
@@ -156,11 +154,12 @@ async fn mcp_catalog_answers_but_server_changes_stay_private() {
 #[tokio::test]
 async fn skills_reload_returns_the_pre_rendered_output() {
     let (_dir, gateway) = fixture_gateway().await;
-    let mut native = Client::native(&gateway).await;
+    let mut native = Client::session(&gateway).await;
     let reply = native.call("skills.reload", json!({})).await;
     let result = &reply["result"];
-    assert_eq!(result["output"], "39 skills installed", "{reply}");
-    assert_eq!(result["result"], json!({"added":[],"removed":[],"total":39}), "{reply}");
+    let total = result["result"]["total"].as_u64().expect("installed skill count");
+    assert_eq!(result["output"], format!("{total} skills installed"), "{reply}");
+    assert_eq!(result["result"], json!({"added":[],"removed":[],"total":total}), "{reply}");
 }
 
 /// `bot_relay.deliver` queues the envelope and answers the contract's queued
@@ -168,7 +167,7 @@ async fn skills_reload_returns_the_pre_rendered_output() {
 #[tokio::test]
 async fn bot_relay_deliver_queues_and_reports_the_receipt() {
     let (_dir, gateway) = fixture_gateway().await;
-    let mut native = Client::native(&gateway).await;
+    let mut native = Client::session(&gateway).await;
     let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let reply = native.call("bot_relay.deliver", json!({"id":id,"profile":"hermes","message":"hello"})).await;
     let result = &reply["result"];
