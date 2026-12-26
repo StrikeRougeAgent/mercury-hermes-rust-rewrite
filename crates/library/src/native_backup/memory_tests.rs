@@ -151,27 +151,41 @@ fn recovery_keeps_each_providers_records_and_selection_with_the_source() -> Resu
         assert_eq!(settings(&source)?, source_settings);
         assert_eq!(settings(&target)?, target_settings);
 
-        // An operator can change the destination after a successful restore
-        // but before discovering that the first reply was lost.
-        let target_root = target.root().to_owned();
-        let provider = if mode == "off" { "off" } else { "notes" };
-        ProfileSettings::update(
-            target.root(),
-            json!({"memory_provider":provider}).as_object().unwrap(),
-        )?;
-        fs::write(&active, "Changed after restore")?;
-        fs::write(target.root().join("SOUL.md"), "New persona")?;
-        drop(target);
-        let reopened = Library::open(target_root)?;
-        let retry = reopened.review_native_backup(&archive)?;
-        let replay = reopened.restore_native_backup(&retry)?;
-        assert_eq!(replay.recovery_directory, recovered, "{mode}");
-        assert_eq!(settings(&reopened)?.memory_provider.as_id(), provider);
-        assert_eq!(fs::read_to_string(&active)?, "Changed after restore");
-        assert_eq!(fs::read_to_string(reopened.root().join("SOUL.md"))?, "New persona");
-        assert_eq!(fs::read_to_string(copies.join("memories/USER.md"))?, "Use metric units.");
-        assert_eq!(fs::read_to_string(copies.join("SOUL.md"))?, "Source persona");
+        verify_retry_after_reopen(target, &archive, &recovered, mode)?;
         assert_eq!(settings(&source)?, source_settings);
     }
+    Ok(())
+}
+
+fn verify_retry_after_reopen(
+    target: Library,
+    archive: &Path,
+    recovered: &Path,
+    mode: &str,
+) -> Result<()> {
+    use mercury_engine::settings::ProfileSettings;
+
+    let active = target.root().join("memories/USER.md");
+    let copies = recovered.join("profile");
+    // An operator can change the destination after a successful restore
+    // but before discovering that the first reply was lost.
+    let target_root = target.root().to_owned();
+    let provider = if mode == "off" { "off" } else { "notes" };
+    ProfileSettings::update(
+        target.root(),
+        json!({"memory_provider":provider}).as_object().unwrap(),
+    )?;
+    fs::write(&active, "Changed after restore")?;
+    fs::write(target.root().join("SOUL.md"), "New persona")?;
+    drop(target);
+    let reopened = Library::open(target_root)?;
+    let retry = reopened.review_native_backup(archive)?;
+    let replay = reopened.restore_native_backup(&retry)?;
+    assert_eq!(replay.recovery_directory, recovered, "{mode}");
+    assert_eq!(ProfileSettings::load(reopened.root())?.memory_provider.as_id(), provider);
+    assert_eq!(fs::read_to_string(&active)?, "Changed after restore");
+    assert_eq!(fs::read_to_string(reopened.root().join("SOUL.md"))?, "New persona");
+    assert_eq!(fs::read_to_string(copies.join("memories/USER.md"))?, "Use metric units.");
+    assert_eq!(fs::read_to_string(copies.join("SOUL.md"))?, "Source persona");
     Ok(())
 }
