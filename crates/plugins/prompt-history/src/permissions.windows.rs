@@ -35,6 +35,11 @@ use windows_sys::Win32::{
     },
 };
 
+// Win32 flags form a union, including when masks share bits.
+fn flags(values: &[u32]) -> u32 {
+    values.iter().fold(0, |mask, value| mask | value)
+}
+
 fn check(ok: i32) -> io::Result<()> {
     if ok == 0 {
         return Err(io::Error::last_os_error());
@@ -136,8 +141,8 @@ pub(super) fn create(path: &Path) -> io::Result<File> {
         };
         let handle = CreateFileW(
             name.as_ptr(),
-            GENERIC_READ | GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            flags(&[GENERIC_READ, GENERIC_WRITE]),
+            flags(&[FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_DELETE]),
             &attrs,
             CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL,
@@ -154,7 +159,7 @@ pub(super) fn configure(options: &mut OpenOptions, lock: bool) {
     let write = if lock { GENERIC_WRITE } else { 0 };
     options
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .access_mode(GENERIC_READ | WRITE_DAC | write);
+        .access_mode(flags(&[GENERIC_READ, WRITE_DAC, write]));
 }
 
 fn private(file: &File, user: &User) -> io::Result<bool> {
@@ -170,17 +175,16 @@ fn private(file: &File, user: &User) -> io::Result<bool> {
         status(GetSecurityInfo(
             file.as_raw_handle(),
             SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            flags(&[OWNER_SECURITY_INFORMATION, DACL_SECURITY_INFORMATION]),
             &mut owner,
             ptr::null_mut(),
             &mut acl,
             ptr::null_mut(),
             &mut sd,
         ))?;
-        let result = if owner.is_null() || EqualSid(user.sid(), owner) == 0 {
-            Err(ErrorKind::PermissionDenied.into())
-        } else {
-            single_owner(sd, acl, user.sid())
+        let result = match ptr::NonNull::new(owner) {
+            Some(owner) if EqualSid(user.sid(), owner.as_ptr()) != 0 => single_owner(sd, acl, user.sid()),
+            _ => Err(ErrorKind::PermissionDenied.into()),
         };
         LocalFree(sd);
         result
@@ -202,7 +206,8 @@ unsafe fn single_owner(sd: *mut std::ffi::c_void, acl: *mut ACL, sid: PSID) -> i
             return Ok(false);
         }
         check(GetAce(acl, 0, &mut entry))?;
-        let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
+        let ace = ptr::NonNull::new(entry.cast::<ACCESS_ALLOWED_ACE>())
+            .ok_or(ErrorKind::InvalidData)?.as_ptr();
         Ok(u32::from((*ace).Header.AceType) == ACCESS_ALLOWED_ACE_TYPE
             && (*ace).Header.AceFlags == 0
             && (*ace).Mask == FILE_ALL_ACCESS
@@ -220,7 +225,7 @@ pub(super) fn protect(file: &File) -> io::Result<()> {
             status(SetSecurityInfo(
                 file.as_raw_handle(),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                flags(&[DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION]),
                 ptr::null_mut(),
                 ptr::null_mut(),
                 acl.as_ptr().cast(),
@@ -239,6 +244,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_calls_and_overlapping_access_flags_are_preserved() {
+        assert!(check(0).is_err());
+        check(1).unwrap();
+        assert_eq!(status(5).unwrap_err().raw_os_error(), Some(5));
+        status(0).unwrap();
+        assert_eq!(flags(&[GENERIC_READ, GENERIC_WRITE, GENERIC_READ]), 0xc000_0000);
+        assert_eq!(flags(&[FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_DELETE]), 7);
+    }
+
+    #[test]
     fn replacement_stays_private_and_linked_files_are_refused() -> io::Result<()> {
         let user = User::current()?;
         let dir = tempfile::tempdir()?;
@@ -246,11 +261,28 @@ mod tests {
         for _ in 0..2 {
             let file = tempfile::Builder::new().make_in(dir.path(), create)?;
             assert!(private(file.as_file(), &user)?);
+            let _peer = OpenOptions::new().read(true).write(true).open(file.path())?;
             file.persist(&path)?;
             assert!(private(&File::open(&path)?, &user)?);
         }
         std::fs::hard_link(&path, dir.path().join("alias"))?;
         assert!(protect(&File::open(&path)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unrelated_sid_cannot_claim_the_history_file() -> io::Result<()> {
+        use windows_sys::Win32::Security::{CreateWellKnownSid, WinWorldSid};
+        let mut user = User::current()?;
+        let file = tempfile::Builder::new().make(create)?;
+        let mut bytes = SECURITY_MAX_SID_SIZE;
+        let mut sid = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
+        // SAFETY: the SID buffer stays live for the comparison and holds the maximum SID.
+        unsafe {
+            check(CreateWellKnownSid(WinWorldSid, ptr::null_mut(), sid.as_mut_ptr().cast(), &mut bytes))?;
+        }
+        user.token.User.Sid = sid.as_mut_ptr().cast();
+        assert_eq!(private(file.as_file(), &user).unwrap_err().kind(), ErrorKind::PermissionDenied);
         Ok(())
     }
 

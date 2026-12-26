@@ -305,8 +305,8 @@ impl Connection {
     /// History is bound to this private socket. Never reconnect or retry it on another route.
     #[cfg(feature = "prompt-history")]
     pub(super) async fn recall_request(&self, method: &str, params: Value) -> Option<Value> {
-        if !matches!(self.route, Route::Local) || !self.is_open() { return None; }
-        self.client.request(method, params).await.ok()
+        if !matches!(self.route, Route::Local) { return None; }
+        self.ask_open(method, params).await.ok()
     }
     /// Ask over the socket this connection already holds. Unlike `request`, a closed socket is
     /// refused rather than dialed: reading a machine's version must never wake it.

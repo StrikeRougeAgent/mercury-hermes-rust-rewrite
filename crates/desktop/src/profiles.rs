@@ -827,5 +827,14 @@ fn the_soul_editor_loads_and_saves_a_named_profile() {
         assert!(app.profiles.error.is_none());
     });
 }
+#[cfg(all(test, feature = "prompt-history"))]
+pub(crate) fn show_other_agent_settings(app: &mut Mercury, library: mercury_library::Library) {
+    app.screen = super::Screen::Profiles;
+    app.profiles.open_agent("other".into(), library);
+    app.profiles.selected = Some("other".into());
+    app.profiles.settings = Some(Section::Model);
+    assert!(owner_active(app));
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

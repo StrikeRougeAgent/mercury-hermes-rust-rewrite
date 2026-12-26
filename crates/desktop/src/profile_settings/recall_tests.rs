@@ -220,6 +220,7 @@ async fn owner_change_disconnect_and_opt_out_invalidate_replies_and_prior_clicks
 fn unsupported_and_half_implemented_gateways_cannot_receive_prompts() {
     for methods in [
         json!([]),
+        json!(["rpc.discover", "prompt.history.add"]),
         json!(["prompt.history.add"]),
         json!(["prompt.history.list"]),
     ] {
@@ -518,7 +519,71 @@ async fn passive_settings_and_late_save_actions_cannot_change_the_active_owner()
         let _ = crate::profile_settings::recall_action(app, Action::Saved(path, id, true));
         assert!(app.profile_settings.recall.saving());
     }
-    let _ = crate::profile_settings::recall_action(app, Action::Saved(root, generation, true));
+    app.banner = None;
+    let _ = crate::profile_settings::recall_action(app, Action::Saved(root.clone(), Uuid::new_v4(), false));
+    assert!(app.banner.is_none(), "a stale failure cannot show an error");
+    let _ = crate::profile_settings::recall_action(app, Action::Saved(root.clone(), generation, true));
     assert!(!app.profile_settings.recall.saving());
+    assert!(app.banner.is_none());
+    app.profile_settings.recall.saving = Some(generation);
+    // An owner save can settle while a different agent's settings are visible.
+    crate::profiles::show_other_agent_settings(app, mercury_library::Library::open(other.path().to_owned()).unwrap());
+    let _ = app.update(recall_message(Action::Saved(root, generation, false)));
+    assert!(!app.profile_settings.recall.saving());
+    assert!(app.banner.as_ref().unwrap().text.contains("Could not change prompt suggestions"));
+    window.dispatch(Message::Close);
+}
+
+#[test]
+fn recall_refresh_is_scoped_and_prompt_text_never_reaches_debug() {
+    use crate::profile_settings::refresh_recall;
+    let action = Action::Loaded(Uuid::new_v4(), Some(vec![SECRET.into()]));
+    assert_eq!(format!("{action:?}"), "PromptRecall([redacted])");
+    for message in [Message::SyncTick, Message::Send, recall_message(action)] {
+        assert!(refresh_recall(&message));
+    }
+    assert!(!refresh_recall(&Message::Close));
+}
+
+#[tokio::test]
+async fn recall_requires_the_same_open_socket_and_local_root() {
+    if !in_isolated_profile() { return; }
+    let (_gateway, _owner) = fixture().await;
+    let mut window = enabled_window().await;
+    let app = &mut window.app;
+    let conn = app.chat.connection().unwrap();
+    let root = app.library.as_ref().unwrap().root().to_owned();
+    let consent = app.profile_settings.recall.consent.unwrap();
+    let (sender, socket) = watch::channel(ConnectionState::Open);
+    let binding = Binding { connection: Arc::downgrade(&conn), socket: socket.clone() };
+    assert!(binding.current(&conn));
+    let other = enabled_window().await;
+    assert!(!binding.current(&other.app.chat.connection().unwrap()));
+    sender.send(ConnectionState::Open).unwrap();
+    assert!(!binding.current(&conn));
+    assert!(retrieve(conn.clone(), socket, consent, None).await.is_none());
+
+    let state = &mut app.profile_settings.recall;
+    let wrong = tempfile::tempdir().unwrap();
+    assert_eq!(state.sync(Some(wrong.path()), Some(conn.clone()), false).units(), 0);
+    assert!(state.binding.is_none() && state.entries.is_empty());
+    assert_eq!(state.consent, Some(consent));
+    assert!(state.sync(Some(&root), Some(conn.clone()), false).units() > 0);
+    let _ = state.sync(None, None, false);
+    assert!(state.binding.is_none());
+    assert!(state.enabled());
+
+    app.profile_settings.recall = State::default();
+    assert_eq!(crate::profile_settings::sync_recall(app, false).units(), 0);
+    assert!(crate::profile_settings::sync_recall(app, true).units() > 0);
+    assert!(app.profile_settings.recall.enabled());
+    let (_tx, stable) = watch::channel(ConnectionState::Open);
+    conn.close();
+    let closed = Binding { connection: Arc::downgrade(&conn), socket: stable.clone() };
+    assert!(!closed.current(&conn));
+    assert!(retrieve(conn.clone(), stable, consent, None).await.is_none());
+    let state = &mut app.profile_settings.recall;
+    assert_eq!(state.sync(Some(&root), Some(conn), false).units(), 0);
+    assert!(state.binding.is_none());
     window.dispatch(Message::Close);
 }
