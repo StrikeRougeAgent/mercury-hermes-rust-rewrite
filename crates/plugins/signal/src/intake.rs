@@ -418,7 +418,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod owner_tests {
+pub(crate) mod owner_tests {
     use super::*;
     use mercury_engine::CancellationToken;
     use mercury_gateway_core::messaging::*;
@@ -426,7 +426,7 @@ mod owner_tests {
     use tokio::sync::mpsc;
 
     #[derive(Clone)]
-    struct Fixture(mpsc::UnboundedSender<Ingress>);
+    pub(crate) struct Fixture(pub(crate) mpsc::UnboundedSender<Ingress>);
 
     impl AdapterFactory for Fixture {
         fn descriptor(&self) -> Descriptor {

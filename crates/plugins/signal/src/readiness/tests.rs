@@ -18,6 +18,8 @@ use std::{
     },
 };
 
+mod intake;
+
 const ACI: &str = "01234567-89ab-4def-8123-0123456789ab";
 const NUMBER: &str = "+15550100";
 
@@ -50,6 +52,7 @@ struct Fixture {
     loaded: Mutex<bool>,
     streams: Mutex<Vec<mpsc::UnboundedSender<Bytes>>>,
     opened: AtomicUsize,
+    resumed: Mutex<Option<String>>,
     lists: AtomicUsize,
 }
 
@@ -81,7 +84,8 @@ async fn rpc(State(daemon): Shared, Json(request): Json<Value>) -> Reply {
     Json(reply).into_response()
 }
 
-async fn events(State(daemon): Shared, Query(query): Query<BTreeMap<String, String>>) -> Reply {
+async fn events(State(daemon): Shared, Query(query): Query<BTreeMap<String, String>>, headers: axum::http::HeaderMap) -> Reply {
+    *daemon.resumed.lock().unwrap() = headers.get("last-event-id").map(|v| v.to_str().unwrap().to_owned());
     assert_eq!(query["account"], ACI);
     if !*daemon.linked.lock().unwrap() {
         return Status::BAD_REQUEST.into_response();
