@@ -85,6 +85,14 @@ OpenCode Go entitlement failures are reported as-is: a rejected key, a workspace
 
 Command Code publishes no usage or balance API, so the Go-style meters are not shown; billing and usage live in Command Code Studio (`https://commandcode.ai/studio`). A `403 upgrade_required` is surfaced with that link.
 
+## See your Nous Portal billing
+
+Sign in to Nous Portal and open **Settings → Billing** to read the balance, spending cap and other details your role can see. **Usage** in the sidebar and `/usage` open the same page. Mercury reads the details when you choose **Refresh billing details**. The page has no purchase or payment action. **Manage billing in Nous Portal** opens your browser.
+
+If Portal cannot answer, the page says the balance is unknown. An account or role without billing access gets its own message, and so does a sign-in that Portal no longer accepts. Reopening Settings on Billing checks the current sign-in before showing a balance. A reply for a previous sign-in is discarded.
+
+The Desktop `portal-billing` feature includes this page and the one-time free-tier offer. It is on by default. A build without it makes no billing request and shows neither the page, `/subscription`, `/topup` nor the offer. **Usage** then opens the model settings. Portal sign-in, provider setup and chat work the same in both builds.
+
 ## Find your chats
 
 To bring chats over from Hermes, open **Import sessions**, choose your `state.db` and select **Read history**. Use **Import all** or search and choose **Import matching**. See [Switch from Hermes](migrate-to-mercury.md) for the local chat command and what gets copied.

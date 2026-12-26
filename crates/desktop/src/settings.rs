@@ -29,6 +29,22 @@ pub(super) enum View {
     CustomEndpoints, Chat, Workspace, Safety, Memory, Advanced, Sessions, Appearance, Shortcuts, Notifications, Gateways, Teams, Backup, Voice, About, Vault, Billing,
 }
 
+impl View {
+    /// Where Usage leads: account billing, or the model page with its usage meters without the plugin.
+    pub(super) fn usage() -> Self {
+        if super::billing_plugin::AVAILABLE { Self::Billing } else { Self::Models }
+    }
+}
+
+/// The settings button restores the selected page without a SettingsView message.
+pub(super) fn reopen(app: &mut Mercury) -> iced::Task<Message> {
+    app.portal_connected = mercury_engine::portal::is_available();
+    if app.settings_view == View::Billing {
+        return super::billing::update(app, super::billing::Action::Refresh);
+    }
+    iced::Task::none()
+}
+
 pub(super) fn provider(app: &Mercury) -> Element<'_, Message> {
     page_frame(responsive(move |size| shell(app, size.width, false)))
 }
@@ -240,6 +256,7 @@ fn navigation<'a>(app: &'a Mercury, view: View, importing: bool) -> Element<'a, 
         (View::Advanced, "Advanced", "settings", "runtime output keep awake"),
         (View::Vault, "Credential Vault", "key", "password login credential domain"),
         (View::Notifications, "Notifications", "bell", "approval needed response ready turn failed mute sounds"),
+        #[cfg(feature = "portal-billing")]
         (View::Billing, "Billing", "card", "account credit balance spending payment method"),
     ] { nav = push(nav, glyph, name, keywords, !importing && view == page, false, Message::SettingsView(page)); }
     let providers = matches!(view, View::Accounts | View::ApiKeys | View::CustomEndpoints);

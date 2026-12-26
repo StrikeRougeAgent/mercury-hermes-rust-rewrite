@@ -5653,6 +5653,7 @@ dependencies = [
  "mercury-library",
  "mercury-local-prompt-history-plugin",
  "mercury-onboarding-plugin",
+ "mercury-portal-billing-plugin",
  "mercury-reliquary-plugin",
  "mercury-telegram",
  "mercury-video-plugin",
@@ -5974,6 +5975,13 @@ version = "0.5.0"
 [[package]]
 name = "mercury-pdf-plugin"
 version = "0.5.0"
+
+[[package]]
+name = "mercury-portal-billing-plugin"
+version = "0.5.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "mercury-python-host"

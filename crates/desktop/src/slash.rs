@@ -153,6 +153,7 @@ pub(super) fn items(app: &Mercury) -> Vec<Item> {
             || (!query.is_ascii() && tr(description).contains(&query))
     })
         .map(|(name, _, description, _)| Item { name: (*name).into(), description: tr(description).into(), group: "Commands" }).collect();
+    out.retain(|item| crate::billing_plugin::offers(&item.name, crate::billing_plugin::AVAILABLE));
     out.extend(app.slash.catalog.iter().filter(|item| item.name[1..].to_lowercase().starts_with(&query)).cloned());
     if let Some(library) = &app.library && let Ok(status) = mercury_engine::skill_catalog::status(library.root()) {
         let mut skills: Vec<Item> = status.installed.iter().filter(|id| !status.disabled.contains(*id))
@@ -572,7 +573,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
         Some("/handoff") => { clear(app); app.update(Message::Navigate(Screen::Messaging)) }
         Some("/journey") | Some("/memory") => { clear(app); app.update(Message::SettingsView(settings::View::Memory)) }
         Some("/rollback") => { clear(app); app.update(Message::SettingsView(settings::View::Safety)) }
-        Some("/subscription") | Some("/topup") | Some("/usage") => { clear(app); app.update(Message::SettingsView(settings::View::Billing)) }
+        Some(name @ ("/subscription" | "/topup" | "/usage")) => { clear(app); usage_page(app, name) }
         Some("/profile") => { clear(app); app.update(Message::Bot(super::bots::Action::Roster(true))) }
         Some("/pause") => {
             clear(app);
@@ -622,6 +623,15 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
         }
     };
     Some(task)
+}
+
+/// `/usage`, `/subscription` and `/topup` open a page. The last two exist only for Portal billing.
+fn usage_page(app: &mut Mercury, command: &str) -> Task<Message> {
+    if crate::billing_plugin::offers(command, crate::billing_plugin::AVAILABLE) {
+        return app.update(Message::SettingsView(settings::View::usage()));
+    }
+    app.note(tr(crate::billing_plugin::ABSENT));
+    Task::none()
 }
 
 fn archive_query(scope: &super::ArchiveScope, arg: &str, command: &str) -> serde_json::Value {
