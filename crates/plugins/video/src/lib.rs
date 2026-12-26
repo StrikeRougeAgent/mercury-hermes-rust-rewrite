@@ -47,7 +47,7 @@ async fn decode(
             "-enable_drefs","0","-use_absolute_path","0","-t","12","-i"])
         .arg(&path)
         .args(["-map","0:V:0","-an","-sn","-dn","-vf",
-            "setpts=PTS-STARTPTS,select='isnan(prev_selected_t)+gte(t-prev_selected_t,2)',scale=512:288:force_original_aspect_ratio=decrease,pad=512:288:(ow-iw)/2:(oh-ih)/2,setsar=1",
+            "setpts=PTS-STARTPTS,select='isnan(prev_selected_t)+gt(floor(t/2),floor(prev_selected_t/2))',scale=512:288:force_original_aspect_ratio=decrease,pad=512:288:(ow-iw)/2:(oh-ih)/2,setsar=1",
             "-fps_mode","passthrough","-frames:v","6","-threads","1","-pix_fmt","rgb24","-f","rawvideo","pipe:1"]);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);

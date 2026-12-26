@@ -8,10 +8,13 @@ use tokio::{
         BufReader,
     },
     process::{Child, ChildStdin, ChildStdout},
+    task::JoinHandle,
     time::timeout,
 };
 const LIMIT: usize = 16 * 1024 * 1024;
 const START: Duration = Duration::from_secs(20);
+const STDERR_LIMIT: usize = 4096;
+const STDERR_WAIT: Duration = Duration::from_millis(500);
 
 async fn write_frame(
     w: &mut (impl AsyncWrite + Unpin),
@@ -49,6 +52,39 @@ async fn read_line(r: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
     );
     Ok(serde_json::from_slice(&data)?)
 }
+/// Core reports a refusal on stderr and exits without answering. Keep a bounded head of
+/// it for the caller, and keep draining until EOF so a verbose Core never blocks on a
+/// full pipe or gets EPIPE because the read end closed early.
+async fn stderr_tail(mut stderr: impl AsyncRead + Unpin) -> String {
+    let mut text = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        match stderr.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let room = STDERR_LIMIT - text.len();
+                text.extend_from_slice(&chunk[..read.min(room)]);
+            }
+        }
+    }
+    String::from_utf8_lossy(&text).into_owned()
+}
+
+async fn stderr_reported(stderr: JoinHandle<String>) -> String {
+    match timeout(STDERR_WAIT, stderr).await {
+        Ok(Ok(text)) => text,
+        _ => String::new(),
+    }
+}
+
+fn core_failure(error: anyhow::Error, said: &str) -> anyhow::Error {
+    let said = said.trim();
+    if said.is_empty() {
+        return error;
+    }
+    anyhow::anyhow!("{error:#}: Herdr Core reported: {said}")
+}
+
 pub struct Connection {
     _child: Child,
     input: ChildStdin,
@@ -64,15 +100,22 @@ impl Connection {
             .context("Could not start pinned Herdr Core 0.1.22")?;
         let input = child.stdin.take().context("Herdr stdin unavailable")?;
         let output = BufReader::new(child.stdout.take().context("Herdr stdout unavailable")?);
+        let stderr = tokio::spawn(stderr_tail(
+            child.stderr.take().context("Herdr stderr unavailable")?,
+        ));
         let mut this = Self {
             _child: child,
             input,
             output,
             framed: false,
         };
-        let hello = this
+        let hello = match this
             .call("hello", json!({"generation":1,"framed":framed}))
-            .await?;
+            .await
+        {
+            Ok(hello) => hello,
+            Err(error) => return Err(core_failure(error, &stderr_reported(stderr).await)),
+        };
         ensure!(
             hello["generation"] == 1 && hello["version"] == VERSION,
             "Herdr Core must be {VERSION} (generation 1)"
@@ -205,5 +248,61 @@ impl Input {
             &u32::try_from(n)?.to_le_bytes(),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_core_refusal_text_is_kept_and_bounded() {
+        assert_eq!(
+            stderr_tail(&b"socket path too long\n"[..]).await,
+            "socket path too long\n"
+        );
+        let long = vec![b'e'; 5000];
+        let text = stderr_tail(&long[..]).await;
+        assert_eq!(text.len(), 4096, "only a bounded head is kept");
+        assert!(text.bytes().all(|byte| byte == b'e'));
+    }
+
+    #[tokio::test]
+    async fn the_stderr_reader_keeps_draining_after_its_bounded_head() {
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let reader = tokio::spawn(stderr_tail(reader));
+        let first = vec![b'a'; 5000];
+        tokio::time::timeout(Duration::from_secs(5), writer.write_all(&first))
+            .await
+            .expect("the head reader must drain while the pipe stays open")
+            .unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::timeout(Duration::from_secs(5), writer.write_all(b"after the limit"))
+            .await
+            .expect("a later write must still reach a drained pipe")
+            .unwrap();
+        drop(writer);
+        let text = tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .expect("the reader must finish at EOF")
+            .unwrap();
+        assert_eq!(text.len(), 4096, "only a bounded head is kept");
+        assert!(text.bytes().all(|byte| byte == b'a'), "the head is the first bytes");
+    }
+
+    #[tokio::test]
+    async fn a_reported_refusal_reaches_the_error_without_empty_noise() {
+        let said = stderr_reported(tokio::spawn(async { "no socket here".to_owned() })).await;
+        assert_eq!(said, "no socket here");
+        let error = core_failure(
+            anyhow::anyhow!("Incomplete or excessive Herdr response"),
+            &said,
+        );
+        assert_eq!(
+            error.to_string(),
+            "Incomplete or excessive Herdr response: Herdr Core reported: no socket here"
+        );
+        let quiet = core_failure(anyhow::anyhow!("Incomplete or excessive Herdr response"), " \n");
+        assert_eq!(quiet.to_string(), "Incomplete or excessive Herdr response");
     }
 }

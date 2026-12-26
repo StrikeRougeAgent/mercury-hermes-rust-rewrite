@@ -145,3 +145,54 @@ async fn a_user_shell_starts_without_the_oom_prefix() -> Result<()> {
     assert_eq!(runs[0]["params"]["argv"].as_array().map(Vec::len), Some(1), "{runs:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn a_core_refusal_reaches_its_caller_through_the_connection_error() -> Result<()> {
+    let profile = tempfile::tempdir()?;
+    let mut core = Core::new(profile.path())?;
+    core.binary = "/bin/sh".into();
+    fs::write(
+        core.profile.join("terminal-host/connect"),
+        "#!/bin/sh\nprintf '%s\\n' 'the socket path for session \"hm-x\" is too long here (180 bytes; this system allows 103)' >&2\nexit 2\n",
+    )?;
+    let error = wire::Connection::open(&core, false)
+        .await
+        .err()
+        .context("Core refusal was lost")?;
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("the socket path for session \"hm-x\" is too long here"),
+        "{text}"
+    );
+    assert!(text.contains("Herdr Core reported:"), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_long_profile_hands_the_core_command_a_short_hc_socket() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let core = Core::new(folder.path())?;
+    let command = core.command()?;
+    let socket = command
+        .as_std()
+        .get_envs()
+        .find(|(key, _)| *key == std::ffi::OsStr::new("HC_SOCKET"))
+        .and_then(|(_, value)| value)
+        .map(PathBuf::from);
+    let runtime = socket::runtime_dir(
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        &socket::run_user_dir(unsafe { libc::getuid() }),
+    );
+    match socket {
+        Some(path) => {
+            assert!(socket::fits(&path, socket::socket_limit()), "{path:?}");
+            let session = &core.session;
+            assert_eq!(path, PathBuf::from(format!("/tmp/mercury-{session}/{session}.sock")));
+        }
+        None => assert!(
+            runtime.is_some() || socket::run_user_dir(unsafe { libc::getuid() }).is_dir(),
+            "a long profile without a runtime directory must get HC_SOCKET"
+        ),
+    }
+    Ok(())
+}

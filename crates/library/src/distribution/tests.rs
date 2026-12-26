@@ -1710,6 +1710,45 @@ fn an_install_from_a_repository_clones_it() {
 }
 
 #[test]
+fn a_distribution_cannot_install_or_replace_child_profiles() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = directory(temp.path(), "source");
+    write_files(&source, &[
+        ("distribution.yaml", "name: parent\ndistribution_owned: [PROFILES, docs, config.yaml]\n"),
+        ("profiles/unrequested/config.yaml", SECRET),
+        ("docs/profiles/example.txt", "authored example"),
+        ("config.yaml", "model: first\n"),
+    ]);
+    let library = Library::open(temp.path().join("receiver")).unwrap();
+    let report = install(&library, &source);
+    let home = library.profile_path("parent").unwrap();
+    assert!(!home.join("profiles/unrequested").exists());
+    assert_eq!(report.excluded, ["profiles"]);
+    assert_eq!(fs::read_to_string(home.join("docs/profiles/example.txt")).unwrap(), "authored example");
+
+    let child = Library::open(&home).unwrap().create_profile("child").unwrap().path;
+    let id = identity_of(&child);
+    write_files(&child, &[("config.yaml", "model: local\n")]);
+    let manifest = format!(
+        "name: parent\nversion: 2.0.0\ndistribution_owned: [config.yaml, profiles/child/config.yaml, profiles/child/{IDENTITY_FILE}]\n"
+    );
+    write_files(&source, &[
+        ("distribution.yaml", &manifest),
+        ("config.yaml", "model: second\n"),
+        ("profiles/child/config.yaml", SECRET),
+        (&format!("profiles/child/{IDENTITY_FILE}"), r#"{"id":"foreign"}"#),
+    ]);
+    let report = library.update_distribution("parent", true).unwrap();
+    assert_eq!(fs::read_to_string(home.join("config.yaml")).unwrap(), "model: second\n");
+    assert_eq!(fs::read_to_string(child.join("config.yaml")).unwrap(), "model: local\n");
+    assert_eq!(identity_of(&child), id);
+    assert_eq!(report.written, ["config.yaml"]);
+    assert!(report.excluded.contains(&"profiles/child/config.yaml".to_owned()));
+    assert!(!format!("{report:?}").contains(SECRET));
+    assert_eq!(ownership_of("PrOfiLes/child/SOUL.md"), Ownership::Preserved);
+}
+
+#[test]
 fn a_declared_root_the_installer_owns_is_reported_and_never_written() {
     let temporary = tempfile::tempdir().unwrap();
     let source = directory(temporary.path(), "source");

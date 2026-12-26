@@ -635,6 +635,22 @@ Events use `{"jsonrpc":"2.0","method":"event","params":{"type":"message.delta","
 
 When a turn reaches inference, `message.complete` and its durable receipt include a `route` object with the effective `provider` scope and `model`. CLIProxyAPI routes also report their group and wire when applicable. The reported route can reflect a fallback from the saved primary selection.
 
+## Stock client OpenRPC changes (56b897886c)
+
+The pinned client surface is Hermes v0.23.3 at `caafe5389ae585ef77387a962aee05b1bcf17029` (the stock `?token=` WebSocket dial) checked against the v0.23.5 contract at `a428f5344f777ccafe389c79d5b09384abef1437`; the upstream audit range runs through `56b897886c`. [The router fixture](tests/openrpc_stock_behavior.rs) exercises every row over the stock `?token=` connection and with a one-use HTTP session ticket from `POST /api/auth/ws-ticket`. The latter uses `native_dial` with `local_native = false`. An owner ticket grants different authority and is outside this comparison. The additions return `-32601` (`method_not_found`) and the revisions return `4001` (`unsupported_control`) on stock. The two `4403` results apply to the HTTP session peer only. No entry is a disabled-plugin operation.
+
+| Method | Change | Request shape (`params`) | Observed reply | Owner |
+| --- | --- | --- | --- | --- |
+| `client.activity` | addition | `{sessions[], idle_seconds, basis, can_alert?, away?}` | `-32601` on stock and HTTP session. `client.capabilities` answers `{server_requests:[],declines_not_shown:false,canonical_clarify_batch:false}` with no `client_activity` flag, so a stock client would not send it. | #320 |
+| `groups.members.update` | addition | `{profile?, room_id, event_id, expected_revision, members[]}` | `-32601` on stock and HTTP session; not in the pinned contract or `METHODS`. | #300 |
+| `shared_metrics.desktop_connections` | addition | `{profile?, day, inventory?, used_kinds?, used_count?, switches?}` | `-32601` on stock and HTTP session; other `shared_metrics.*` names are pinned but this one is not implemented. | #295 |
+| `vault.update` | addition | `{profile?, id, label?, origin?, secret?}` | `-32601` on stock and HTTP session; `vault.add`/`list`/`lock`/`remove`/`preview.fill`/`source.set`/`sources` are pinned, `vault.update` is not implemented. | #288 |
+| `bot_relay.deliver` | revision | `{profile?, message, id, session_id?, author?, notification_category?}` (Mercury also accepts `from_profile`/`from_handle`/`from_connection`) | Stock `?token=`: `4001`. HTTP session: `{status:"queued", delivery_id, profile_home, session_id:""}` — `session_id` stays empty while no Bot Chat admission exists; `id` outside 32–64 lowercase hex answers `4090`, an unknown profile `4092`. | #325 |
+| `mcp.catalog` | revision | `{profile?}` | Stock `?token=`: `4001`. HTTP session: `{servers:[]}` — already the revised contract's deprecated empty answer; the bundled catalog is gone. | — (conforms) |
+| `mcp.servers.add` | revision | `{profile?, name, preset?, config?, bearer_token?}` | Stock `?token=`: `4001`; HTTP session: `4403` (`PRIVATE`). Handler shape (in-process peer, `src/methods/tests/mcp.rs`): `{ok:true, name, server:{…}}`; a preset alone answers `4063` "Unknown MCP preset" (the catalog is empty) and `stdio` is deferred. | — (conforms) |
+| `mcp.servers.test` | revision | `{profile?, name, refresh?}` | Stock `?token=`: `4001`; HTTP session: `4403` (`PRIVATE`). Handler shape (`src/methods/tests/mcp.rs`, #488): `{ok, tools, error, oauth_needed}` from a cold probe — `refresh` is accepted but ignored; unknown names answer `4064`, disabled servers `ok:false` without probing. | — (conforms) |
+| `skills.reload` | revision | `{session_id?, profile?}` | Stock `?token=`: `4001`. HTTP session: `{output:"N skills installed", result:{added:[], removed:[], total:N}}`. Gap vs the revised schema: `result.unchanged` and `result.commands` are absent (skills are read per turn, so nothing is cached to diff). | #290 |
+
 ## Prompt cache maintenance
 
 Each profile served by `gateway host` inherits the host's optional optimization plugin. Before a paid refresh the engine reloads the selected profile. A change to the model's routing rule or secret redaction makes the previous prompt ineligible.
@@ -1079,6 +1095,21 @@ Mercury enqueues protected source capture after committing the verified transcri
 ## Nous free tier
 
 A native client with profile-wide access can read `free_tier.status`. The private profile client can also receive an active browser challenge, provision the free tier, acknowledge its notice, and report the challenge result. [Free-tier dispatch](src/methods.rs)
+
+## Owner prompt history
+
+Build the gateway and Desktop with the optional `prompt-history` Cargo feature. Desktop forwards it to its bundled gateway. Enable **Suggest sent prompts** in [Chat settings](../../docs/first-chat.md#reuse-a-prompt-in-another-local-chat) for each local profile that should participate. The feature is off by default. Neither method appears in `rpc.discover` without both the plugin and an active local opt-in.
+
+Only the private native owner of the mounted profile can use these calls. A remote login, bot, member, scoped session or peer route cannot borrow that access. The gateway checks any supplied `profile` or `profile_id`. Clients cannot supply a path or select a different owner.
+
+| Method | Request | Reply |
+| --- | --- | --- |
+| `prompt.history.list` | `{}` | `{"entries":["most recent","older"]}` |
+| `prompt.history.add` | `{"text":"owner-entered prompt"}` | `{"ok":true}` after a write, or `{"ok":false}` for blank or credential-shaped text |
+
+The private client can also supply the current opt-in UUID as `generation` on either request. A change to that value invalidates outstanding requests. The gateway rejects unexpected fields, non-string text and prompts over 2,000 Unicode characters. Desktop only records acknowledged composer sends. It never scans transcripts, unsent drafts, model responses or tool results to build suggestions.
+
+The [plugin](../plugins/prompt-history/src/lib.rs) reads prompt_toolkit multiline records from `.hermes_history` under the profile root. It filters imported and new entries independently of chat redaction settings. On a successful append it keeps the newest occurrence of each eligible entry, up to 1,000 entries and 2 MiB, and replaces the file atomically. An oversized file is read from the tail, discarding the partial leading record. On Unix, the store requires a regular file belonging to the current user with one link and enforces mode `0600`. On Windows it rejects reparse points, extra links and files owned by another account. The temporary file starts with an owner-only [protected access list](https://learn.microsoft.com/en-us/windows/win32/api/aclapi/nf-aclapi-setsecurityinfo). The plugin verifies permissions before reading or writing. Disabling suggestions preserves the file for other clients. A named-profile export can carry `.hermes_history`, but it omits the consent and lock files. Imports discard those files even in nested profiles and require a new opt-in on the receiving device.
 
 ## Search saved session history
 

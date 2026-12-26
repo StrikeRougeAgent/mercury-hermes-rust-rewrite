@@ -64,9 +64,12 @@ async fn branch_project_rewind_and_terminal_survive_a_window_reopen() {
     assert_eq!(window.app.history.turns.len(), 2);
     window.app.draft_files.pending = 1;
     window.send("/rewind 0");
+    assert!(
+        window.app.banner.as_ref().is_some_and(|b| b.text.contains("Adding attachment")),
+        "a pending attachment holds the rewind edit and says why"
+    );
+    assert_eq!(window.app.history.turns.len(), 2);
     window.app.draft_files.pending = 0;
-    window.send("/rewind confirm");
-    assert!(window.app.banner.as_ref().is_some_and(|b| b.text.contains("Preview a rewind")));
     window.send("/rewind 1");
     window.until(|app| app.banner.as_ref().is_some_and(|banner| banner.text.contains("/rewind confirm"))).await;
     window.send("/rewind 2");

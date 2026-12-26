@@ -71,7 +71,7 @@ A named-profile archive stores file modification times to whole seconds, includi
 
 A named-profile archive records which private workspace belongs to each session. Importing the profile in a different data directory restores those paths into the imported copy, even when the original is still present. A working directory selected outside that session keeps its saved path. Archives created before this ownership record use the existing path recovery rules.
 
-Pending desktop links, the handoff lock and desktop recovery records stay on the source device. Named-profile imports discard these entries from older archives, including those in nested profiles. Files with the same names inside a project are preserved.
+Pending desktop links, the handoff lock, desktop recovery records and the prompt recall consent and lock files stay on the source device. Named-profile imports discard these entries from older archives, including those in nested profiles. Files with the same names inside a project are preserved.
 
 Earlier versions kept a `conversation.json` per chat, `library.json` and `cron/jobs.json`. A chat
 moves when its owner next opens it, the catalog when the library opens, and routines at their next
@@ -419,7 +419,8 @@ println!("wrote {:?}, kept {:?}", report.written, report.kept);
 | `config.yaml` | Overridden | Written | Kept once the profile has one; `force_config` takes the author's copy |
 | `cron/jobs.json` | Managed | Merged by job id, stored trimmed; a newly shipped job arrives paused | Same, and each job keeps the installer's enabled or paused state and run record |
 | `skills/<category>/<name>/` | Managed | Staged as a complete folder | Refresh pristine files, retire unchanged removed files and keep local additions and edits. Refuse a collision with another installed skill before writing. |
-| `memories/`, `sessions/`, `logs/`, `workspace/`, `home/`, `backups/`, `uploads/`, `cache/`, `local/`, `plugin-data/`, `state-snapshots/` | Preserved | Never read | Never touched |
+| `memories/`, `sessions/`, `logs/`, `plans/`, `workspace/`, `home/`, `backups/`, `uploads/`, `cache/`, `local/`, `plugin-data/`, `state-snapshots/` | Preserved | Never read | Never touched |
+| `profiles/` and its children | Preserved | No child profiles installed | Child identities, configuration and data stay local even with `force_config` |
 | `.env`, `auth.json`, `accounts-oauth.json`, `.mercury-storage-key` and its `.lock`, and `state.db` / `mercury.db` with their `-wal`, `-shm` and `-journal` sidecars, at any depth | Preserved | Never read | Never touched |
 | `mercury-profile-identity.json` | Preserved | Never written: the installer mints the profile's id | Never replaced, even when the manifest claims the file |
 

@@ -36,15 +36,24 @@ impl Drop for FixtureHost {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
+        let session = format!("hm-{session}");
         let mut command = Command::new(binary);
         command
             .args(["server", "stop"])
-            .env("HC_SESSION", format!("hm-{session}"))
+            .env("HC_SESSION", &session)
             .env("XDG_STATE_HOME", self.0.join("state"))
             .env("XDG_CONFIG_HOME", self.0.join("config"))
             .current_dir(&self.0)
             .stdin(Stdio::null())
             .stdout(Stdio::null());
+        #[cfg(unix)]
+        if let Some(socket) = mercury_engine::herdr::socket_override(
+            &self.0,
+            &session,
+            mercury_engine::herdr::host_runtime().as_deref(),
+        ) {
+            command.env("HC_SOCKET", socket);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

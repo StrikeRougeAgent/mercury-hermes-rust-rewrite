@@ -100,6 +100,10 @@ async fn decoder_output_must_fit_six_frames_and_exit_successfully() {
 }
 
 fn clip(duration: &str) -> Vec<u8> {
+    clip_at_rate(duration, "10")
+}
+
+fn clip_at_rate(duration: &str, rate: &str) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fixture.mp4");
     let status = std::process::Command::new("ffmpeg")
@@ -110,7 +114,7 @@ fn clip(duration: &str) -> Vec<u8> {
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=size=128x72:rate=10",
+            &format!("testsrc2=size=128x72:rate={rate}"),
             "-f",
             "lavfi",
             "-i",
@@ -141,6 +145,10 @@ async fn subsecond_and_long_clips_produce_a_single_bounded_jpeg() {
         eprintln!("Skipping real MP4 clips because FFmpeg is unavailable");
         return;
     }
+    // Frames land at 0, 2.4 and 4.2 seconds. Measuring from 2.4 loses the third window.
+    let sparse = clip_at_rate("4.6", "5/3");
+    let preview = storyboard(&sparse, &CancellationToken::new()).await.unwrap();
+    assert_eq!(preview.frames, 3);
     for (duration, frames, size) in [
         ("0.2", 1, (512, 288)),
         ("4.4", 3, (1024, 576)),

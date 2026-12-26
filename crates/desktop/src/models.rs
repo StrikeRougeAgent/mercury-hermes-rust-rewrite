@@ -1,7 +1,7 @@
 //! Native model/account flows from stock0284ce17 model-picker and model settings.
 use crate::i18n::tr;
 use crate::appearance::text;
-use super::{Config, Mercury, Message, Preferences, Screen, Session, connections, remote, settings, ui};
+use super::{Config, Mercury, Message, Preferences, Screen, Session, connections, focus_order, remote, settings, ui};
 use mercury_engine::{
     CLIPROXYAPI, OPENCODE_GO, ProviderKind,
     credentials::{EndpointProfile, EndpointStore, scope_for},
@@ -1763,9 +1763,8 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
         ]
         .spacing(2)
         .width(Fill);
-        let input = text_input(tr("Custom model ID"), &app.config.model)
-            .id(MODEL_ID_INPUT)
-            .on_input_maybe((!app.running).then_some(Message::Model))
+        let input = text_input(tr("Custom model ID"), &app.config.model).id(MODEL_ID_INPUT);
+        let input = focus_order::editable(input, (!app.running).then_some(Message::Model))
             .size(12)
             .padding([7, 10])
             .width(Fill);
@@ -2095,14 +2094,12 @@ fn setting_input<'a>(
     action: fn(String) -> Action,
     running: bool,
 ) -> Element<'a, Message> {
-    let mut field = text_input(placeholder, value)
+    let field = text_input(placeholder, value)
         .id(id)
         .size(12)
         .padding(7)
         .width(150);
-    if !running {
-        field = field.on_input(move |value| Message::Models(action(value)));
-    }
+    let field = focus_order::editable(field, (!running).then_some(move |value| Message::Models(action(value))));
     row![text(label).size(12), Space::new().width(Fill), field]
         .spacing(12)
         .align_y(Alignment::Center)
