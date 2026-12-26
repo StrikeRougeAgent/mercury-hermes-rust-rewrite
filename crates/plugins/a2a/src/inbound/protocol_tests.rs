@@ -191,7 +191,7 @@ fn delivery() -> Value {
         "tenant":"team", "metadata":{"skillId":"chat"},
         "message":{
             "messageId":"client-message", "role":"ROLE_USER", "contextId":"ctx",
-            "parts":[{"text":"first","mediaType":"text/plain"},{"text":"second"}],
+            "parts":[{"text":"first","mediaType":"text/plain","metadata":{"source":"test"}},{"text":"second"}],
             "referenceTaskIds":[]
         },
         "configuration":{"historyLength":0, "acceptedOutputModes":["text/plain"]}
@@ -269,6 +269,35 @@ async fn check_dispatch(request: &RequestBuilder) {
         TASK_NOT_FOUND,
     )
     .await;
+}
+
+// Reuse the same message ID for the good request in check_task. A refused
+// part must not reserve the ID or return a receipt for different content.
+async fn check_text_parts(request: &RequestBuilder) {
+    use error_code::{CONTENT_TYPE_NOT_SUPPORTED, INVALID_PARAMS};
+
+    for parts in [
+        json!([{"text":"first"}, {"text":"second","url":"https://example.invalid/"}]),
+        json!([{"text":"x","raw":"eA=="}]),
+        json!([{"data":{"other":true},"text":"x"}]),
+        json!([{"text":"x","mediaType":["text/plain"]}]),
+        json!([{"url":"https://example.invalid/"}]),
+    ] {
+        let mut params = delivery();
+        params["message"]["parts"] = parts;
+        reject(request, "SendMessage", params, CONTENT_TYPE_NOT_SUPPORTED).await;
+    }
+    for parts in [
+        json!([]),
+        json!(null),
+        json!([{"text":12}]),
+        json!([{"text":""}]),
+        json!([{"text":"first"},{"text":" \n"}]),
+    ] {
+        let mut params = delivery();
+        params["message"]["parts"] = parts;
+        reject(request, "SendMessage", params, INVALID_PARAMS).await;
+    }
 }
 
 async fn check_task(request: &RequestBuilder) -> Value {
@@ -350,6 +379,7 @@ async fn profile_serves_only_tasks_on_its_assigned_route() {
     let request = http.post(url).bearer_auth(&token);
     check_envelopes(&request).await;
     check_dispatch(&request).await;
+    check_text_parts(&request).await;
     let task = check_task(&request).await;
     check_cancellation(&request).await;
 

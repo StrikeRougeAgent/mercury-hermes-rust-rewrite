@@ -467,6 +467,8 @@ Build `cargo build --locked -p mercury-gateway --features a2a`. Without that fea
 
 Independent clients can discover `/.well-known/agent-card.json` and POST JSON-RPC to `/a2a` with the route bearer. The `chat` skill accepts plain text only. Streaming, task continuation, history and push delivery are not advertised. A blocking call waits up to 12 seconds; for longer work request immediate return and poll.
 
+Send at least one part with nonblank `text`. You can set `mediaType` to `text/plain` or omit it. The receiver joins parts with a newline and preserves the text within each part. A blank part or any `url`, `raw` or `data` payload rejects the whole request before task creation, even alongside valid text. Correct the parts and retry with the same message ID.
+
 Use a new message ID for each turn in the same assigned context. After a disconnect or temporary session error, retry the same message ID and text; changing the text is refused. `INPUT_REQUIRED` on parked or unknown work requires native operator intervention. Resolving an unknown execution reports `FAILED`, not `CANCELED`: external effects may already have occurred. Handing the session back or expiring its hosted lease revokes both read and write access. Removing the adapter does not delete receipts.
 
 ### Hosted rooms
