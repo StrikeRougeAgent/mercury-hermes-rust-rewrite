@@ -491,7 +491,7 @@ impl ProfileSettings {
     pub fn tool_enabled(&self,name:&str)->bool {
         match name {
             "get_current_time"=>self.clock_tools,
-            "terminal"|"process_manage"=>self.terminal_tools,
+            "terminal"|"process_manage"|"computer_use"=>self.terminal_tools,
             "list_directory"|"read_file"|"write_file"|"patch"|"search_files"|crate::channel_attachments::TOOL=>self.file_tools,
             "skills_list"|"skill_view"|"skill_manage"=>self.skill_tools,
             "memory"|"memory_query"|"refine_query"|"traverse_graph"|"archive_search"|"archive_read"|"echo_read"|"create_memory"|"memory_context_retrieval"|"memory_read"|"memory_traverse"|"list_pins"|"pin_anchor"|"modify_anchor"|"delete_anchor"=>self.memory_tool,

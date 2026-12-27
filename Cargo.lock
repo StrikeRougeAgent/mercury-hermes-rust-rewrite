@@ -5623,6 +5623,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mercury-computer-use-plugin"
+version = "0.5.0"
+
+[[package]]
 name = "mercury-desktop"
 version = "0.5.0"
 dependencies = [
@@ -5756,6 +5760,7 @@ dependencies = [
  "keyring",
  "libc",
  "mercury-cliproxyapi-plugin",
+ "mercury-computer-use-plugin",
  "mercury-engine",
  "mercury-native-speech",
  "mercury-optimization-plugin",

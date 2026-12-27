@@ -8,6 +8,9 @@ use tokio::sync::{Notify, oneshot};
 
 type Requests = Arc<Mutex<Vec<Value>>>;
 
+#[cfg(feature = "computer-use")]
+#[path = "turn/computer_use.rs"]
+mod computer_use;
 #[path = "turn/channel_attachment.rs"]
 mod channel_attachment;
 

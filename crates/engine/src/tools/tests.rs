@@ -117,7 +117,7 @@ fn approved_file_writes_keep_a_restorable_checkpoint() {
 #[test]
 fn registry_has_mercury_names_and_closed_json_schemas() {
     let specs = tool_specs();
-    assert_eq!(specs.len(), 9);
+    assert_eq!(specs.len(), if cfg!(feature = "computer-use") { 10 } else { 9 });
     for spec in &specs {
         assert_eq!(spec["type"], "function");
         assert_eq!(spec["function"]["parameters"]["type"], "object");
@@ -138,6 +138,8 @@ fn registry_has_mercury_names_and_closed_json_schemas() {
     ] {
         assert!(specs.iter().any(|spec| spec["function"]["name"] == name));
     }
+    #[cfg(feature = "computer-use")]
+    assert!(specs.iter().any(|spec| spec["function"]["name"] == "computer_use"));
 }
 
 #[test]

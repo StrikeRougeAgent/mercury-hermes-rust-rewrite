@@ -2680,6 +2680,17 @@ impl Shared {
                 if Arc::strong_count(&session) == 2 && Self::detached_idle(&session) {
                     sessions.remove(id);
                 }
+                // The last viewer closed the session: retire its cached computer-use backend.
+                #[cfg(feature = "computer-use")]
+                let final_viewer = lock(&session.peers).is_empty();
+                #[cfg(feature = "computer-use")]
+                drop(session);
+                drop(sessions);
+                #[cfg(feature = "computer-use")]
+                if final_viewer {
+                    let closed = id.to_owned();
+                    let _ = tokio::task::spawn_blocking(move || mercury_engine::computer_use::viewer_closed(&closed)).await;
+                }
                 Ok(json!({"closed":true}))
             }
             "session.detach" => self.detach_session(params, peer).await,
@@ -2806,6 +2817,11 @@ impl Shared {
                 sessions.remove(&staged);
             }
         }
+        // A viewer attached: this is use, and it cancels a pending idle stop for the session.
+        #[cfg(feature = "computer-use")]
+        {
+            let _ = mercury_engine::computer_use::viewer_opened(id);
+        }
         Ok(snapshot)
     }
 
@@ -2884,11 +2900,25 @@ impl Shared {
             return Ok(refused);
         }
         peer.unsubscribe(&session, &id);
+        #[cfg(feature = "computer-use")]
+        let last_viewer = lock(&session.peers).is_empty();
         if end_reason.is_some()
             && Arc::strong_count(&session) == 2
             && Self::detached_idle(&session)
         {
             sessions.remove(&id);
+        }
+        #[cfg(feature = "computer-use")]
+        let final_viewer = last_viewer && end_reason.is_some();
+        // Release the session's lock before any backend teardown, as a plain return would.
+        #[cfg(feature = "computer-use")]
+        drop(session);
+        drop(sessions);
+        // A viewer closing the final viewer: retire the session's cached backend now.
+        #[cfg(feature = "computer-use")]
+        if final_viewer {
+            let closed = id.clone();
+            let _ = tokio::task::spawn_blocking(move || mercury_engine::computer_use::viewer_closed(&closed)).await;
         }
         Ok(json!({"session_id":id,"subscription_id":subscription_id,"detached":true}))
     }

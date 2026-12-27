@@ -1513,7 +1513,7 @@ fn tool_setting_key(name: &str) -> Option<&'static str> {
     Some(match name {
         "file" | "list_directory" | "read_file" | "write_file" | "patch" | "search_files"
         | "read_channel_attachment" => "file_tools",
-        "terminal" | "process_manage" => "terminal_tools",
+        "terminal" | "process_manage" | "computer_use" => "terminal_tools",
         "skills" | "skills_list" | "skill_view" | "skill_manage" => "skill_tools",
         "memory" | "memory_query" | "refine_query" | "traverse_graph" | "archive_search"
         | "archive_read" | "echo_read" | "create_memory" | "memory_context_retrieval"
@@ -1525,9 +1525,13 @@ fn tool_setting_key(name: &str) -> Option<&'static str> {
 }
 
 fn toolsets(settings: &ProfileSettings) -> Vec<Value> {
+    #[cfg(not(feature = "computer-use"))]
+    let terminal = ("terminal", "Run commands", &["terminal", "process_manage"][..]);
+    #[cfg(feature = "computer-use")]
+    let terminal = ("terminal", "Run commands", &["terminal", "process_manage", "computer_use"][..]);
     let groups: [(&str, &str, &[&str]); 4] = [
         ("file", "Read and change files in the project folder", &["list_directory", "read_file", "write_file", "patch", "search_files"]),
-        ("terminal", "Run commands", &["terminal", "process_manage"]),
+        terminal,
         ("skills", "Read skills and propose managed changes", &["skills_list", "skill_view", "skill_manage"]),
         ("memory", "Remember across conversations", &["memory"]),
     ];

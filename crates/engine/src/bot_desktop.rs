@@ -235,6 +235,29 @@ impl Desktop {
         Ok(self.status())
     }
 
+    /// Sends one input exchange to the running screen: handshakes, then writes the client's
+    /// pointer or key messages. The caller checks the lease before sending.
+    #[cfg(unix)]
+    pub fn send_input(&self, bytes: &[u8]) -> Result<()> {
+        let mut stream = self.connect()?;
+        write_input(&mut stream, bytes)
+    }
+
+    /// Bot screens run on Linux hosts only, so there is nothing to send input to here.
+    #[cfg(not(unix))]
+    #[cfg_attr(test, mutants::skip)]
+    pub fn send_input(&self, _bytes: &[u8]) -> Result<()> { bail!("Bot screens run on Linux hosts") }
+
+    /// One JPEG of the screen when it is running and the agent holds it (see [`Self::thumbnail`]),
+    /// or `None` here: bot screens run on Linux hosts.
+    #[cfg(unix)]
+    pub fn screenshot(&self) -> Result<Option<Vec<u8>>> { self.thumbnail() }
+
+    /// Bot screens run on Linux hosts only, so there is no screen to picture here.
+    #[cfg(not(unix))]
+    #[cfg_attr(test, mutants::skip)]
+    pub fn screenshot(&self) -> Result<Option<Vec<u8>>> { Ok(None) }
+
     /// Connects to the running screen.
     #[cfg(unix)]
     pub fn connect(&self) -> Result<std::os::unix::net::UnixStream> {
@@ -265,6 +288,16 @@ pub fn jpeg(frame: &rfb::Frame, max: (u32, u32)) -> Result<Vec<u8>> {
     let mut out = std::io::Cursor::new(Vec::new());
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 72).encode_image(&image)?;
     Ok(out.into_inner())
+}
+
+/// Writes one input exchange on an open screen socket: the handshake, then the messages.
+#[cfg(unix)]
+fn write_input(stream: &mut std::os::unix::net::UnixStream, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    rfb::handshake(stream)?;
+    stream.write_all(bytes)?;
+    stream.flush()?;
+    Ok(())
 }
 
 fn terminate_child(child: &mut std::process::Child) {

@@ -8,8 +8,9 @@ publish = false
 path = "../src/lib.rs"
 
 [features]
+computer-use = ["mercury-engine/computer-use"]
 warlock = ["mercury-engine/warlock"]
-default = []
+default = ["computer-use"]
 test-support = ["mercury-reliquary-plugin?/test-support"]
 voice-codec = ["dep:ogg", "dep:opus2"]
 reliquary = ["dep:mercury-reliquary-plugin", "mercury-reliquary-plugin/native", "dep:zeroize"]
@@ -19,7 +20,7 @@ blake3 = "1"
 reliquary-governance.workspace = true
 mercury-reliquary-plugin = { path = "../../plugins/reliquary", optional = true }
 anyhow.workspace = true
-mercury-engine = { path = "../../engine" }
+mercury-engine = { path = "../../engine", default-features = false }
 mercury-library = { path = "../../library" }
 mercury-telegram = { path = "../../telegram" }
 async-channel.workspace = true
@@ -55,7 +56,7 @@ webpki-roots = "1.0"
 
 [dev-dependencies]
 # Exercise the optional Warlock path in tests and mutation checks.
-mercury-gateway-core = { path = ".", features = ["warlock"] }
+mercury-gateway-core = { path = ".", default-features = false, features = ["warlock"] }
 rcgen = "0.14"
 mercury-teams-plugin = { path = "../../plugins/teams" }
 

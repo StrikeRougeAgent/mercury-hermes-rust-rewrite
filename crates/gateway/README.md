@@ -1149,6 +1149,8 @@ On a Linux profile host, `display.status` reports whether the bot desktop is ins
 
 The private profile client can start or stop the screen, fetch a thumbnail, and acquire or release its input lease. Stopping a screen returns control to the agent. Use `display.install` to get the package command for the host. [Bot desktop runtime](../engine/src/bot_desktop.rs)
 
+The gateway's optional `computer-use` feature (on by default, enabling the engine feature of the same name) also adds the `computer_use` tool: `capture`, `click`, `type` (printable ASCII) and `key` (a named key) act on this profile's screen while the agent holds the lease, and every action is refused while a person holds it. Each session's cached driver is retired at the profile's `bot_desktop.idle_stop_minutes` window (default 30; 0, negative, infinite or NaN means never), when the session's last viewer closes through `session.close` or a closing `session.detach`, or once an in-flight call settles; resuming a session cancels a pending stop. The tool follows the profile's terminal toolset. Build without the feature (`--no-default-features`) to leave the tool and its backend out. [Computer use](../engine/src/computer_use.rs)
+
 A build with the `warlock` feature adds the Warlock capability inventory and `/warlock help` for the bundled manual. Each profile can select the matching stdio server through its Warlock configuration. [Warlock profile configuration](../../docs/warlock.md)
 
 ## Webhooks

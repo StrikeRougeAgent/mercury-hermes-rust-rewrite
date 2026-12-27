@@ -202,3 +202,38 @@ fn a_real_screen_starts_shows_its_picture_hides_it_under_a_human_and_stops() {
     assert!(!stopped.running && desktop.launcher_pid().is_none());
     assert!(started(status.pid.unwrap()).is_none(), "the launcher's process group is gone");
 }
+
+#[cfg(unix)]
+#[test]
+fn an_input_exchange_handshakes_then_writes_the_clients_messages() {
+    let (mut client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+    let reader = std::thread::spawn(move || {
+        server.write_all(b"RFB 003.008
+").unwrap();
+        let mut version = [0; 12];
+        server.read_exact(&mut version).unwrap();
+        server.write_all(&[1, 1]).unwrap();
+        let mut chosen = [0u8; 1];
+        server.read_exact(&mut chosen).unwrap();
+        assert_eq!(chosen, [1]);
+        server.write_all(&0u32.to_be_bytes()).unwrap();
+        let mut shared = [0u8; 1];
+        server.read_exact(&mut shared).unwrap();
+        let mut init = Vec::new();
+        init.extend(1440u16.to_be_bytes());
+        init.extend(900u16.to_be_bytes());
+        init.extend([0u8; 16]);
+        init.extend(0u32.to_be_bytes());
+        server.write_all(&init).unwrap();
+        let mut format = [0u8; 20];
+        server.read_exact(&mut format).unwrap();
+        let mut encodings = [0u8; 16];
+        server.read_exact(&mut encodings).unwrap();
+        let mut input = [0u8; 8];
+        server.read_exact(&mut input).unwrap();
+        input
+    });
+    let sent = rfb::key(true, 0x61);
+    super::write_input(&mut client, &sent).unwrap();
+    assert_eq!(reader.join().unwrap(), sent);
+}

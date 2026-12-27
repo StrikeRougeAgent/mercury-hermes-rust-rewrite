@@ -268,6 +268,8 @@ pub fn tool_specs() -> Vec<Value> {
         ),
     ];
     specs.push(crate::managed_skill_tool::spec());
+    #[cfg(feature = "computer-use")]
+    specs.push(crate::computer_use::spec());
     specs
 }
 

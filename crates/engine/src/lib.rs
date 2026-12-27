@@ -83,6 +83,8 @@ pub mod secret;
 pub mod transcribe;
 pub mod portal;
 pub mod bot_desktop;
+#[cfg(feature = "computer-use")]
+pub mod computer_use;
 pub mod bot_relay;
 pub mod free_tier;
 pub mod accounts;
@@ -1765,6 +1767,21 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         }
         let _effect = hosted_effects::enter()?;
         let value = memory.apply_approved(prepared).unwrap_or_else(|error| memory::error_result(&error));
+        return Ok((true, value));
+    }
+    #[cfg(feature = "computer-use")]
+    if call.name == computer_use::TOOL {
+        let mutates = computer_use::mutates(&args);
+        if settings.needs_approval(&call.name, mutates, false)
+            && !request_approval(call.clone(), events, settings.approval_timeout).await?
+        {
+            return Ok((false, denial_result()));
+        }
+        // Approval authorizes this call, not a tool the profile disabled while it was pending.
+        let Some(_current) = enabled_tool_settings(profile, &call.name) else { return Ok((false, unavailable_tool())); };
+        let _effect = hosted_effects::enter()?;
+        let value = computer_use::invoke(&args, profile, contract.session_id.as_deref())
+            .unwrap_or_else(|error| json!({"error": format!("{error:#}")}));
         return Ok((true, value));
     }
     let external = if let Some(owner) = contract.external_owner.as_deref() {

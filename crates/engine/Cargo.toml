@@ -5,10 +5,12 @@ edition.workspace = true
 publish = false
 
 [features]
+computer-use = ["dep:mercury-computer-use-plugin"]
 warlock = ["dep:mercury-warlock-tools"]
 embedded-herdr = ["dep:herdr-core"]
 
 [dependencies]
+mercury-computer-use-plugin = { path = "../plugins/computer-use", optional = true }
 sys-locale = "0.3"
 mercury-warlock-tools = { path = "../support/warlock", optional = true }
 herdr-core = { git = "https://github.com/herdrdev/herdr-core", rev = "6e2984629fcd600b0165f69b2e5b0bda5985ec1c", optional = true }
@@ -55,7 +57,7 @@ mercury-optimization-plugin = { path = "../plugins/optimization" }
 # the real thing in CI.
 mutants = "0.0.3"
 # Exercise the optional Warlock path in tests and mutation checks.
-mercury-engine = { path = ".", features = ["warlock"] }
+mercury-engine = { path = ".", features = ["warlock", "computer-use"] }
 axum = "0.8"
 axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 mercury-cliproxyapi-plugin = { path = "../providers/cliproxyapi" }
