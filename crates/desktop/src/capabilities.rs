@@ -1096,17 +1096,25 @@ fn connectors(app: &Mercury) -> Element<'_, Message> {
     ].spacing(14).into()
 }
 
-const TOOLSETS: [(&str, &str, &str); 5] = [
+const TOOLSETS: [(&str, &str, &str); 7] = [
     ("clock_tools", "System clock", "Read the local date and time."),
     ("file_tools", "Files", "List, search, read and write files in the open project."),
     ("skill_tools", "Skills", "Discover and read installed skills."),
     ("memory_tool", "Memory", "Use the selected provider’s memory tools."),
+    ("web_tools", "Web research", "Search the configured provider and read public pages."),
+    ("media_tools", "Media", "Ask about images and PDFs, generate images and speak text."),
     ("mcp_tools", "MCP", "Tools from the connected MCP server."),
 ];
 
 fn toolsets(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark); let saved = &app.profile_settings.saved;
-    let specs = tools::tool_specs();
+    let mut specs = tools::tool_specs();
+    specs.extend(
+        mercury_engine::media_tools::TOOLS
+            .iter()
+            .filter(|name| **name != "image_generate" || cfg!(feature = "image-generation"))
+            .filter_map(|name| mercury_engine::media_tools::spec(name)),
+    );
     let mut col = column![text(tr("Switch a toolset off to stop Mercury from requesting its tools. Changes apply to the next message.")).size(12).color(p.muted)].spacing(12);
     for (key, title, blurb) in TOOLSETS {
         let on = serde_json::to_value(saved).ok().and_then(|v| v[key].as_bool()).unwrap_or(false);

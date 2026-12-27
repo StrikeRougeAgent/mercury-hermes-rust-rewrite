@@ -264,6 +264,30 @@ fn private(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// The host a link names and the public addresses it resolves to. Refuses a non-http(s)
+/// scheme, embedded credentials or any private address, so a caller that pins the returned
+/// addresses cannot be steered onto the local network.
+pub(crate) async fn public_addresses(
+    url: &reqwest::Url,
+) -> Result<(String, Vec<std::net::SocketAddr>), String> {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("only plain http(s) links are fetched".into());
+    }
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']).to_owned();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<_> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|_| "could not resolve host".to_owned())?
+        .collect();
+    if addrs.iter().any(|addr| private(addr.ip())) {
+        return Err("refused: that link points at a private network address".into());
+    }
+    Ok((host, addrs))
+}
+
 /// GET a public page. Every hop's host is resolved, refused if any of its addresses is private,
 /// and connected to at the addresses that were checked. Returns the text and whether it is HTML.
 async fn get_public(address: &str) -> Result<(String, bool), String> {
@@ -313,7 +337,7 @@ fn page(r: &Reference, raw: String, html: bool) -> Result<String, String> {
 }
 
 /// Readable text of an HTML page: scripts/styles dropped, block tags as line breaks.
-fn html_text(html: &str) -> String {
+pub(crate) fn html_text(html: &str) -> String {
     static DROP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?is)<(script|style|noscript|svg|head)\b.*?</(script|style|noscript|svg|head)>").unwrap());
     static BLOCK: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)<(br|/p|/div|/h[1-6]|/li|/tr|/section|/article)\b[^>]*>").unwrap());
     static TAG: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"<[^>]*>").unwrap());

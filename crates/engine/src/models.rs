@@ -48,6 +48,9 @@ pub struct Model {
     /// Whether the catalog lists audio among the model's inputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_audio: Option<bool>,
+    /// Whether the catalog lists image among the model's outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_image_output: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_structured_output: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,6 +214,8 @@ pub struct ModelMetadata {
     pub supports_pdf: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_image_output: Option<bool>,
     pub supports_structured_output: Option<bool>,
     pub supports_tools: Option<bool>,
     pub supports_reasoning: Option<bool>,
@@ -226,6 +231,7 @@ impl From<&Model> for ModelMetadata {
             supports_vision: model.supports_vision,
             supports_pdf: model.supports_pdf,
             supports_audio: model.supports_audio,
+            supports_image_output: model.supports_image_output,
             supports_structured_output: model.supports_structured_output,
             supports_tools: model.supports_tools,
             supports_reasoning: model.supports_reasoning.or_else(|| {
@@ -245,6 +251,8 @@ impl ModelMetadata {
         self.supports_vision = preferred.supports_vision.or(self.supports_vision);
         self.supports_pdf = preferred.supports_pdf.or(self.supports_pdf);
         self.supports_audio = preferred.supports_audio.or(self.supports_audio);
+        self.supports_image_output =
+            preferred.supports_image_output.or(self.supports_image_output);
         self.supports_structured_output =
             preferred.supports_structured_output.or(self.supports_structured_output);
         self.supports_tools = preferred.supports_tools.or(self.supports_tools);
@@ -271,6 +279,7 @@ impl ModelMetadata {
         model.supports_vision = self.supports_vision;
         model.supports_pdf = self.supports_pdf;
         model.supports_audio = self.supports_audio;
+        model.supports_image_output = self.supports_image_output;
         model.supports_structured_output = self.supports_structured_output;
         model.supports_tools = self.supports_tools;
         model.supports_reasoning = self.supports_reasoning.or_else(|| {
@@ -898,6 +907,20 @@ fn catalog_entries(
         let supports_audio = modalities_known.then(|| {
             inputs.iter().any(|kind| matches!(*kind, "audio") || kind.starts_with("audio/"))
         });
+        let outputs = ["/modalities/output", "/architecture/output_modalities"]
+            .into_iter()
+            .filter_map(|field| entry.pointer(field).and_then(Value::as_array))
+            .map(|values| {
+                values.iter()
+                    .filter_map(Value::as_str)
+                    .filter(|kind| !kind.trim().is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .find(|values| !values.is_empty())
+            .unwrap_or_default();
+        let supports_image_output = (!outputs.is_empty()).then(|| {
+            outputs.iter().any(|kind| matches!(*kind, "image") || kind.starts_with("image/"))
+        });
         let supports_tools = capabilities
             .and_then(|capabilities| capabilities.pointer("/tools/supported"))
             .and_then(Value::as_bool);
@@ -1002,6 +1025,7 @@ fn catalog_entries(
             supports_vision,
             supports_pdf,
             supports_audio,
+            supports_image_output,
             supports_structured_output,
             supports_tools,
             supports_reasoning,

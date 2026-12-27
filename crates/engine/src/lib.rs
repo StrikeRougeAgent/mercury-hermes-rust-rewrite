@@ -92,6 +92,7 @@ pub mod subagents;
 pub mod usage;
 pub mod prompt_cache;
 pub mod petgen;
+pub mod media_tools;
 
 pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_may_have_turns, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
 pub mod cliproxyapi;
@@ -220,6 +221,7 @@ pub struct Session { processes: Option<processes::Registry>, child: bool, profil
     effective_route: Option<inference::ModelIdentity>,
     cache_clock: Option<prompt_cache::Clock>,
     optimization_plugin: Option<prompt_cache::OptimizationPlugin>,
+    image_plugin: Option<media_tools::ImagePlugin>,
     summary_plan: Option<Box<context::prepared::Plan>>,
     delegation: subagents::DelegationControls,
     delegation_grant: Option<subagents::ChildGrant>,
@@ -374,7 +376,7 @@ impl Session {
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default(), image_shrinks: Default::default() })
+        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, image_plugin:None, summary_plan:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default(), image_shrinks: Default::default() })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -387,7 +389,7 @@ impl Session {
             .with_checkpoints(profile_root, settings.checkpoints_enabled, settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
         let mut session = Self { #[cfg(feature = "warlock")] warlock: None, processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
-            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None,
+            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, image_plugin:None, summary_plan:None,
             delegation: self.delegation.clone(), delegation_grant: None, bot_chat: None, dm_chain: Default::default(), image_shrinks: Default::default() };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.
@@ -605,12 +607,20 @@ impl Session {
                 .with_policy(routing)
                 .with_required(required);
             let mut tried = std::collections::HashSet::new();
-            let provider = if !self.child && !controls.model_route_pinned
+            let pool_provider = if !self.child && !controls.model_route_pinned
                 && let Some(pool) = self.settings.credential_pool.as_ref().filter(|pool| pool.matches(&original))
             {
                 fallbacks.use_pool(pool);
-                fallbacks.next(&self.profile_root, &mut tried).await.ok_or_else(||
-                    fallbacks.exhaustion_error(anyhow::anyhow!("Credential pool unavailable")))?
+                Some(fallbacks.next(&self.profile_root, &mut tried).await.ok_or_else(||
+                    fallbacks.exhaustion_error(anyhow::anyhow!("Credential pool unavailable")))?)
+            } else {
+                None
+            };
+            // Capture the media route from the profile's originally selected provider, before a
+            // cooling or failed sign-in can substitute a fallback account for the chat.
+            let (provider, media_route) = if let Some(provider) = pool_provider {
+                let route = media_tools::Route::of(&provider, &self.profile_root);
+                (provider, route)
             } else {
                 match Provider::resolve_config(config).await {
                     Ok(config) => {
@@ -619,9 +629,10 @@ impl Session {
                             &self.profile_root, &mut tried, config, options, controls.delegate_wire, &events,
                         ).await?;
                         hosted_effects::check()?;
+                        let route = media_tools::Route::of(&primary, &self.profile_root);
                         let identity = primary.cooldown_identity();
                         tried.insert(primary.route_identity());
-                        if fallbacks.has_next() && fallback::cooling(&identity)
+                        let provider = if fallbacks.has_next() && fallback::cooling(&identity)
                             && let Some(next) = fallbacks.next(&self.profile_root, &mut tried).await
                         {
                             let _ = events.try_send(Event::Warning(format!(
@@ -630,7 +641,8 @@ impl Session {
                             next.protect_fallback(primary.failed_credentials())
                         } else {
                             primary
-                        }
+                        };
+                        (provider, route)
                     }
                     Err(error) => {
                         hosted_effects::check()?;
@@ -641,7 +653,7 @@ impl Session {
                         let _ = events.try_send(Event::Warning(format!(
                             "Could not sign in to the primary provider. Using fallback model {} for this turn.", next.config().model
                         )));
-                        next.protect_fallback(original.credential_values().map(str::to_owned).collect())
+                        (next.protect_fallback(original.credential_values().map(str::to_owned).collect()), media_tools::Route::unresolved(&original))
                     }
                 }
             };
@@ -652,7 +664,7 @@ impl Session {
             let route = active_provider_route(&provider);
             // Keep the model-turn state out of the nested route and lease futures.
             let model_turn = Box::pin(self.run_model(
-                index, provider, fallbacks, tried, python_memory, &events, &cancel, &controls,
+                index, provider, fallbacks, tried, python_memory, &events, &cancel, &controls, &media_route,
             ));
             plugin_worker::scope_route(route, model_turn).await
         }).await;
@@ -754,7 +766,7 @@ impl Session {
         &mut self, index: usize, mut provider: Provider, mut fallbacks: fallback::Chain,
         mut tried: std::collections::HashSet<[u8; 32]>,
         python_memory: Option<plugins::PythonMemory>, events: &Sender<Event>,
-        cancel: &CancellationToken, controls: &TurnControls,
+        cancel: &CancellationToken, controls: &TurnControls, media_route: &media_tools::Route,
     ) -> Result<()> {
         self.reasoning_summaries.clear();
         let mut continuation_route = provider.continuation_route();
@@ -907,6 +919,9 @@ impl Session {
                     }));
                 }
             }
+            // Owner `media` is added after external servers: a plugin or MCP server that already
+            // owns one of these names keeps it. Only routes that can run now are advertised.
+            prompt_snapshot::add_tools(&mut live, "media", media_tools::advertised(&self.settings, media_route, self.image_plugin.is_some()));
         }
         if allow_tools && channel_policy.is_some() && self.settings.tool_enabled(channel_attachments::TOOL) {
             prompt_snapshot::add_tools(&mut live, "channel-attachment", [channel_attachments::spec()]);
@@ -1408,6 +1423,7 @@ impl Session {
                                 && native_memory::MemoryTool::from_name(&call.name).is_some_and(|tool| native_tools.contains(&tool)),
                             #[cfg(feature = "warlock")]
                             Some("native-warlock") => warlock.as_ref().is_some_and(|turn| turn.allowed(&current)),
+                            Some("media") => media_tools::available(&call.name, &current, media_route, self.image_plugin.is_some()),
                             Some("stock" | "delegate" | "processes") => true,
                             Some("bot-dm") => bot_dm,
                             _ => external.is_some_and(|server| server.current(&self.profile_root, &current)),
@@ -1554,9 +1570,13 @@ impl Session {
                         native_enrolled: self.native_enrolled,
                         session_id,
                         skill_read: &mut skill_read,
+                        media_route,
+                        image_plugin: self.image_plugin,
                     };
                     let (approved, output) = handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.settings, &self.profile_root, contract).await?;
-                    if approved && tool_media::has_media(&output) && mcp.iter().any(|server| server.contains(&call.name)) {
+                    if approved && tool_media::has_media(&output)
+                        && (media_tools::Capability::of(&call.name).is_some() || mcp.iter().any(|server| server.contains(&call.name)))
+                    {
                         media_result = Some(output);
                         (approved, String::new())
                     } else {
@@ -1645,6 +1665,8 @@ struct ToolContract<'a> {
     native_enrolled: bool,
     session_id: Option<String>,
     skill_read: &'a mut Option<managed_skills::SkillUse>,
+    media_route: &'a media_tools::Route,
+    image_plugin: Option<media_tools::ImagePlugin>,
 }
 
 fn unavailable_tool() -> Value {
@@ -1775,6 +1797,10 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
     } else {
         None
     };
+    // A built-in media name never takes a call that belongs to an external server.
+    if external.is_none() && media_tools::Capability::of(&call.name).is_some() {
+        return media_tools::dispatch(&call, &args, context, events, settings, profile, contract.media_route, contract.image_plugin).await;
+    }
     let mutates = if external.is_none() {
         match tools::validate(&call.name, &args, context) {
             Ok(approval) => approval.mutates_workspace,

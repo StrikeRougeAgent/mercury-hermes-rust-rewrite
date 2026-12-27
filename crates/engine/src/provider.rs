@@ -34,6 +34,7 @@ const MAX_RETRY_WAIT: Duration = Duration::from_millis(300);
 
 mod audio;
 mod checkpoints;
+pub(crate) mod media;
 pub(crate) use checkpoints::RefitRequired;
 mod missing_model;
 mod inference;

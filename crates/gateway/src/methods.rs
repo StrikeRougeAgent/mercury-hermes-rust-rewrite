@@ -1519,6 +1519,8 @@ fn tool_setting_key(name: &str) -> Option<&'static str> {
         | "archive_read" | "echo_read" | "create_memory" | "memory_context_retrieval"
         | "memory_read" | "memory_traverse" | "list_pins" | "pin_anchor" | "modify_anchor"
         | "delete_anchor" => "memory_tool",
+        "web_search" | "web_extract" => "web_tools",
+        "vision_analyze" | "image_generate" | "text_to_speech" => "media_tools",
         "get_current_time" => "clock_tools",
         _ => return None,
     })
@@ -1555,7 +1557,14 @@ fn shown_description(description: &str) -> String {
 
 /// The `/tools` listing grouped by toolset, with each tool's parameters and
 /// profile-enabled flag. A wanted name narrows the listing to that one tool.
-fn tool_show(settings: &ProfileSettings, wanted: Option<&str>) -> std::result::Result<Value, RpcError> {
+fn tool_show(settings: &ProfileSettings, provider: &mercury_engine::Config, image_available: bool, wanted: Option<&str>) -> std::result::Result<Value, RpcError> {
+    // Each web and media tool publishes the route it runs on (provider, model, capability,
+    // entitlement and state) so a listing never advertises a route the profile cannot use.
+    let route = mercury_engine::media_tools::Route::from_config(provider);
+    let routes: std::collections::HashMap<&str, Value> = mercury_engine::media_tools::reports(settings, &route, image_available)
+        .iter()
+        .map(|report| (report.tool, report.to_json()))
+        .collect();
     let mut section_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for toolset in toolsets(settings) {
         let section = toolset["name"].as_str().unwrap_or_default().to_owned();
@@ -1567,8 +1576,12 @@ fn tool_show(settings: &ProfileSettings, wanted: Option<&str>) -> std::result::R
     }
     let row = |function: &Value| {
         let name = function["name"].as_str().unwrap_or_default();
-        json!({"name":name,"description":shown_description(function["description"].as_str().unwrap_or_default()),
-            "parameters":function["parameters"],"enabled":settings.tool_enabled(name)})
+        let mut row = json!({"name":name,"description":shown_description(function["description"].as_str().unwrap_or_default()),
+            "parameters":function["parameters"],"enabled":settings.tool_enabled(name)});
+        if let Some(route) = routes.get(name) {
+            row["route"] = route.clone();
+        }
+        row
     };
     let section = |name: &str| section_of.get(name).cloned().unwrap_or_else(|| "unknown".to_owned());
     let mut sections: std::collections::BTreeMap<String, Vec<Value>> = std::collections::BTreeMap::new();

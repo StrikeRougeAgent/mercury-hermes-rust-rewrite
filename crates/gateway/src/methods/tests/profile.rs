@@ -775,7 +775,7 @@ async fn tools_show_lists_registered_tools_with_their_settings_state() {
     let local = peer(true);
     let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
     let shown = call("tools.show", json!({})).await.unwrap();
-    assert_eq!(shown["total"], 14);
+    assert_eq!(shown["total"], 19);
     for advertised in ["terminal", "process_manage", "memory", "delegate_task", "read_channel_attachment", "patch"] {
         assert!(shown["sections"].as_array().unwrap().iter()
             .flat_map(|s| s["tools"].as_array().into_iter().flatten())
@@ -786,6 +786,29 @@ async fn tools_show_lists_registered_tools_with_their_settings_state() {
         assert_eq!(one["sections"][0]["tools"][0]["parameters"]["type"], "object", "{advertised}");
         assert_eq!(one["sections"][0]["tools"][0]["enabled"], true, "{advertised}");
     }
+    let listed = |shown: &Value, name: &str| -> Value {
+        shown["sections"].as_array().unwrap().iter()
+            .flat_map(|s| s["tools"].as_array().into_iter().flatten())
+            .find(|t| t["name"] == name).cloned().unwrap_or_else(|| panic!("{name} missing"))
+    };
+    let vision = listed(&shown, "vision_analyze");
+    assert_eq!(vision["route"]["state"], "available");
+    assert_eq!(vision["route"]["capability"], "vision");
+    assert_eq!(vision["route"]["provider"], "127.0.0.1");
+    assert_eq!(vision["route"]["model"], "fixture");
+    assert_eq!(vision["route"]["entitlement"], "entitled");
+    assert_eq!(vision["route"]["fallback"], "none");
+    assert_eq!(listed(&shown, "web_search")["route"]["state"], "unconfigured");
+    assert_eq!(listed(&shown, "web_extract")["route"]["state"], "unconfigured");
+    assert_eq!(listed(&shown, "image_generate")["route"]["state"], "disabled");
+    assert_eq!(listed(&shown, "text_to_speech")["route"]["state"], "unconfigured");
+    // A route's switch is reflected by the next listing, not cached.
+    let disabled = call("tools.configure", json!({"action":"disable","names":["vision_analyze"]})).await.unwrap();
+    assert_eq!(disabled["changed"], json!(["vision_analyze"]));
+    let vision = call("tools.show", json!({"name":"vision_analyze"})).await.unwrap();
+    assert_eq!(vision["sections"][0]["tools"][0]["enabled"], false);
+    assert_eq!(vision["sections"][0]["tools"][0]["route"]["state"], "disabled");
+    call("tools.configure", json!({"action":"enable","names":["vision_analyze"]})).await.unwrap();
     let file = shown["sections"].as_array().unwrap().iter().find(|s| s["name"] == "file").unwrap();
     let read = file["tools"].as_array().unwrap().iter().find(|t| t["name"] == "read_file").unwrap();
     assert_eq!(read["description"], "Read a UTF-8 text file inside the workspace with line numbers and pagination.");

@@ -970,7 +970,8 @@ impl Shared {
                 if wanted.is_none() { wanted = optional_string(params, "id")?; }
                 let wanted = wanted.map(str::to_owned);
                 let settings = blocking(move || ProfileSettings::load(library.root())).await?;
-                tool_show(&settings, wanted.as_deref())
+                let provider = self.provider();
+                tool_show(&settings, &provider, self.image_plugin.is_some(), wanted.as_deref())
             }
             // Upstream tools.configure (tui_gateway/methods_tools.py): persist a
             // toolset / MCP enable-disable change; a live session_id is rebuilt.
