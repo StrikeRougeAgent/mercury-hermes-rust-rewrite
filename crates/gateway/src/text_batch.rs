@@ -8,23 +8,28 @@
 //! chunk is never held back waiting for a batch, and a non-text event ends the
 //! batch, so ordering through tools, approvals and completion is unchanged.
 
-use mercury_engine::Event;
 use std::collections::VecDeque;
 
 /// Upper bound for one merged delta. A larger burst is split into more frames,
 /// so no single frame carries an unbounded reply.
 pub(super) const MAX_TEXT_BATCH_BYTES: usize = 4 * 1024;
 
+/// An event whose text chunk can join a batch. The engine event type implements
+/// it at the call site, so this queue stays generic and names no event type.
+pub(super) trait TextChunk {
+    fn text(&mut self) -> Option<&mut String>;
+}
+
 /// The engine's event receiver, delivering one text delta per queued batch.
-pub(super) struct EventQueue {
-    source: async_channel::Receiver<Event>,
-    deferred: VecDeque<Event>,
+pub(super) struct EventQueue<T> {
+    source: async_channel::Receiver<T>,
+    deferred: VecDeque<T>,
     /// Set while the last published event was text, so the next text joins it.
     in_text_run: bool,
 }
 
-impl EventQueue {
-    pub(super) fn new(source: async_channel::Receiver<Event>) -> Self {
+impl<T: TextChunk> EventQueue<T> {
+    pub(super) fn new(source: async_channel::Receiver<T>) -> Self {
         Self {
             source,
             deferred: VecDeque::new(),
@@ -40,7 +45,7 @@ impl EventQueue {
 
     /// The next event, with adjacent text that is already queued merged into
     /// one delta.
-    pub(super) async fn recv(&mut self) -> Result<Event, async_channel::RecvError> {
+    pub(super) async fn recv(&mut self) -> Result<T, async_channel::RecvError> {
         let first = match self.deferred.pop_front() {
             Some(event) => event,
             None => self.source.recv().await?,
@@ -49,7 +54,7 @@ impl EventQueue {
     }
 
     /// The same batching for the drain that follows a finished turn.
-    pub(super) fn try_recv(&mut self) -> Option<Event> {
+    pub(super) fn try_recv(&mut self) -> Option<T> {
         let first = match self.deferred.pop_front() {
             Some(event) => event,
             None => self.source.try_recv().ok()?,
@@ -61,28 +66,28 @@ impl EventQueue {
     /// run is published alone, so a client sees the first words without
     /// waiting for what follows. An event that ends a batch stays aside, so
     /// the next call returns it in order.
-    fn batch(&mut self, event: Event) -> Event {
-        let Event::Text(mut text) = event else {
+    fn batch(&mut self, mut event: T) -> T {
+        let Some(text) = event.text() else {
             self.in_text_run = false;
             return event;
         };
         if !self.in_text_run {
             self.in_text_run = true;
-            return Event::Text(text);
+            return event;
         }
-        while let Ok(next) = self.source.try_recv() {
-            match next {
-                Event::Text(more) if text.len() + more.len() <= MAX_TEXT_BATCH_BYTES => {
-                    text.push_str(&more)
+        while let Ok(mut next) = self.source.try_recv() {
+            match next.text() {
+                Some(more) if text.len() + more.len() <= MAX_TEXT_BATCH_BYTES => {
+                    text.push_str(more)
                 }
-                other => {
-                    self.deferred.push_back(other);
+                _ => {
+                    self.deferred.push_back(next);
                     self.in_text_run = false;
                     break;
                 }
             }
         }
-        Event::Text(text)
+        event
     }
 }
 
@@ -90,11 +95,26 @@ impl EventQueue {
 mod tests {
     use super::*;
 
-    fn text(value: &str) -> Event {
-        Event::Text(value.to_owned())
+    #[derive(Debug)]
+    enum TestEvent {
+        Text(String),
+        Warning(String),
     }
 
-    fn queued(events: Vec<Event>) -> (async_channel::Sender<Event>, EventQueue) {
+    impl TextChunk for TestEvent {
+        fn text(&mut self) -> Option<&mut String> {
+            match self {
+                TestEvent::Text(text) => Some(text),
+                _ => None,
+            }
+        }
+    }
+
+    fn text(value: &str) -> TestEvent {
+        TestEvent::Text(value.to_owned())
+    }
+
+    fn queued(events: Vec<TestEvent>) -> (async_channel::Sender<TestEvent>, EventQueue<TestEvent>) {
         let (sender, receiver) = async_channel::unbounded();
         for event in events {
             sender.try_send(event).unwrap();
@@ -104,7 +124,7 @@ mod tests {
 
     /// The queue holds `events` and accepts nothing more, so a read past the
     /// last one answers `Closed` instead of waiting for a future chunk.
-    fn drained(events: Vec<Event>) -> EventQueue {
+    fn drained(events: Vec<TestEvent>) -> EventQueue<TestEvent> {
         let (sender, queue) = queued(events);
         queue.close();
         drop(sender);
@@ -115,21 +135,21 @@ mod tests {
         fill.repeat(bytes)
     }
 
-    fn batch_text(event: Event) -> String {
+    fn batch_text(event: TestEvent) -> String {
         match event {
-            Event::Text(text) => text,
+            TestEvent::Text(text) => text,
             other => panic!("expected a text event, got {other:?}"),
         }
     }
 
-    fn next_text(queue: &mut EventQueue) -> String {
+    fn next_text(queue: &mut EventQueue<TestEvent>) -> String {
         batch_text(queue.try_recv().expect("queued text"))
     }
 
     #[test]
     fn a_non_text_event_is_returned_unchanged() {
-        let mut queue = drained(vec![Event::Warning("heads up".into())]);
-        assert!(matches!(queue.try_recv(), Some(Event::Warning(message)) if message == "heads up"));
+        let mut queue = drained(vec![TestEvent::Warning("heads up".into())]);
+        assert!(matches!(queue.try_recv(), Some(TestEvent::Warning(message)) if message == "heads up"));
         assert!(queue.try_recv().is_none());
     }
 
@@ -143,9 +163,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_non_text_event_ends_the_batch_and_keeps_its_place() {
-        let mut queue = drained(vec![text("answer"), Event::Warning("note".into()), text("tail")]);
+        let mut queue = drained(vec![text("answer"), TestEvent::Warning("note".into()), text("tail")]);
         assert_eq!(batch_text(queue.recv().await.unwrap()), "answer");
-        assert!(matches!(queue.recv().await.unwrap(), Event::Warning(message) if message == "note"));
+        assert!(matches!(queue.recv().await.unwrap(), TestEvent::Warning(message) if message == "note"));
         assert_eq!(batch_text(queue.recv().await.unwrap()), "tail");
         assert!(queue.recv().await.is_err());
     }
@@ -154,12 +174,12 @@ mod tests {
     fn a_text_run_after_a_non_text_event_starts_over() {
         let mut queue = drained(vec![
             text("one "),
-            Event::Warning("note".into()),
+            TestEvent::Warning("note".into()),
             text("two "),
             text("three"),
         ]);
         assert_eq!(next_text(&mut queue), "one ");
-        assert!(matches!(queue.try_recv(), Some(Event::Warning(_))));
+        assert!(matches!(queue.try_recv(), Some(TestEvent::Warning(_))));
         assert_eq!(next_text(&mut queue), "two ");
         assert_eq!(next_text(&mut queue), "three");
         assert!(queue.try_recv().is_none());

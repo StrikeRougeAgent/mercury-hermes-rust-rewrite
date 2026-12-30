@@ -74,6 +74,11 @@ mod socket_dispatch;
 mod reply_hold;
 mod text_batch;
 mod turn_control;
+impl text_batch::TextChunk for Event {
+    fn text(&mut self) -> Option<&mut String> {
+        match self { Event::Text(text) => Some(text), _ => None }
+    }
+}
 mod client_hello;
 mod worker_executions;
 use authority::{Authority, Claim, Receipt};
