@@ -109,7 +109,7 @@
     "crates/gateway/src/lib.rs#handle_event": 34,
     "crates/gateway/src/lib.rs#mutate": 48,
     "crates/gateway/src/lib.rs#open_session_locked": 38,
-    "crates/gateway/src/lib.rs#run_turn": 127,
+    "crates/gateway/src/lib.rs#run_turn": 126,
     "crates/gateway/src/lib.rs#serve_socket": 34,
     "crates/gateway/src/lib.rs#socket_reply": 26,
     "crates/gateway/src/memory_capture.rs#rewind_committed": 32,

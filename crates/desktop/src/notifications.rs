@@ -71,6 +71,8 @@ fn alert(prefs:&Prefs,known:&[&str],current_generation:u64,update:&remote::Updat
                 .any(|id|!known.contains(&id)).then_some(tr("Approval needed"))
         }
         remote::Update::Event(frame) if frame["type"]=="message.complete" => {
+            // A routine's intentional silence finished no reply to announce.
+            if frame["payload"]["silenced"]==true {return None;}
             // A terminal frame from an earlier turn is stale: the chat view does not settle it
             // (chat_view::update), so it must not announce a turn that is not on screen. A newer
             // turn's frame is not stale; the chat records it for the snapshot that follows.
@@ -391,6 +393,7 @@ mod tests {
         assert_eq!(alert(&prefs,&[],current,&done("complete")),Some("Response ready"));
         assert_eq!(alert(&prefs,&[],current,&done("failed")),Some("Turn failed"));
         assert_eq!(alert(&prefs,&[],current,&done("interrupted")),None);
+        assert_eq!(alert(&prefs,&[],current,&remote::Update::Event(json!({"type":"message.complete","payload":{"status":"complete","silenced":true}}))),None,"a silent routine is not announced");
         assert_eq!(alert(&prefs,&[],current,&remote::Update::Event(json!({"type":"message.delta","payload":{"text":"x"}}))),None);
         let subagent=|status:&str|remote::Update::Event(json!({"type":"subagent.progress","payload":{"id":"child","delegation_id":"delegate","goal":"Subtask","status":status,"task_index":0,"task_count":1}}));
         assert_eq!(alert(&prefs,&[],current,&subagent("completed")),None,"a subagent finishing is not this turn's completion");
